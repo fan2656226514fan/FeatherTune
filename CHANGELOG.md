@@ -2,6 +2,21 @@
 
 版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，设计依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)，审计见 [AUDIT_v2.0.md](docs/AUDIT_v2.0.md)。
 
+## v2.1.2 · 2026-12-15
+
+对照官方 `tiann/KernelSU`（`WebViewInterface.kt` / `WebViewHelper.kt` / `WebUIState.kt` / `FileInputStreamInterface.kt`）源码与一加 15（SukiSU-Nova）实机现场日志，修复 WebUI 首次加载偏慢及退出重进偶发空白卡死的问题：
+
+- **修复退出重进 WebUI 偶发「未知机型 / 均衡 · 本机端口 / 全横杠 `/—`」永久卡死**：
+  - 根因：官方 `ksu.exec` 在 WebView 单线程 `JavaBridge` 上同步执行 `withNewRootShell(true)`；旧版每 3 秒反复 `fork` root shell，退出重进瞬间撞上 `JavaBridge` 排队或回调丢弃导致 `ksu.exec` 超时后，`probe()` 用免鉴权 `/version` 误切入 `http` 通道，且 `refresh()` 未校验 `'err=missing_token\n'` 直接 `parseKV()` 覆盖 `state` 并永久锁死。
+  - 修复：新增严格 `isValidStatus()` 校验，禁止无合法 64 位 `WEB_TOKEN` 时切入 `http` 通道；`probe()` 失败不再永久缓存 `probePromise`；`refresh()` 增加 `refreshInFlight` 防重入锁与 1–2 次瞬时抖动容忍（不清空已有正常画面）；监听 `visibilitychange` / `pagehide` / `beforeunload` 及时停启轮询；修复 `gov_perf` 为空时渲染出 `/—` 的拼接缺陷；修复「重新连接」按钮未重置 `probePromise` 的问题。
+- **WebUI 启动与轮询速度大幅优化（对齐官方 KSU 接口）**：
+  - 支持官方 KernelSU v2 `ksu.io().FileInputStream()` 免 shell 毫秒级读取 `webui.token` 直连回环 HTTP（0 次 root shell）。
+  - 兼容未开放 `ksu.io()` 的 KSU / SukiSU / APatch：将原本串行 3 次 root shell（`version` → `labels` → `status`）合并为 **1 次** `ksu.exec`（直调 `bin/feather status` 省去 `sh ctl.sh` 壳层，实机仅 20ms）并同步带回 `webui.token`，立即渲染首屏后无缝升级至 1–3ms 回环 HTTP（`内核直连`，后续每 3 秒轮询与按钮操作不再 `fork` root shell，不再阻塞 `JavaBridge` 线程，也不再堆积 `PhantomProcessRecord sh`）；`loadLabels()` 移至首屏后后台异步拉取；`btnRestart` 在 `内核直连` 下仍保留通过 `ksu.exec` 重启的能力。
+  - `rust/net.rs` 预检响应补充 `Access-Control-Max-Age: 600`（10 分钟免重复 `OPTIONS` 预检），并放行 AndroidX `WebViewAssetLoader` 合成域 `https://appassets.androidplatform.net`。
+  - `module/webroot/index.html` 补充 `<link rel="icon" href="data:,">`，消除 `SuFilePathHandler` 每次打开 WebUI 的 `favicon.ico` 找不到报错。
+- **在线更新支持**：`module/module.prop` 新增 `updateJson`，仓库根目录新增标准 `update.json`（KernelSU / SukiSU / APatch / Magisk 可直接检测并在线更新），`build.py` 与 `tests/test_packaging.py` 自动校验 `update.json` 与 `module.prop` 版本一致性。
+- **回归验证**：`tests/test_web_bridge.py` 补充 5 项针对性回归（无令牌防误切、`exec` 瞬时失败保现场、`ksu.io()` 零 shell 启动、合并单次 `ksu.exec` 首屏与 `/—` 修复），x86_64 与 AArch64 全量 177 项通过。
+
 ## v2.1.1 · 2026-12-15
 
 针对一加 15 ColorOS 17 真机安装 `v2.1.0` 后的实机诊断结果，修复内核模块生命周期管理、报错透出与 WebUI 电压显示问题：

@@ -157,6 +157,7 @@ fn loopback_host(host: &str) -> bool {
 fn allowed_origin(origin: &str) -> bool {
     origin == "null"
         || origin == "https://mui.kernelsu.org"
+        || origin == "https://appassets.androidplatform.net"
         || origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")).map(loopback_host).unwrap_or(false)
 }
 
@@ -319,7 +320,7 @@ pub fn http_handle(stream: TcpStream) {
         if !matches!(req_method, Some("GET") | Some("POST")) || !headers_ok {
             return text(&mut s, "403 Forbidden", "err=bad_preflight\n");
         }
-        s.cors.push_str("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: X-Feather-Token, Content-Type\r\nAccess-Control-Allow-Private-Network: true\r\n");
+        s.cors.push_str("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: X-Feather-Token, Content-Type\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Max-Age: 600\r\n");
         return send(&mut s, "204 No Content", b"", "text/plain", "no-store");
     }
     if method != "GET" && method != "POST" {

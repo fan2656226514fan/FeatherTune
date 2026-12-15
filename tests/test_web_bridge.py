@@ -201,7 +201,7 @@ class WebBridgeTests(unittest.TestCase):
             self.assertIn(b'400 Bad Request', result)
 
     def test_06_preflight_allows_auth_header_without_executing(self):
-        for origin in ('null', 'http://127.0.0.1:9999', 'https://mui.kernelsu.org'):
+        for origin in ('null', 'http://127.0.0.1:9999', 'https://mui.kernelsu.org', 'https://appassets.androidplatform.net'):
             status, headers, body = self.request('/mode?m=game', {
                 'Origin': origin, 'Access-Control-Request-Method': 'GET',
                 'Access-Control-Request-Headers': 'x-feather-token'}, 'OPTIONS')
@@ -209,6 +209,7 @@ class WebBridgeTests(unittest.TestCase):
             self.assertEqual(body, '')
             self.assertEqual(headers.get('Access-Control-Allow-Origin'), origin)
             self.assertIn('X-Feather-Token', headers.get('Access-Control-Allow-Headers', ''))
+            self.assertEqual(headers.get('Access-Control-Max-Age'), '600')
         self.assertEqual(self.request('/apply', {'Origin': 'null',
             'Access-Control-Request-Method': 'DELETE'}, 'OPTIONS')[0], 403)
 
@@ -291,15 +292,19 @@ function make(hash = '', store = new Map()) {
     createElement(tag){return makeEl(tag);} };
   const location = { hash, search: '', protocol: 'http:', href: 'http://127.0.0.1:7891/' + hash };
   const context = { document, location, URLSearchParams, URL, AbortController, Date, console,
+    atob: (s) => Buffer.from(s, 'base64').toString('utf8'),
     history: {state: null, replaceState(state, title, url){location.href=url; location.hash=url.includes('#') ? '#' + url.split('#')[1] : ''; }},
     sessionStorage: {getItem(k){return store.get(k);},setItem(k,v){store.set(k,v);},removeItem(k){store.delete(k);}},
     setTimeout(fn){const id=++serial;timers.set(id,fn);return id;},clearTimeout(id){timers.delete(id);},
+    setInterval(fn){const id=++serial;timers.set(id,fn);return id;},clearInterval(id){timers.delete(id);},
     fetch: async (url, options)=>{requests.push({url,options});return {ok:true,text:async()=> 'ok=done\n'};},
     messages, window: {} };
   vm.createContext(context);
-  vm.runInContext(source.slice(0, source.indexOf('(async function boot()')), context);
-  vm.runInContext("toast=(message)=>messages.push(message); refresh=async()=>{};",context);
-  return {context, timers, messages, requests, nodes, modeButton, store,
+  vm.runInContext(source.slice(0, source.indexOf('let pollTimer = null;')), context);
+  vm.runInContext("toast=(message)=>messages.push(message);",context);
+  const origRefresh = context.refresh;
+  vm.runInContext("refresh=async()=>{};",context);
+  return {context, timers, messages, requests, nodes, modeButton, store, origRefresh,
     run: code=>vm.runInContext(code,context)};
 }
 (async()=>{
@@ -369,7 +374,80 @@ function make(hash = '', store = new Map()) {
   assert.equal(a.nodes.get('#rulesView').children[0].children[0].textContent, '<script>alert(1)</script>');
   assert.equal(a.nodes.get('#rulesView').children[0].children[1].textContent, '<b>prime</b>');
   assert.equal(a.nodes.get('#sceneRows').children.length, 4);
-  console.log('PASS WebUI fragment/session token, authenticated fetch, no false success, string callbacks, errors/timeouts/cleanup, shell quoting and DOM XSS safety');
+
+  // 回归 1：无令牌时 probe() 绝不能因 /version 返回 200 而误切到 http，防止出现「均衡·本机端口 + 未知机型 + /—」
+  const c = make();
+  c.context.location.protocol = 'https:';
+  c.context.fetch = async (url) => ({ ok: true, text: async () => url.endsWith('/version') ? 'v2.1.2 (20102)\n' : 'err=unauthorized\n' });
+  assert.equal(await c.run('probe()'), '');
+  assert.equal(c.run('TRANSPORT'), '');
+  assert.equal(c.run('probePromise'), null);
+  assert(c.run('lastProbeReason').includes('令牌'));
+
+  // 回归 2：exec 单次瞬时失败且无 WEB_TOKEN 时，refresh() 绝不切换 http 也不清空已有正常 state
+  const d = make();
+  d.context.refresh = d.origRefresh;
+  d.run("TRANSPORT='exec'; hasLoadedOnce=true; state={profile:'daily',runner:'running',model:'PLK110',gov_perf:'walt',gov_prime:'walt'};");
+  d.context.window.ksu = { exec(){ throw new Error('busy'); } };
+  await d.run('refresh()');
+  assert.equal(d.run('TRANSPORT'), 'exec');
+  assert.equal(d.run('state.model'), 'PLK110');
+  assert.equal(d.run('consecutiveFails'), 1);
+
+  // 回归 3：官方 KSU v2 ksu.io() 免 shell 读取 token 并直连回环 HTTP（0 次 ksu.exec）
+  const e = make();
+  e.context.refresh = e.origRefresh;
+  e.context.location.protocol = 'https:';
+  let execCount = 0;
+  const tok64 = 'b'.repeat(64);
+  const statusBody = 'profile=daily\nrunner=running\nmodel=PLK110\ngov_perf=walt\ngov_prime=walt\n';
+  e.context.window.ksu = {
+    exec(){ execCount++; },
+    io(){ return { FileInputStream(){ return {
+      open(p){ return p.endsWith('webui.token') ? 's1' : ''; },
+      read(id){ return id === 's1' ? Buffer.from(tok64 + '\n').toString('base64') : ''; },
+      close(){ return true; }
+    }; } }; }
+  };
+  e.context.fetch = async (url, opts) => {
+    if (url.endsWith('/status') && opts && opts.headers && opts.headers['X-Feather-Token'] === tok64) {
+      return { ok: true, text: async () => statusBody };
+    }
+    return { ok: false, status: 403, text: async () => 'err=unauthorized\n' };
+  };
+  assert.equal(await e.run('probe()'), 'http');
+  assert.equal(execCount, 0);
+  assert.equal(e.run('KSU_HTTP'), true);
+  assert.equal(e.run('transportLabel()'), '内核直连');
+  await e.run('refresh()');
+  assert.equal(e.run('state.model'), 'PLK110');
+
+  // 回归 4：无 ksu.io() 时合并单次 ksu.exec 拿到首屏 status + token 并异步升级 HTTP
+  const f = make();
+  f.context.refresh = f.origRefresh;
+  f.context.location.protocol = 'https:';
+  let fExecCalls = 0;
+  f.context.window.ksu = {
+    exec(cmd, opts, cb){
+      fExecCalls++;
+      f.context.window[cb](0, '__FT_TOK__=' + tok64 + '\n' + statusBody, '');
+    }
+  };
+  f.context.fetch = async (url, opts) => ({
+    ok: true,
+    text: async () => (opts && opts.headers && opts.headers['X-Feather-Token'] === tok64) ? statusBody : 'err=unauthorized\n'
+  });
+  assert.equal(await f.run('probe()'), 'exec');
+  assert.equal(fExecCalls, 1);
+  await f.run('refresh()');
+  assert.equal(f.run('state.model'), 'PLK110');
+  assert.equal(fExecCalls, 1); // 首屏直接复用 bootstrap 结果，不发第二次 shell！
+
+  // 回归 5：render() 在 gov_perf 为空时绝不拼出 "/—"
+  f.run("state={profile:'daily'}; render();");
+  assert.equal(f.nodes.get('#govText').textContent, '—');
+
+  console.log('PASS WebUI fragment/session token, authenticated fetch, no false success, string callbacks, errors/timeouts/cleanup, shell quoting, KSU io/bootstrap fast-path and DOM XSS safety');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 '''
 

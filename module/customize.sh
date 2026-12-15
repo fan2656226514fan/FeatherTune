@@ -9,7 +9,7 @@ if ! command -v abort >/dev/null 2>&1; then
   return 1
 fi
 [ -n "${MODPATH:-}" ] || abort "MODPATH 为空，安装环境异常"
-ui_print "- 羽量调校 FeatherTune v2.1.1"
+ui_print "- 羽量调校 FeatherTune v2.1.2"
 ABI=$(getprop ro.product.cpu.abi 2>/dev/null)
 SDK=$(getprop ro.build.version.sdk 2>/dev/null)
 [ "$ABI" = "arm64-v8a" ] || abort "仅支持 arm64-v8a；当前 ABI: ${ABI:-unknown}"

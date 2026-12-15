@@ -11,12 +11,15 @@
 
 const MODID = 'feather_tune';
 const CTL   = `/data/adb/modules/${MODID}/bin/ctl.sh`;
+const BIN   = `/data/adb/modules/${MODID}/bin/feather`;
+const TOKEN_FILE = '/data/adb/feather/webui.token';
+const BOOT_MARK  = '__FT_TOK__=';
 /* daemon 的本机端口。默认走 127.0.0.1:7891；
  * 只有当「页面本身就是 daemon 托管的」时才改成同源 ''。
  * 这一点以前只判断协议（http:）就置空，于是被 SukiSU/KernelSU 的 WebUI 服务器
  * （同样是 http://127.0.0.1:<另一个端口>）打开时，图标请求发到了 WebUI 服务器上，
  * 全部 404 —— 应用列表一切正常、只有图标全是首字母色块，就是这个原因。
- * 现在由 probe() 实测同源 /version 后才决定 HTTP_BASE。 */
+ * 现在由 probe() 实测同源 /status（带令牌）后才决定 HTTP_BASE。 */
 let HTTP_BASE = 'http://127.0.0.1:7891';
 const DEMO  = new URLSearchParams(location.search).get('mock') === '1';
 
@@ -41,19 +44,46 @@ const MOCK_RULES = `*  RenderThread|UnityGfx|RHIThread|rhi.thread|VulkanThread  
 *  Network|Socket|NetThread  low`;
 
 let TRANSPORT = '';        // 'exec' | 'http' | 'demo'
-let probing = false;
+let KSU_HTTP = false;      // KSU WebView 通过授权令牌升级到 127.0.0.1:7891 高速通道
+let initialStatusTxt = ''; // probe() 期间已顺带拉回的首屏状态，避免重复请求
+let hasLoadedOnce = false;
+let consecutiveFails = 0;
+let refreshInFlight = false;
+let lastProbeReason = '';
 
 /* ------------------------------------------------------------------ 通道 1 */
 let execCallbackCounter = 0;
+function hasKsuExec() {
+  return !!(window.ksu && typeof window.ksu.exec === 'function');
+}
+function isValidToken(t) {
+  return typeof t === 'string' && /^[a-f0-9]{64}$/i.test(t);
+}
+function isValidStatus(txt) {
+  return typeof txt === 'string'
+    && txt.length > 0
+    && !/^err=/m.test(txt)
+    && /^(?:runner|profile|mode)=/m.test(txt);
+}
+function isReadOnlyCmd(cmd) {
+  return cmd === 'status' || cmd === 'doctor' || cmd === 'labels'
+    || cmd === 'apps' || cmd === 'pkg list' || cmd === 'version' || cmd.startsWith('log');
+}
 function shellQuote(value) {
   return "'" + String(value).replace(/'/g, "'\"'\"'") + "'";
 }
 function ctlCommand(cmd) {
-  return ['sh', CTL, ...String(cmd).trim().split(/\s+/)].map(shellQuote).join(' ');
+  const parts = String(cmd).trim().split(/\s+/).filter(Boolean);
+  const first = parts[0] || '';
+  // start/stop/restart 需走 ctl.sh -> service.sh；其余命令直调 feather 二进制，省去一层 sh 进程
+  if (first === 'start' || first === 'stop' || first === 'restart') {
+    return ['sh', CTL, ...parts].map(shellQuote).join(' ');
+  }
+  return [BIN, ...parts].map(shellQuote).join(' ');
 }
-function ksuExecOnce(command, variant = 3) {
+function ksuExecOnce(command, variant = 3, timeoutMs = 8000) {
   return new Promise((resolve) => {
-    if (!window.ksu || typeof window.ksu.exec !== 'function') return resolve(null);
+    if (!hasKsuExec()) return resolve(null);
     let done = false;
     const name = '__feather_exec_' + Date.now() + '_' + execCallbackCounter++;
     const finish = (result) => {
@@ -63,7 +93,7 @@ function ksuExecOnce(command, variant = 3) {
       delete window[name];
       resolve(result);
     };
-    const timer = setTimeout(() => finish(null), 8000);
+    const timer = setTimeout(() => finish(null), timeoutMs);
     // Native KernelSU accepts the global callback NAME, not a function object.
     window[name] = (errno, stdout, stderr) => finish(Number(errno) === 0
       ? (typeof stdout === 'string' ? stdout : '')
@@ -75,6 +105,30 @@ function ksuExecOnce(command, variant = 3) {
   });
 }
 
+// 官方 KernelSU v2 ksu.io().FileInputStream()（零 shell fork 毫秒级读取 webui.token）
+function readTokenViaKsuIo() {
+  try {
+    const k = window.ksu;
+    if (!k || typeof k.io !== 'function') return '';
+    const io = k.io();
+    if (!io || typeof io.FileInputStream !== 'function') return '';
+    const fis = io.FileInputStream();
+    if (!fis || typeof fis.open !== 'function') return '';
+    const id = fis.open(TOKEN_FILE);
+    if (!id) return '';
+    try {
+      const b64 = fis.read(id, 128);
+      if (!b64) return '';
+      const raw = (typeof atob === 'function' ? atob(b64) : '').trim();
+      return isValidToken(raw) ? raw : '';
+    } finally {
+      try { fis.close(id); } catch (e) {}
+    }
+  } catch (e) {
+    return '';
+  }
+}
+
 async function execApi(cmd) {
   // Never retry a timed-out command: a mutation may already have taken effect.
   return ksuExecOnce(ctlCommand(cmd));
@@ -83,7 +137,7 @@ async function execApi(cmd) {
 /* ------------------------------------------------------------------ 通道 2 */
 // action.sh supplies #token=<64 hex>; fragments are never sent to the HTTP server.
 const TOKEN_STORAGE = 'ft-webui-token';
-const WEB_TOKEN = (() => {
+let WEB_TOKEN = (() => {
   const fragment = new URLSearchParams(location.hash.slice(1));
   let token = '';
   const supplied = fragment.has('token');
@@ -95,7 +149,7 @@ const WEB_TOKEN = (() => {
   } else {
     try { token = sessionStorage.getItem(TOKEN_STORAGE) || ''; } catch (e) {}
   }
-  if (!/^[a-f0-9]{64}$/i.test(token)) token = '';
+  if (!isValidToken(token)) token = '';
   try {
     if (token) sessionStorage.setItem(TOKEN_STORAGE, token);
     else if (supplied) sessionStorage.removeItem(TOKEN_STORAGE);
@@ -152,10 +206,21 @@ async function api(cmd) {
   if (TRANSPORT === 'exec') return execApi(cmd);
   if (TRANSPORT === 'http') {
     const m = httpMap(cmd);
-    if (!m) return null;
+    if (!m) return hasKsuExec() ? execApi(cmd) : null;
     // apps/doctor/log 在真机上要跑 pm/dumpsys，1.6s 会超时（qemu 下更慢）
     const slow = m.startsWith('/apps') || m.startsWith('/doctor') || m.startsWith('/log');
-    return httpGet(m, slow ? 8000 : 1600);
+    const r = await httpGet(m, slow ? 8000 : 1600);
+    // 仅对只读查询在高速端口暂不可用时透明回退 exec，写操作绝不重复执行
+    if ((r === null || /^err=(unauthorized|http_403)/m.test(r)) && hasKsuExec() && isReadOnlyCmd(cmd)) {
+      if (r && /^err=(unauthorized|http_403)/m.test(r)) { WEB_TOKEN = ''; KSU_HTTP = false; }
+      const e = await execApi(cmd);
+      if (e !== null && !/^err=/m.test(e)) {
+        TRANSPORT = 'exec';
+        KSU_HTTP = false;
+        return e;
+      }
+    }
+    return r;
   }
   return null;
 }
@@ -180,20 +245,117 @@ async function mutate(cmd) {
 
 let probePromise = null;
 
+function parseBootstrapOutput(raw) {
+  if (typeof raw !== 'string' || !raw || /^err=/m.test(raw)) return { token: '', status: '' };
+  let token = '';
+  const lines = [];
+  raw.split('\n').forEach((line) => {
+    if (line.startsWith(BOOT_MARK)) {
+      const cand = line.slice(BOOT_MARK.length).trim();
+      if (isValidToken(cand)) token = cand;
+    } else {
+      lines.push(line);
+    }
+  });
+  const status = lines.join('\n').trim();
+  return { token, status: isValidStatus(status) ? status : '' };
+}
+
+function tryUpgradeToHttp() {
+  if (!isValidToken(WEB_TOKEN) || TRANSPORT !== 'exec') return;
+  httpGetOn(HTTP_BASE, '/status', 1200).then((h) => {
+    if (isValidStatus(h) && TRANSPORT === 'exec') {
+      TRANSPORT = 'http';
+      KSU_HTTP = true;
+      state = parseKV(h);
+      hasLoadedOnce = true;
+      consecutiveFails = 0;
+      render();
+    }
+  }).catch(() => {});
+}
+
+// 合并单次 root shell：一次取回 webui.token + feather status（退出重进遇瞬时竞态自动重试 1 次）
+async function bootstrapKsuExec() {
+  const cmd = `t=$(cat ${shellQuote(TOKEN_FILE)} 2>/dev/null); printf '${BOOT_MARK}%s\\n' "$t"; ${shellQuote(BIN)} 'status'`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const raw = await ksuExecOnce(cmd, 3, attempt === 0 ? 4500 : 6000);
+    const parsed = parseBootstrapOutput(raw);
+    if (parsed.status) return parsed;
+    if (raw && /^err=exec_failed/m.test(raw)) {
+      lastProbeReason = '管理器拒绝了 WebUI shell 调用（请到 设置 → 超级用户 允许 WebUI 高级 API）。';
+      return { token: '', status: '' };
+    }
+    if (attempt === 0) await new Promise((r) => setTimeout(r, 250));
+  }
+  return { token: '', status: '' };
+}
+
 function probe() {
   if (probePromise) return probePromise;   // 并发调用共享同一次探测
   probePromise = (async () => {
-    // 页面本身由 daemon 托管（同源 /version 真的能通）才用同源，
-    // 否则一律显式打 127.0.0.1:7891 —— 被管理器的 WebUI 服务器托管时同源是错的。
-    if (location.protocol === 'http:') {
-      const v0 = await httpGetOn('', '/version');
-      if (v0 && /v\d/.test(v0)) { HTTP_BASE = ''; TRANSPORT = 'http'; return TRANSPORT; }
+    lastProbeReason = '';
+    KSU_HTTP = false;
+
+    // 1. 浏览器通过 action.sh（带 #token=...）直连 daemon 托管页面：直接同源 /status 一步到位
+    if (location.protocol === 'http:' && isValidToken(WEB_TOKEN)) {
+      const s0 = await httpGetOn('', '/status', 1600);
+      if (isValidStatus(s0)) {
+        HTTP_BASE = '';
+        TRANSPORT = 'http';
+        initialStatusTxt = s0;
+        return TRANSPORT;
+      }
     }
-    const e = await execApi('version');
-    if (e && /v\d/.test(e)) { TRANSPORT = 'exec'; return TRANSPORT; }
-    const h = await httpGet('/version');
-    if (h && /v\d/.test(h)) { TRANSPORT = 'http'; return TRANSPORT; }
+
+    // 2. 官方 KSU v2 ksu.io() 免 shell 极速路径：零进程创建读取令牌，直接走 2ms 回环 HTTP
+    if (hasKsuExec()) {
+      const ioTok = isValidToken(WEB_TOKEN) ? WEB_TOKEN : readTokenViaKsuIo();
+      if (ioTok) {
+        WEB_TOKEN = ioTok;
+        const h0 = await httpGetOn(HTTP_BASE, '/status', 1200);
+        if (isValidStatus(h0)) {
+          TRANSPORT = 'http';
+          KSU_HTTP = true;
+          initialStatusTxt = h0;
+          return TRANSPORT;
+        }
+        // 令牌失效或 7891 端口不可达时清掉旧令牌，回退单次合并 exec
+        if (h0 && /^err=(unauthorized|http_403)/m.test(h0)) WEB_TOKEN = '';
+      }
+
+      // 3. 通用 KSU / SukiSU / APatch：1 次合并 exec 直接拿到首屏 status + token，随后异步升级高速 HTTP
+      const boot = await bootstrapKsuExec();
+      if (boot.status) {
+        initialStatusTxt = boot.status;
+        TRANSPORT = 'exec';
+        if (boot.token) {
+          WEB_TOKEN = boot.token;
+          tryUpgradeToHttp();
+        }
+        return TRANSPORT;
+      }
+    }
+
+    // 4. 仅在持有合法 WEB_TOKEN 时才允许切入本机端口 HTTP，严禁拿免鉴权 /version 误判！
+    if (isValidToken(WEB_TOKEN)) {
+      const h = await httpGetOn(HTTP_BASE, '/status', 1600);
+      if (isValidStatus(h)) {
+        TRANSPORT = 'http';
+        KSU_HTTP = hasKsuExec();
+        initialStatusTxt = h;
+        return TRANSPORT;
+      }
+    } else if (!hasKsuExec()) {
+      // 浏览器无令牌打开 127.0.0.1:7891 时给出明确指引，绝不伪造空状态界面
+      const v = await httpGetOn(location.protocol === 'http:' ? '' : HTTP_BASE, '/version', 1200);
+      if (v && /v\d/.test(v)) {
+        lastProbeReason = '已检测到守护进程，但缺少 WebUI 授权令牌。请点击模块「操作」按钮打开带令牌的入口。';
+      }
+    }
+
     TRANSPORT = DEMO ? 'demo' : '';
+    if (!TRANSPORT) probePromise = null;   // 探测失败不锁死，允许后续自动/手动重连
     return TRANSPORT;
   })();
   return probePromise;
@@ -224,7 +386,11 @@ const fmtMHz = (khz) => {
 };
 const PROFILE_CN = { daily: '均衡', battery: '省电', game: '游戏', perf: '满速', sleep: '熄屏',
   camera: '相机', custom: '自定义', off: '已停用', stopped: '已停止', starting: '启动中' };
-const TRANSPORT_CN = { exec: '内核接口', http: '本机端口', demo: '演示', '': '未连接' };
+const TRANSPORT_CN = { exec: '内核接口', http: '本机端口', 'ksu-http': '内核直连', demo: '演示', '': '未连接' };
+function transportLabel() {
+  if (TRANSPORT === 'http' && KSU_HTTP) return TRANSPORT_CN['ksu-http'];
+  return TRANSPORT_CN[TRANSPORT] || TRANSPORT || '未连接';
+}
 
 let state = {};
 
@@ -240,7 +406,7 @@ $('#themeBtn').addEventListener('click', () => {
 });
 
 function toast(msg) {
-  if (TRANSPORT === 'exec' && window.ksu && window.ksu.toast) { window.ksu.toast(msg); return; }
+  if (hasKsuExec() && window.ksu && window.ksu.toast) { window.ksu.toast(msg); return; }
   const el = document.createElement('div');
   el.textContent = msg;
   el.style.cssText = 'position:fixed;left:50%;bottom:100px;transform:translateX(-50%);' +
@@ -263,27 +429,70 @@ function showBlocker(on, msg) {
 }
 
 async function refresh() {
-  if (TRANSPORT === 'demo') { state = { ...MOCK_STATE }; render(); return; }
-  if (!TRANSPORT) {
-    const t = await probe();
-    if (!t) {
-      showBlocker(true, 'WebUI 拿不到执行通道：管理器的 shell 接口被禁用，且本机端口 7891 不通（守护进程没启动？）。');
+  if (refreshInFlight) return;
+  refreshInFlight = true;
+  try {
+    if (TRANSPORT === 'demo') { state = { ...MOCK_STATE }; hasLoadedOnce = true; render(); return; }
+    if (!TRANSPORT) {
+      const t = await probe();
+      if (!t) {
+        showBlocker(true, lastProbeReason || 'WebUI 拿不到执行通道：管理器的 shell 接口未授权或守护进程未启动。');
+        return;
+      }
+      showBlocker(false);
+    }
+
+    // 优先消费 probe() 期间已拉回的首屏状态，避免二次请求
+    let txt = '';
+    if (initialStatusTxt) {
+      txt = initialStatusTxt;
+      initialStatusTxt = '';
+    } else {
+      txt = await api('status');
+    }
+
+    // 仅在持有合法令牌且回传有效状态时才允许切到 HTTP，严禁把 err=missing_token 渲染成空界面
+    if (!isValidStatus(txt)) {
+      if (TRANSPORT === 'exec' && isValidToken(WEB_TOKEN)) {
+        const h = await httpGet('/status', 1600);
+        if (isValidStatus(h)) {
+          TRANSPORT = 'http';
+          KSU_HTTP = hasKsuExec();
+          txt = h;
+        }
+      } else if (TRANSPORT === 'http' && hasKsuExec()) {
+        const boot = await bootstrapKsuExec();
+        if (boot.status) {
+          TRANSPORT = 'exec';
+          KSU_HTTP = false;
+          if (boot.token) { WEB_TOKEN = boot.token; tryUpgradeToHttp(); }
+          txt = boot.status;
+        }
+      }
+    }
+
+    if (!isValidStatus(txt)) {
+      consecutiveFails++;
+      // 页面已有正常画面时容忍偶发 1~2 次瞬时丢包/切换抖动，保留原画面并待下次自愈
+      if (hasLoadedOnce && consecutiveFails < 3) return;
+      probePromise = null;
+      TRANSPORT = '';
+      KSU_HTTP = false;
+      const errMsg = /err=(missing_token|unauthorized)/.test(txt || '')
+        ? '缺少或无效的 WebUI 令牌，请从模块操作按钮重新打开授权入口。'
+        : '命令已发出但未获得有效状态。若管理器提示“高级 API 未授权”，请到 设置 → 超级用户 允许 WebUI 调用 shell。';
+      showBlocker(true, errMsg);
       return;
     }
+
+    consecutiveFails = 0;
+    hasLoadedOnce = true;
     showBlocker(false);
+    state = parseKV(txt);
+    render();
+  } finally {
+    refreshInFlight = false;
   }
-  const txt = await api('status');
-  if (txt === null || txt === '') {
-    if (TRANSPORT === 'exec') {   // exec 失败时再试一次 http
-      const h = await httpGet('/status');
-      if (h) { TRANSPORT = 'http'; state = parseKV(h); render(); return; }
-    }
-    showBlocker(true, '命令已发出但没有返回内容。若管理器提示“高级 API 未授权”，请到 设置 → 超级用户 里允许 WebUI 调用 shell。');
-    return;
-  }
-  showBlocker(false);
-  state = parseKV(txt);
-  render();
 }
 
 function render() {
@@ -303,12 +512,12 @@ function render() {
   $('#subtitle').title = [state.market, state.model, state.device, state.platform]
     .filter(Boolean).join(' / ');
   const sl = $('#statusline');
-  if (sl) sl.textContent = `${PROFILE_CN[p] || p} · ${TRANSPORT_CN[TRANSPORT] || TRANSPORT}`;
+  if (sl) sl.textContent = `${PROFILE_CN[p] || p} · ${transportLabel()}`;
 
   $('#capPerf').textContent  = fmtMHz(state.cap_perf);
   $('#capPrime').textContent = fmtMHz(state.cap_prime);
   const gp = state.gov_prime || '—', gf = state.gov_perf || '';
-  $('#govText').textContent = gp === gf ? gp : `${gf}/${gp}`;
+  $('#govText').textContent = (!gf || gp === gf) ? gp : `${gf}/${gp}`;
 
   $('#mBattery').textContent = state.battery ? state.battery + '%' : '—';
   $('#mTemp').textContent    = state.temp ? state.temp + '°C' : '—';
@@ -334,7 +543,7 @@ function render() {
   $('#stBoost').classList.toggle('on', bk > 0);
   const tc = $('#stTransport');
   if (tc) {
-    tc.textContent = TRANSPORT_CN[TRANSPORT] || '未连接';
+    tc.textContent = transportLabel();
     tc.classList.toggle('on', !!TRANSPORT && TRANSPORT !== 'demo');
   }
 
@@ -624,12 +833,15 @@ function renderRules(text) {
 }
 
 async function readRules() {
-  if (TRANSPORT === 'exec') {
-    const r = await ksuExecOnce('cat ' + shellQuote('/data/adb/feather/rules.conf'));
-    return r || '';
+  if (TRANSPORT === 'http' && isValidToken(WEB_TOKEN)) {
+    const r = await httpGet('/rules');
+    if (r !== null && !/^err=/m.test(r)) return r;
   }
-  const r = await httpGet('/rules');
-  return r || '';
+  if (hasKsuExec()) {
+    const r = await ksuExecOnce('cat ' + shellQuote('/data/adb/feather/rules.conf'));
+    return (r && !/^err=/m.test(r)) ? r : '';
+  }
+  return '';
 }
 
 /* ------------------------------------------------------------ 应用管理 ---- */
@@ -955,8 +1167,9 @@ $('#btnLog').addEventListener('click', async () => {
 });
 
 $('#btnRestart').addEventListener('click', async () => {
-  if (TRANSPORT === 'http') { toast('端口模式下不支持重启，请用命令行'); return; }
-  if (!await mutate('restart')) return;
+  if (!hasKsuExec()) { toast('纯浏览器端口模式下不支持重启，请用命令行'); return; }
+  const r = await execApi('restart');
+  if (r === null || /^err=/m.test(r)) { operationFailed(r); return; }
   toast('守护进程已重启');
   setTimeout(refresh, 1500);
 });
@@ -968,14 +1181,32 @@ $('#btnRestore').addEventListener('click', async () => {
 });
 
 $('#btnRetry')?.addEventListener('click', async () => {
+  probePromise = null;
   TRANSPORT = '';
+  KSU_HTTP = false;
+  initialStatusTxt = '';
+  consecutiveFails = 0;
   showBlocker(false);
-  await loadLabels();
+  await probe();
   await refresh();
-  if (TRANSPORT && TRANSPORT !== 'demo') toast('已连接：' + (TRANSPORT_CN[TRANSPORT] || TRANSPORT));
+  if (TRANSPORT && TRANSPORT !== 'demo') {
+    loadLabels().then(() => { if (hasLoadedOnce) render(); });
+    toast('已连接：' + transportLabel());
+  }
 });
 
 /* -------------------------------------------------------------------- 启动 */
+let pollTimer = null;
+function stopPolling() {
+  if (pollTimer !== null) { clearInterval(pollTimer); pollTimer = null; }
+}
+function startPolling() {
+  if (DEMO || pollTimer !== null) return;
+  pollTimer = setInterval(() => {
+    if (!document.hidden && !refreshInFlight) refresh();
+  }, 3000);
+}
+
 (async function boot() {
   try {
     const t = localStorage.getItem('ft-theme');
@@ -984,15 +1215,25 @@ $('#btnRetry')?.addEventListener('click', async () => {
   const qs = new URLSearchParams(location.search);
   if (qs.get('theme')) applyTheme(qs.get('theme'));
 
+  // 首屏优先渲染状态（单次探测即带回首屏数据），应用名称映射放后台异步加载不阻塞首屏
   await probe();
-  await loadLabels();
   await refresh();
+  if (TRANSPORT && TRANSPORT !== 'demo') {
+    loadLabels().then(() => { if (hasLoadedOnce) render(); });
+  }
 
   const hash = location.hash.slice(1);
   const tab = new URLSearchParams(hash).get('tab') || (hash.includes('=') ? '' : hash) || qs.get('tab');
   if (tab) showTab(tab);
 
-  // 页面不可见（切到后台）时停止轮询，避免 WebUI 自己耗电
-  if (!DEMO) setInterval(() => { if (TRANSPORT && !document.hidden) refresh(); }, 3000);
+  if (!DEMO) {
+    startPolling();
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) stopPolling();
+      else { startPolling(); refresh(); }
+    });
+    window.addEventListener('pagehide', stopPolling);
+    window.addEventListener('beforeunload', stopPolling);
+  }
 })();
 

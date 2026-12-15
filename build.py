@@ -9,7 +9,7 @@ v1.4.1 起这里不只负责压缩，还负责挡住两类「刷机失败」：
      里的 Unix mode 会被 Info-ZIP 忽略，解压出来 bin/feather 是 0644、不可执行。
      现在显式写 create_system=3，权限位才生效。
 """
-import os, stat, sys, zipfile, time, struct, hashlib
+import os, stat, sys, zipfile, time, struct, hashlib, json
 from tools.build_info import verify as verify_build
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "module")
@@ -109,6 +109,16 @@ def main():
     except (OSError, ValueError, KeyError) as exc:
         raise SystemExit(f"! build verification failed: {exc}")
     v, c = version()
+    proj_dir = os.path.dirname(os.path.abspath(__file__))
+    upd_path = os.path.join(proj_dir, "update.json")
+    if os.path.exists(upd_path):
+        with open(upd_path, encoding="utf-8") as uf:
+            upd = json.load(uf)
+        if upd.get("version") != v or int(upd.get("versionCode", -1)) != int(c):
+            raise SystemExit(f"! update.json ({upd.get('version')}/{upd.get('versionCode')}) 与 module.prop ({v}/{c}) 不一致")
+        expected_zip = f"/releases/download/{v}/FeatherTune_{v}.zip"
+        if not str(upd.get("zipUrl", "")).endswith(expected_zip):
+            raise SystemExit(f"! update.json zipUrl 应以 {expected_zip} 结尾")
     os.makedirs(OUT_DIR, exist_ok=True)
     out = os.path.join(OUT_DIR, f"FeatherTune_{v}.zip")
     if os.path.exists(out):
@@ -164,7 +174,7 @@ def main():
     from pathlib import Path
     project = Path(ROOT).parent
     source_out = Path(OUT_DIR) / f"FeatherTune_{v}_source.zip"
-    selected = [project / n for n in ("Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "CHANGELOG.md", "build.py")]
+    selected = [project / n for n in ("Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "CHANGELOG.md", "update.json", "build.py")]
     selected.extend(project / n for n in ("tools/build_info.py", "tools/build_arm64.sh", "tools/build_ko.sh", "tools/verify_ko.py", "tools/validate_release.sh", "tests/run_tests_wsl.sh", "tests/mkfake.sh", "tests/test_policy_regressions.py", "tests/test_cvchg_regressions.py", "tests/test_web_bridge.py", "tests/test_packaging.py"))
     for directory in ("rust", "kmod", "docs", ".cargo", "module"):
         selected.extend(p for p in (project / directory).rglob("*") if p.is_file())

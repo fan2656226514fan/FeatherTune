@@ -40,5 +40,15 @@ class Packaging(unittest.TestCase):
     def test_rust_sources_bound(self):
         from tools import build_info
         self.assertEqual(len(build_info.source_digest()), 64)
+    def test_update_json_matches_module_prop(self):
+        import json
+        v, c = build.version()
+        prop = (ROOT / 'module/module.prop').read_text(encoding='utf-8')
+        self.assertIn('updateJson=https://raw.githubusercontent.com/mingzun09/FeatherTune/main/update.json', prop)
+        upd = json.loads((ROOT / 'update.json').read_text(encoding='utf-8'))
+        self.assertEqual(upd['version'], v)
+        self.assertEqual(upd['versionCode'], int(c))
+        self.assertTrue(upd['zipUrl'].endswith(f'/releases/download/{v}/FeatherTune_{v}.zip'))
+        self.assertTrue(upd['changelog'].endswith('/CHANGELOG.md'))
 
 if __name__ == '__main__': unittest.main(verbosity=2)

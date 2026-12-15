@@ -6,7 +6,7 @@
 
 Zero-dependency Rust Daemon · Event-Driven (`poll` + `inotify` + `evdev`) · Multi-Protocol CV & Velocity-PI Thermal Loop · Reversible `cvchg.ko` · Fail-Closed Restore Journal · MIUIX WebUI
 
-[![Version](https://img.shields.io/badge/version-v2.1.1-2563eb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v2.1.2-2563eb.svg)](CHANGELOG.md)
 [![Language](https://img.shields.io/badge/Rust-0_external_crates-dea584.svg)](Cargo.toml)
 [![Target](https://img.shields.io/badge/target-AArch64_static--pie-10b981.svg)](tools/build_arm64.sh)
 [![Android](https://img.shields.io/badge/Android-15--17_(SDK_35--37)-3ddc84.svg)](docs/USAGE.md)
@@ -17,7 +17,7 @@ Zero-dependency Rust Daemon · Event-Driven (`poll` + `inotify` + `evdev`) · Mu
 </div>
 
 > [!NOTE]
-> **当前版本：v2.1.1**。在 v2.0 事件驱动调度重构基础上，集成移植自 [`op13-cvchg`](https://github.com/aapplle/op13-cvchg) 并针对一加 15（ColorOS 17 / Linux `6.12.69-android16-6` / 7300mAh 硅碳 2S 电芯）深度标定的**多协议恒压充电与速度型 PI 温控闭环**及可逆内核辅助模块 `cvchg.ko`（主控默认关闭 `cvchg_enable=0`）。`v2.1.1` 修复了未开启闭环或未插线时 `cvchg.ko` 始终不加载、加载失败不重试且无报错透出、关闭开关不卸载以及 WebUI 充电电压显示放大 1000 倍（`µV` 未换算 `mV`）的问题，并在一加 15 ColorOS 17 真机完成守护进程启动预加载、热切 `insmod`/`rmmod`、退出清理与 7/7 kprobe 全命中实测（高功率满充与游戏 ABBA 长周期对照尚待实测）。
+> **当前版本：v2.1.2**。在 v2.0 事件驱动调度重构与 v2.1 多协议恒压控充基础上（移植自 [`op13-cvchg`](https://github.com/aapplle/op13-cvchg)，深度标定一加 15 ColorOS 17 / Linux `6.12.69-android16-6` / 7300mAh 硅碳 2S 电芯，主控默认关闭 `cvchg_enable=0`），`v2.1.2` 对齐官方 KernelSU WebUI 接口优化了首屏加载速度（优先 `ksu.io()` 免 shell / 单次合并启动升级回环 HTTP `内核直连`，消除频繁 `fork` root shell 与单线程 `JavaBridge` 阻塞）并彻底修复退出重进 WebUI 偶发空白卡死与 `/—` 显示问题。已完成全量安全审计、x86_64 与 AArch64 (`qemu-aarch64-static`) 177 项回归以及一加 15 ColorOS 17 真机 `cvchg.ko` 7/7 kprobe 全生命周期与 WebUI 桥接实测（高功率满充与游戏 ABBA 长周期对照尚待实测）。
 
 ---
 
@@ -142,7 +142,7 @@ flowchart LR
 - **硬件拓扑**：运行时自动探测 cpufreq policy、频点表、核心容量与屏幕刷新率，不硬编码机型
 
 ### 安装步骤
-1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v2.1.1.zip`，在 ROOT 管理器中刷入并重启。
+1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v2.1.2.zip`，在 ROOT 管理器中刷入并重启。
    - 若从 v1.x 或 v2.0 升级，安装器会无损保留用户配置，自动迁移 v1.x 旧项（备份至 `/data/adb/feather/config.ini.v1.bak`）、补全 v2.1 控充配置段（默认关闭 `cvchg_enable=0`）并追加新版游戏名单。
 2. **打开 WebUI**：
    - **KernelSU / SukiSU / APatch**：直接在模块列表点击「WebUI」。
