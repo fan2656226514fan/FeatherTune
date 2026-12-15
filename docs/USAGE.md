@@ -2,37 +2,53 @@
 
 ## 安装与界面
 
-在 ROOT 管理器中从本地安装模块 ZIP 并重启。安装目标为 Android 15–17、ARM64，具体限制见[兼容说明](COMPAT_1.5.1.md)。
+在 ROOT 管理器中从本地安装模块 ZIP 并重启。目标为 Android 15–17、ARM64。守护进程在 `sys.boot_completed=1` 之后才接管，避开开机加速期。
 
-KSU/APatch 等支持模块 WebUI 的管理器可打开模块界面；实际桥接能力取决于版本与授权。Magisk 原生没有内置模块 WebUI，可点击模块“操作”按钮打开浏览器界面。
+- KSU / APatch：模块 WebUI。
+- Magisk：点模块「操作」，用浏览器打开 `http://127.0.0.1:7891/#token=…`。页面读取 token 后清除 URL 片段；不要分享含 token 的链接。
+- v2.0 起，除静态页面与版本号外，所有 HTTP 接口都需要 token（状态里包含前台应用等隐私信息）。
 
-浏览器直接访问本机 7891 端口时可查看公开状态，修改和诊断自检需要 token 或 ROOT 管理器桥。操作按钮会携带 token，页面读取后清除 URL 片段并放入当前会话缓存；不要分享含 token 的链接。
+## 推荐设置
 
-首次建议保留 auto 场景与 official 游戏档。light 的帧率设置、aggressive 的频率地板和线程规则均为实验选项，需逐游戏对照。
+保持 `mode=auto`、`game_mode=official`、`touch_aware=1`、`kill_boost=0`。
 
-## 配置与命令
+| 项 | 默认 | 说明 |
+|---|---|---|
+| `intensity` | 50 | 只影响日常/省电/熄屏的「空闲」上限，±20 个百分点 |
+| `touch_aware` / `touch_hold_ms` | 1 / 1500 | 触控时放开上限，离手 1.5 秒后收紧 |
+| `launch_boost` / `boost_ms` | 1 / 3000 | 切换应用后放开上限的窗口 |
+| `screen_off_saver` | 1 | 熄屏 3 秒后进入 sleep 档 |
+| `kill_boost` | 0 | 关闭厂商触控加速（不推荐） |
+| `game_mode` | official | light / aggressive 为 A/B 实验项 |
+| `charge_ctrl` | 0 | 充电限流（只降不升） |
 
-用户配置位于 /data/adb/feather。升级保留 config.ini、apps.conf、games.conf、rules.conf 和 labels.conf；因此旧配置中已经开启的附加调优不会被升级自动关闭。
+应用级策略写在 `apps.conf`（WebUI「应用」页维护）：命中包名的应用脱离场景判定。
+
+## 命令
 
 ~~~sh
 ctl=/data/adb/modules/feather_tune/bin/ctl.sh
-su -c "sh $ctl status"
-su -c "sh $ctl doctor"
+su -c "sh $ctl status"          # 实时状态
+su -c "sh $ctl doctor"          # 全量诊断（拓扑、节点、前台识别、还原日志、hmbird 自检）
 su -c "sh $ctl mode auto"
-su -c "sh $ctl set intensity 50"
-su -c "sh $ctl set enable 0"
+su -c "sh $ctl set intensity 60"
+su -c "sh $ctl set enable 0"    # 停手并还原全部修改
+su -c "sh $ctl journal"         # 查看当前还原日志
+su -c "sh $ctl restart"
 ~~~
 
-关闭调优时由存活 daemon 使用其快照还原。没有有效快照时不会用硬件最高频率冒充原始值；禁用模块并重启可重新应用厂商启动配置。
+`set` 只接受白名单内的键与合法取值，非法输入返回 `err=unknown_key` / `err=bad_value`。守护进程不在时，修改类命令只写配置，不碰硬件。
 
-新安装默认关闭旧版充电控制、温度改写和 I/O/GPU 附加调优。当前策略说明与变更见[变更说明](../CHANGELOG.md)。
+## 关闭与卸载
+
+- `set enable 0` 或 WebUI「还原」：立即还原所有修改，守护进程保持运行。
+- 管理器中禁用/卸载：守护进程检测到 `disable`/`remove` 标记后还原并退出。
+- 守护进程被强杀：下一次启动或卸载脚本按还原日志回放（仅限同一次开机）。
 
 ## 真机对照采样
-
-采样脚本仅在手动执行时运行；以下命令耗时约 10 分钟，输出文件必须不存在：
 
 ~~~sh
 su -c 'sh /data/adb/modules/feather_tune/bin/sample.sh 600 /data/local/tmp/feather-A.csv'
 ~~~
 
-CSV 电池字段保留原始值，不猜测 mA/µA 或单芯/整包电压。固定亮度、网络、刷新率、SOC 和环境温度做 ABBA 对照，同时比较积分能量、p95/p99 帧时间、启动延迟、通知与音频表现。详细方法见[源码研究与验收方法](RESEARCH_2026-12-04.md)。
+固定亮度、网络、刷新率、SOC 与环境温度，原厂与模块 ABBA 各 ≥10 分钟 ×3 组；比较积分能量、p95/p99 帧时间、冷启动与通知/音频表现。方法见 [RESEARCH_2026-12-04.md §6](RESEARCH_2026-12-04.md)。

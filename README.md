@@ -1,42 +1,206 @@
+<div align="center">
+
 # 羽量调校 · FeatherTune
 
-面向一加 15 / SM8850 的场景功耗调校模块，采用 Rust 守护进程和 MIUIX 风格 WebUI。
+**面向 Snapdragon SM8850（一加 15 等）的事件驱动场景调度与功耗调校模块**
 
-**当前版本：v1.5.1-rc1 · 候选版**。已通过自动回归，省电幅度、帧时间与具体固件表现仍待真机验证。
+Zero-dependency Rust Daemon · Event-Driven (`poll` + `inotify` + `evdev`) · Fail-Closed Restore Journal · MIUIX WebUI
 
-## 功能
+[![Version](https://img.shields.io/badge/version-v2.0.0_candidate-2563eb.svg)](CHANGELOG.md)
+[![Language](https://img.shields.io/badge/Rust-0_external_crates-dea584.svg)](Cargo.toml)
+[![Target](https://img.shields.io/badge/target-AArch64_static--pie-10b981.svg)](tools/build_arm64.sh)
+[![Android](https://img.shields.io/badge/Android-15--17_(SDK_35--37)-3ddc84.svg)](docs/USAGE.md)
+[![License](https://img.shields.io/badge/license-GPL--3.0-6366f1.svg)](LICENSE)
 
-- 日常、应用启动、熄屏和游戏场景自动切换，支持按应用配置策略。
-- 按实际 CPU 拓扑和频率表调校，支持可用的 cgroup uclamp 接口。
-- 游戏默认交还厂商 SCX/hmbird 策略，线程规则与参数调校作为可选实验。
-- WebUI 提供状态查看、模式切换、应用管理和诊断入口。
+[核心理念](#核心理念) · [架构一览](#架构一览) · [调度策略](#调度策略) · [v2.0 演进对比](#v1x--v20-核心重构对比) · [安全与稳定](#安全与稳定边界) · [安装与使用](#安装与使用) · [构建与验证](#构建与验证) · [文档索引](#文档索引)
 
-## 兼容目标
+</div>
 
-Android 15–17（SDK 35–37）、ARM64；KernelSU / Magisk / APatch。无需 system/vendor 文件覆盖，可与元模块共存。具体管理器与 ROM 的验证边界见[兼容说明](docs/COMPAT_1.5.1.md)。
+> [!NOTE]
+> **当前版本：v2.0.0（候选版）**。已完成架构与策略全面重构、两轮代码审计与隐患修复，并通过 x86_64 与 AArch64（`qemu-aarch64-static`）全量自动化回归（端到端 61 项 + 策略专项 14 项 + WebUI/HTTP 桥 10 项 + 打包校验 7 项）。**尚未完成实体一加 15 真机 ABBA 功耗/帧时间实测（`device_tested: false`）**，在拿到真机对照数据前不承诺具体省电百分比或帧率数值。
+
+---
+
+## 核心理念
+
+FeatherTune v2.0 不依赖「玄学参数」或激进篡改系统机制，所有落地策略均以 **OnePlus SM8850 开源内核（WALT + `hmbird_II` / `sched_ext`）源码** 与主流调度项目的可行性分析为依据：
+
+- **日常交互优先，空闲只裁顶端**：手指在屏幕上或应用切换启动窗口（3s）内完全放开上限，保持与原厂一致的流畅度；仅在空闲期裁掉频率表顶端能效最差的高频段，并适度收紧非 `top-app` cgroup 的 `cpu.uclamp.max`。
+- **游戏不与风驰（`hmbird_II`）对抗**：默认 `game_mode=official` 进入游戏后彻底释放模块施加的全部频率上限、地板、`uclamp` 与 `boost` 修改，将选频与任务放置完整交还系统风驰框架，避免两套调度逻辑互相拉扯导致掉帧和升温。
+- **极低开销的纯事件驱动守护进程**：单线程 `poll()` 同时监听 `inotify`、`evdev`（触摸屏/电源键）、UNIX socket 与回环 HTTP；不再周期性调用 `dumpsys window`（避免持有 WindowManager 全局锁引发游戏卡顿），不再遍历 `/proc`。
+- **可证伪、可回滚、Fail-Closed**：每个内核节点首次修改前先落盘持久化还原日志（绑定 `boot_id`）；持久化失败即拒绝写入；正常退出、禁用、卸载或守护进程被 `kill -9` 强杀均可完整还原。
+
+---
+
+## 架构一览
+
+```mermaid
+flowchart LR
+    subgraph Events["事件输入（单线程 poll）"]
+        E1["evdev 只读监听<br/>触摸屏(250ms静默) / 电源键"]
+        E2["inotify 监听<br/>top-app/cgroup.procs · 配置 · 停止标记 · 背光"]
+        E3["控制入口<br/>UNIX Socket (0600) · 127.0.0.1 HTTP (Token)"]
+    end
+
+    subgraph Daemon["feather (Rust 静态 ELF · 0 外部依赖 · 钉低容量双核 · 50ms timer slack)"]
+        FG["前台识别<br/>cgroup + oom_score_adj<br/>(游戏内禁用 dumpsys)"]
+        POL["策略引擎<br/>场景判定 + 迟滞状态机<br/>交互窗口 / 启动窗口"]
+        JRN["Fail-Closed 还原日志<br/>.restore.journal (boot_id)"]
+    end
+
+    subgraph Kernel["内核接口（仅安全可控节点）"]
+        K1["cpufreq freq_qos<br/>scaling_max/min_freq<br/>(释放写 cpuinfo_max/min)"]
+        K2["cgroup v1/v2<br/>cpu.uclamp.max<br/>(百分比 / 0..1024 自动适配)"]
+        K3["hmbird_II (默认不动)<br/>仅 light / aggressive 实验项"]
+        K4["可选限流 (默认关闭)<br/>charge_ctrl 只降不升"]
+    end
+
+    E1 --> POL
+    E2 --> FG --> POL
+    E3 --> POL
+    POL --> JRN
+    JRN --> K1
+    JRN --> K2
+    JRN --> K3
+    JRN --> K4
+```
+
+---
+
+## 调度策略
+
+| 场景 | 触发条件 | 空闲频率上限 (`perf` / `prime`) | 交互 / 启动期间上限 | `cpu.uclamp.max` (`bg / sys-bg / fg / top-app`) | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| **日常 (`daily`)** | 亮屏默认 | `72%` / `62%`（随 `intensity` ±20%） | **100% / 100%** | `30 / 40 / 55 / 100` | 触摸或切应用 3s 内与原厂一致，离手后收紧高频 |
+| **省电 (`battery`)** | 电量 ≤ 20% 且未充电 / 手动 | `50%` / `45%` | `75%` / `65%` | `25 / 35 / 40 / 60` | 兼顾基本跟手与低电续航 |
+| **熄屏 (`sleep`)** | 熄屏 3 秒后（`screen_off_saver=1`） | `60%` / `50%` | 亮屏/电源键立即退出 | `20 / 30 / 30 / 100` | 不压 `top-app`，避免亮屏解锁与指纹识别卡顿 |
+| **游戏 (`game`)** | 精确命中 `games.conf` / 应用规则 | **100% / 100%（完全释放）** | **100% / 100%** | **交还系统** | 默认 `official` 清理全部改动交给风驰；`light`/`aggressive` 仅作实验项 |
+| **相机 (`camera`)** | 命中主流相机包名 | **100% / 100%** | **100% / 100%** | `30 / 40 / 55 / 100` | 厂商有独立 `hmbird` 相机场景，不压频 |
+| **满速 (`perf`)** | 手动指定 / 应用规则 | **100% / 100%** | **100% / 100%** | `40 / 50 / 70 / 100` | 释放全频上限，仅轻约束后台 |
+| **自定义 (`custom`)** | `apps.conf` 按应用配置 | 自定义 `20–100%` + 可选地板 | 同自定义值 | `30 / 40 / 55 / 100` | 覆盖自动场景，改动即时生效 |
+
+> [!TIP]
+> `games.conf` 已合并 AsoulOpt 公开游戏清单（175+ 完整包名，严格按完整包名精确匹配，避免子串误判），也可通过 WebUI「应用」页或 `ctl.sh pkg add <包名>` 自由增删。
+
+---
+
+## v1.x → v2.0 核心重构对比
+
+| 维度 | v1.x 旧实现 | v2.0 重构实现 |
+| --- | --- | --- |
+| **代码架构** | 单文件 `rust/cpu.rs` + 遗留 C / Shell 后端 | 16 个模块化 Rust 文件，零外部 crate，静态 PIE ELF |
+| **频率释放语义** | 依赖 `scaling_max_freq` 读回值判归属，温控降频后永久漏释放 | 直接写回 `cpuinfo_max_freq` / `cpuinfo_min_freq`，兼容 `freq_qos` 聚合语义 |
+| **前台与交互感知** | 每 10 秒 `dumpsys window` + 每秒扫 `/proc`，高开销且有锁竞争 | `inotify` 监听 `top-app/cgroup.procs` + `oom_score_adj` + `evdev` 触控/电源键 |
+| **日常功耗与流畅度** | 固定上限 + 默认关闭厂商输入加速（首帧响应变差） | 触控/启动放开上限 + 空闲裁顶；默认保留厂商输入加速（`kill_boost=0`） |
+| **崩溃恢复** | 仅内存快照，守护进程被杀后把改过的值误当成原值 | 持久化 `.restore.journal`（绑定 `boot_id`），重启/崩溃/卸载自动回放 |
+| **安全性** | APK 图标抠图经 shell 拼接；WebUI 存在 `innerHTML` XSS；`/status` 无鉴权 | 全部外部命令 `fork+execvp` 参数数组；WebUI 零 `innerHTML` + CSP；全接口 Token 鉴权 + 250ms HTTP 防慢连接阻塞 |
+| **无效/危险项清理** | 包含伪造温度「充电加速」、SCX 下无效的 `game_bg_cpus`、`target_loads`、`cpus_reserved` | 全部移除；旧版配置升级时自动备份（`config.ini.v1.bak`）并迁移 |
+
+---
+
+## 安全与稳定边界
+
+### 已落实的防护机制
+1. **Fail-Closed 还原日志**：所有写入节点前记录原始值与 `/proc/sys/kernel/random/boot_id`；写盘失败则拒绝修改硬件；`service.sh` 在守护进程异常退出后立即执行 `journal-restore`。
+2. **开机避让**：`service.sh` 等待 `sys.boot_completed=1` 与 cpufreq policy 就绪后再接管，避免把开机加速态误记为基线。
+3. **进程与通信隔离**：UNIX socket（`0600`）仅限 root；回环 HTTP 强制校验 `Host`、`Origin`、`X-Feather-Token`（除静态页面与 `/version` 外全接口鉴权），设置 `X-Frame-Options: DENY`、严格 CSP 与 250ms 读超时 / 250ms 轮询预算。
+4. **WebUI 防注入**：全部列表与规则渲染改用 `document.createElement` + `textContent`，彻底杜绝恶意 `appLabel` 借 `window.ksu.exec` 提权执行命令。
+
+### 刻意不做的事
+- **不改调速器（governor）与温控（thermal）**：绝不关闭或抬高温控墙，绝不卸载内核模块。
+- **不写 WALT 全局阈值**：不盲改 `sched_upmigrate` / `sched_downmigrate` / `hispeed_*`，不快照瞬态 `sched_boost`。
+- **不做伪造电池温度的「充电加速」**：保留的 `charge_ctrl`（默认 `0` 关闭）只降流或过温暂停，绝不欺骗温保。
+- **不做 SCX 下无效的多核绑核**：`hmbird_II` 源码确认多核亲和会被扩回全核；日常与默认游戏档不强制绑核。
+
+---
 
 ## 安装与使用
 
-1. 在 ROOT 管理器中从本地安装模块 ZIP，然后重启。
-2. KSU/APatch 可从模块 WebUI 进入；Magisk 点击模块“操作”打开浏览器界面。
-3. 首次保持 `auto + official`；升级会保留已有配置。
+### 兼容要求
+- **系统**：Android 15–17（SDK 35–37），`arm64-v8a`
+- **ROOT 管理器**：KernelSU / KernelSU Next / SukiSU / APatch / Magisk（无需 system/vendor 挂载，兼容元模块）
+- **硬件拓扑**：运行时自动探测 cpufreq policy、频点表、核心容量与屏幕刷新率，不硬编码机型
 
-~~~sh
-su -c 'sh /data/adb/modules/feather_tune/bin/ctl.sh status'
-su -c 'sh /data/adb/modules/feather_tune/bin/ctl.sh doctor'
-~~~
+### 安装步骤
+1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v2.0.0.zip`，在 ROOT 管理器中刷入并重启。
+   - 若从 v1.x 升级，安装器会自动备份旧配置至 `/data/adb/feather/config.ini.v1.bak` 并完成无感迁移，同时追加新版游戏名单（不删用户自定义项）。
+2. **打开 WebUI**：
+   - **KernelSU / SukiSU / APatch**：直接在模块列表点击「WebUI」。
+   - **Magisk（或禁用 `ksu.exec` 的环境）**：点击模块「操作」按钮，自动唤起带鉴权令牌的本地浏览器界面（`http://127.0.0.1:7891/`）。
+3. **推荐配置**：保持默认的 `mode=auto` + `game_mode=official` + `touch_aware=1` 即可。
 
-配置管理、关闭调优及采样方法见[使用说明](docs/USAGE.md)。
+### 常用命令（Android Root Shell）
+```sh
+CTL=/data/adb/modules/feather_tune/bin/ctl.sh
 
-## 文档
+su -c "sh $CTL status"            # 查看实时场景、上限、前台识别来源与还原日志计数
+su -c "sh $CTL doctor"            # 全量环境诊断（拓扑、WALT、hmbird、uclamp、输入设备）
+su -c "sh $CTL mode auto"         # 切换模式：auto | daily | battery | game | perf
+su -c "sh $CTL set intensity 50"  # 调整空闲省电强度（0~100，默认 50）
+su -c "sh $CTL pkg add <包名>"     # 将应用加入游戏名单（精确包名）
+su -c "sh $CTL restore"           # 立刻停手并还原全部节点修改
+```
 
-- [变更说明](CHANGELOG.md)
-- [构建与测试](docs/BUILD.md)
-- [SM8850 / WALT / hmbird 源码研究](docs/RESEARCH_2026-12-04.md)
-- [当前版本验证记录](docs/VALIDATION_1.5.1.md)
+---
 
-## 参考与许可
+## 构建与验证
 
-参考[一加内核](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850/tree/oneplus/sm8850_b_16.0.0_oneplus_15)、[配套厂商模块](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850)、[MW_CpuTurboScheduler](https://github.com/MoWei-2077/MW_CpuTurboScheduler) 和 [AsoulOpt](https://github.com/nakixii/Magisk_AsoulOpt)。本项目 WebUI 采用 MIUIX 视觉风格。
+### 目录结构
+```text
+FeatherTune/
+├── rust/                # 16 个模块化 Rust 源码（零外部 crate）
+│   ├── main.rs          # 单线程 poll 事件循环与 CLI 入口
+│   ├── policy.rs        # 场景状态机、迟滞与交互窗口
+│   ├── freq.rs          # cpufreq 上限/地板与 freq_qos 语义处理
+│   ├── fg.rs            # top-app cgroup + oom_score_adj 前台识别
+│   ├── events.rs        # inotify 事件监视
+│   ├── input.rs         # 只读 evdev 触摸屏与电源键监听
+│   ├── hmbird.rs        # 风驰 hmbird_II 探测与实验钩子
+│   ├── tune.rs          # cgroup uclamp.max / 静态 boost / I/O
+│   ├── journal.rs       # boot_id 绑定的 fail-closed 还原日志
+│   ├── charge.rs        # 电池遥测与可选降流保护（默认关闭）
+│   ├── net.rs           # 0600 UNIX socket + 令牌认证回环 HTTP
+│   ├── icon.rs          # 参数数组 + 异步子进程 APK 图标提取
+│   └── cfg.rs / cmd.rs / topo.rs / state.rs / util.rs
+├── module/              # 可刷入模块文件（service/customize/uninstall/action/webroot/etc）
+├── tests/               # 假 Android 树 + 端到端 / 策略回归 / WebUI 桥 / 打包测试
+├── tools/               # ARM64 交叉编译、build-info 校验与全量发布验证脚本
+├── docs/                # 重构设计、代码审计、验证记录与使用/构建文档
+└── build.py             # LF 归一化、ELF 校验、Unix 权限打包与源码归档
+```
 
-使用 [GPL-3.0](LICENSE) 许可。
+### 一键验证与打包（Linux / WSL）
+需要 `rustc`（含 `aarch64-unknown-linux-gnu` target）、`aarch64-linux-gnu-gcc`、`qemu-aarch64-static`、`python3`、`node`：
+
+```bash
+# 全量验证（clippy/check + x86 回归 + 编译静态 ARM64 + qemu-aarch64 回归 + 哈希校验）
+bash tools/validate_release.sh
+
+# 打包模块 ZIP、SHA-256 校验与 GPL 对应源码包（输出至 dist/）
+python3 build.py
+```
+
+---
+
+## 文档索引
+
+| 文档 | 内容 |
+| --- | --- |
+| [docs/REFACTOR_v2.md](docs/REFACTOR_v2.md) | v2.0 重构设计依据：内核源码硬事实、参考项目取舍与刻意不做的边界 |
+| [docs/AUDIT_v2.0.md](docs/AUDIT_v2.0.md) | 两轮代码审计完整报告（1 高危 / 10 中危 / 10 低危修复与保留边界） |
+| [docs/VALIDATION_2.0.md](docs/VALIDATION_2.0.md) | x86_64 与 AArch64（`qemu-aarch64-static`）回归记录、产物哈希与未真机验证声明 |
+| [docs/USAGE.md](docs/USAGE.md) | 详细配置项说明、WebUI 通道排查与 CLI 完整命令手册 |
+| [docs/BUILD.md](docs/BUILD.md) | 本地与交叉编译环境配置指南 |
+| [docs/HMBIRD.md](docs/HMBIRD.md) | 一加风驰内核（`hmbird_II` / `sched_ext`）机制分析与对照记录 |
+| [CHANGELOG.md](CHANGELOG.md) | 全版本变更日志 |
+
+---
+
+## 参考与致谢
+
+- 内核与厂商模块：[OnePlusOSS/android_kernel_oneplus_sm8850](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850/tree/oneplus/sm8850_b_16.0.0_oneplus_15) · [android_kernel_modules_and_devicetree_oneplus_sm8850](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850)
+- 开源调度参考：[uperf](https://github.com/yc9559/uperf) · [fas-rs](https://github.com/shadow3aaa/fas-rs) · [MW_CpuTurboScheduler](https://github.com/MoWei-2077/MW_CpuTurboScheduler) · [Encore Tweaks](https://github.com/Rem01Gaming/encore) · [Magisk_AsoulOpt](https://github.com/nakixii/Magisk_AsoulOpt) · [KTweak](https://github.com/tytydraco/KTweak)
+
+## 许可协议
+
+本项目采用 **[GPL-3.0](LICENSE)** 开源协议；发布二进制时同步提供对应源码归档（`FeatherTune_<version>_source.zip`）。

@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' ksu: blob: data: http://127.0.0.1:7891; connect-src 'self' http://127.0.0.1:7891; object-src 'none'; base-uri 'none'; form-action 'none';">
 <title>羽量调校</title>
 <link rel="stylesheet" href="style.css">
 </head>
@@ -78,11 +79,15 @@
         <label class="switch"><input type="checkbox" data-key="auto_game"><i></i></label>
       </div>
       <div class="row">
-        <div class="row-main"><span class="row-title">熄屏省电</span><span class="row-sub">锁屏后压到最低档</span></div>
+        <div class="row-main"><span class="row-title">熄屏省电</span><span class="row-sub">熄屏 3 秒后只裁掉高频段，电源键/亮屏立即退出</span></div>
         <label class="switch"><input type="checkbox" data-key="screen_off_saver"><i></i></label>
       </div>
       <div class="row">
-        <div class="row-main"><span class="row-title">线程归位</span><span class="row-sub">仅实验游戏档按规则处理，官方档不绑核</span></div>
+        <div class="row-main"><span class="row-title">触控感知上限</span><span class="row-sub">手指在屏幕上时放开上限，离手后收紧</span></div>
+        <label class="switch"><input type="checkbox" data-key="touch_aware"><i></i></label>
+      </div>
+      <div class="row">
+        <div class="row-main"><span class="row-title">线程归位</span><span class="row-sub">仅「激进」游戏档按规则处理，官方档不绑核</span></div>
         <label class="switch"><input type="checkbox" data-key="thread_opt"><i></i></label>
       </div>
     </div>
@@ -90,11 +95,7 @@
     <div class="section-title">充电</div>
     <div class="group card">
       <div class="row">
-        <div class="row-main"><span class="row-title">充电加速</span><span class="row-sub">旧版实验功能，默认关闭；会改变厂商收到的温度信息</span></div>
-        <label class="switch"><input type="checkbox" data-key="accel_ctrl"><i></i></label>
-      </div>
-      <div class="row">
-        <div class="row-main"><span class="row-title">充电控制</span><span class="row-sub">可选限流实验，默认关闭；节点与生效条件依固件而定</span></div>
+        <div class="row-main"><span class="row-title">充电限流</span><span class="row-sub">只降不升，默认关闭；节点与生效条件依固件而定</span></div>
         <label class="switch"><input type="checkbox" data-key="charge_ctrl"><i></i></label>
       </div>
       <div class="row">
@@ -118,7 +119,7 @@
         <span class="val" id="stHm">—</span>
       </div>
       <div class="row">
-        <div class="row-main"><span class="row-title">已关闭厂商 boost</span><span class="row-sub">触控/输入频率冲刺</span></div>
+        <div class="row-main"><span class="row-title">已关闭厂商 boost</span><span class="row-sub">默认保留厂商触控加速</span></div>
         <span class="val" id="stBoost">—</span>
       </div>
       <div class="row">
@@ -129,7 +130,7 @@
 
     <div class="card note">
       <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8h.01M11 12h1v4h1"/></svg>
-      <p>游戏里若 Oplus 风驰（hmbird）已接管调速器，本模块会自动让出频率控制权，只改系数与线程归位，避免两套逻辑互相打架。</p>
+      <p>游戏场景默认「官方」：模块清理自己的全部修改（上限、uclamp、boost），频率与任务放置完全交给系统/风驰，避免两套逻辑互相打架。</p>
     </div>
   </section>
 
@@ -152,7 +153,7 @@
       </div>
       <input type="range" id="intensity" min="0" max="100" step="5" value="50">
       <div class="slider-legend"><span>更流畅</span><span>更省电</span></div>
-      <p class="hint">强度只作用于日常/省电/熄屏，游戏场景不受影响。</p>
+      <p class="hint">强度只作用于日常/省电/熄屏的空闲上限；触控与启动期间和游戏场景不受影响。</p>
     </div>
 
     <div class="section-title">游戏档策略</div>
@@ -160,7 +161,7 @@
       <div class="row" style="padding:14px 16px 6px">
         <div class="row-main">
           <span class="row-title">交给系统（官方调法）</span>
-          <span class="row-sub">不写频率、不绑核、不动 hmbird 参数</span>
+          <span class="row-sub">清理模块修改，不写频率、不绑核、不动 hmbird 参数</span>
         </div>
       </div>
       <div class="segwrap" style="padding:0 16px 14px">
@@ -185,20 +186,16 @@
     <div class="section-title">其它</div>
     <div class="group card">
       <div class="row">
-        <div class="row-main"><span class="row-title">关闭厂商触控加速</span><span class="row-sub">省掉每次点击的频率冲刺</span></div>
+        <div class="row-main"><span class="row-title">关闭厂商触控加速</span><span class="row-sub">不推荐：日常上限已约束其功耗，关闭会损失首帧响应</span></div>
         <label class="switch"><input type="checkbox" data-key="kill_boost"><i></i></label>
       </div>
       <div class="row">
-        <div class="row-main"><span class="row-title">启动瞬间放开</span><span class="row-sub">切 App 后 4 秒内不压频</span></div>
+        <div class="row-main"><span class="row-title">启动瞬间放开</span><span class="row-sub">切换应用后 3 秒内不压频</span></div>
         <label class="switch"><input type="checkbox" data-key="launch_boost"><i></i></label>
       </div>
       <div class="row">
         <div class="row-main"><span class="row-title">I/O 预读优化</span><span class="row-sub">read_ahead 256K，关 iostats</span></div>
         <label class="switch"><input type="checkbox" data-key="io_tune"><i></i></label>
-      </div>
-      <div class="row">
-        <div class="row-main"><span class="row-title">GPU 省电</span><span class="row-sub">关闭常开时钟与总线分离</span></div>
-        <label class="switch"><input type="checkbox" data-key="gpu_tune"><i></i></label>
       </div>
     </div>
   </section>
@@ -292,8 +289,8 @@
 
     <div class="section-title">关于</div>
     <div class="card about">
-      <p><b>羽量调校 FeatherTune v1.2.8</b></p>
-      <p class="hint">面向 OnePlus 15 / SM8850 的场景化功耗调校。C 守护进程常驻（1Hz，零 fork），日常按负载收紧频率上限并压制厂商 boost；游戏场景与 Oplus 风驰协同，接管线程归位与调速器系数。</p>
+      <p><b>羽量调校 FeatherTune v2.0.0</b></p>
+      <p class="hint">面向 SM8850 的场景化功耗调校。Rust 守护进程事件驱动（inotify + 触控事件），日常触控时放开、空闲时只裁掉低能效高频段；游戏交还风驰。所有修改记入还原日志，不改温控与调速器。</p>
       <p class="hint">兼容 Android 15–17 · KernelSU / Magisk / APatch · 元模块环境<br>WebUI 双通道：内核接口 / <code>http://127.0.0.1:7891/</code></p>
     </div>
   </section>

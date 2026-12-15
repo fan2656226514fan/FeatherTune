@@ -1,9 +1,10 @@
 #!/system/bin/sh
 MODDIR=$(CDPATH= cd "${0%/*}" 2>/dev/null && pwd -P) || exit 1
 DATA=${FEATHER_DATA:-/data/adb/feather}
-# Stop supervision first. Only the running Rust process restores its own snapshots.
-# Do not write cpuinfo_max_freq/min_freq into live frequency controls here.
-sh "$MODDIR/service.sh" stop || exit 1
-rm -f "$DATA/state" "$DATA"/*.tmp "$DATA"/.seen.* "$DATA/.rules.clean" 2>/dev/null
-# Preserve user configuration and the stop marker through uninstall cleanup.
+# 先停监督与守护进程（守护进程退出时会还原自己的全部修改）
+sh "$MODDIR/service.sh" stop
+# 兜底：守护进程若被强杀，按还原日志回放（只回放本次开机产生的记录）
+[ -x "$MODDIR/bin/feather" ] && FEATHER_DATA="$DATA" FEATHER_MODDIR="$MODDIR" "$MODDIR/bin/feather" journal-restore >/dev/null 2>&1
+rm -f "$DATA/state" "$DATA"/*.tmp* "$DATA"/.*.tmp* "$DATA/.restore.journal" "$DATA/control.sock" "$DATA/featherd-daemon.pid" 2>/dev/null
+# 保留用户配置，便于重装后沿用
 exit 0

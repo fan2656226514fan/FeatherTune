@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Focused daemon regressions using a private fake Android filesystem tree."""
+"""v2 守护进程的定向回归：私有假文件树 + 真二进制。
+
+    FEATHER_TEST_BIN=/path/feather python3 tests/test_policy_regressions.py
+"""
 from __future__ import annotations
 
 import os
-import re
 import shutil
 import signal
 import socket
@@ -14,7 +16,6 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-RUSTC = os.environ.get("RUSTC", "/root/.cargo/bin/rustc")
 
 
 def wait_for(check, timeout=8.0, message="condition"):
@@ -29,225 +30,275 @@ def wait_for(check, timeout=8.0, message="condition"):
 class PolicyRegressions(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.build_dir = tempfile.TemporaryDirectory(prefix="feather-policy-build-")
-        cls.binary = Path(cls.build_dir.name) / "feather"
-        subprocess.run(
-            [RUSTC, "--edition", "2021", "-O", str(ROOT / "rust" / "main.rs"), "-o", str(cls.binary)],
-            check=True,
-        )
+        cls.build = tempfile.TemporaryDirectory(prefix="feather-policy-build-")
+        env_bin = os.environ.get("FEATHER_TEST_BIN")
+        if env_bin:
+            cls.binary = Path(env_bin)
+        else:
+            cls.binary = Path(cls.build.name) / "feather"
+            rustc = shutil.which("rustc") or str(Path.home() / ".cargo/bin/rustc")
+            subprocess.run([rustc, "--edition", "2021", "-O", str(ROOT / "rust/main.rs"), "-o", str(cls.binary)], check=True)
 
     @classmethod
     def tearDownClass(cls):
-        cls.build_dir.cleanup()
+        cls.build.cleanup()
 
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="feather-policy-test-")
+        self.temp = tempfile.TemporaryDirectory(prefix="feather-policy-")
         self.root = Path(self.temp.name)
         self.fake = self.root / "fake"
-        subprocess.run(["sh", str(ROOT / "tests" / "mkfake.sh"), str(self.fake)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["sh", str(ROOT / "tests/mkfake.sh"), str(self.fake)], check=True, stdout=subprocess.DEVNULL)
         self.data = self.root / "data"
         self.data.mkdir()
-        shutil.copy(ROOT / "module" / "etc" / "config.ini", self.data / "config.ini")
-        shutil.copy(ROOT / "module" / "etc" / "games.conf", self.data / "games.conf")
-        shutil.copy(ROOT / "module" / "etc" / "rules.conf", self.data / "rules.conf")
-        (self.data / "games.conf").write_text((self.data / "games.conf").read_text() + "\ncom.test.game\n")
-        (self.data / "apps.conf").write_text("")
-        (self.data / "labels.conf").write_text("")
-        config = (self.data / "config.ini").read_text(encoding="utf-8")
-        settings = {
-            "enable": 1, "mode": "auto", "auto_game": 1, "game_mode": "official",
-            "launch_boost": 1, "boost_ms": 3000, "daemon_pin": 0,
-            "thread_opt": 0, "kill_boost": 1, "io_tune": 0, "gpu_tune": 0,
-            "charge_ctrl": 0, "accel_ctrl": 0,
-        }
-        for key, value in settings.items():
-            config, n = re.subn(rf"(?m)^{re.escape(key)}=.*$", f"{key}={value}", config)
-            if n == 0:
-                config += f"\n{key}={value}\n"
-        (self.data / "config.ini").write_text(config, encoding="utf-8")
-
+        for name in ("config.ini", "games.conf", "rules.conf", "apps.conf", "labels.conf"):
+            shutil.copy(ROOT / "module/etc" / name, self.data / name)
+        with (self.data / "games.conf").open("a") as f:
+            f.write("\ncom.test.game\n")
+        cfg = (self.data / "config.ini").read_text(encoding="utf-8")
+        cfg = cfg.replace("boost_ms=3000", "boost_ms=600").replace("daemon_pin=1", "daemon_pin=0")
+        (self.data / "config.ini").write_text(cfg, encoding="utf-8")
         self.moddir = self.root / "module"
         self.moddir.mkdir()
-        self.win_fg = self.data / "window_fg"
-        self.win_fg.write_text("com.test.game\n")
-        fakebin = self.root / "fakebin"
+        self.cg = self.fake / "sys/fs/cgroup"
+        self.cpu = self.fake / "sys/devices/system/cpu/cpufreq"
+        fakebin = self.root / "bin"
         fakebin.mkdir()
-        dumpsys = fakebin / "dumpsys"
-        dumpsys.write_text(
-            "#!/bin/sh\ncase \"$*\" in\n"
-            "  *window*) [ -s \"$FAKE_WIN_FG\" ] && echo \"mCurrentFocus=Window{ u0 $(cat \"$FAKE_WIN_FG\")/.MainActivity}\" ;;\n"
-            "  *activity*) [ -s \"$FAKE_WIN_FG\" ] && echo \"topResumedActivity=ActivityRecord{ u0 $(cat \"$FAKE_WIN_FG\")/.MainActivity}\" ;;\n"
-            "esac\nexit 0\n"
-        )
-        dumpsys.chmod(0o755)
-
-        self.cgroup = self.fake / "sys" / "fs" / "cgroup"
-        self.proc = self.fake / "proc"
-        self.cpu = self.fake / "sys" / "devices" / "system" / "cpu" / "cpufreq"
-        self.original_uclamp = {"top-app": "93.00", "foreground": "84.00", "background": "71.00", "system-background": "62.00"}
-        for group, value in self.original_uclamp.items():
-            (self.cgroup / group / "cpu.uclamp.max").write_text(value)
-        self.env = os.environ.copy()
-        self.env.update({
-            "FEATHER_DATA": str(self.data),
-            "FEATHER_CPU_ROOT": str(self.fake / "sys" / "devices" / "system" / "cpu"),
-            "FEATHER_CGROUP_ROOT": str(self.cgroup),
-            "FEATHER_CPUCTL_ROOT": str(self.cgroup),
-            "FEATHER_SYS_ROOT": str(self.fake / "sys"),
-            "FEATHER_PROC_ROOT": str(self.proc),
-            "FEATHER_HMBIRD_SYS": str(self.proc / "sys" / "hmbird_II"),
-            "FEATHER_MODDIR": str(self.moddir),
-            "FEATHER_WR_TRACE": str(self.data / "wr.trace"),
-            "FEATHER_HTTP_PORT": str(self._free_port()),
-            "FAKE_WIN_FG": str(self.win_fg),
-            "PATH": str(fakebin) + os.pathsep + os.environ.get("PATH", ""),
-        })
+        for t in ("dumpsys", "settings", "getprop", "pm"):
+            (fakebin / t).write_text("#!/bin/sh\nexit 0\n")
+            (fakebin / t).chmod(0o755)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        self.env = dict(os.environ,
+                        FEATHER_DATA=str(self.data), FEATHER_MODDIR=str(self.moddir),
+                        FEATHER_CPU_ROOT=str(self.fake / "sys/devices/system/cpu"),
+                        FEATHER_CGROUP_ROOT=str(self.cg), FEATHER_CPUCTL_ROOT=str(self.cg),
+                        FEATHER_SYS_ROOT=str(self.fake / "sys"), FEATHER_PROC_ROOT=str(self.fake / "proc"),
+                        FEATHER_DEV_ROOT=str(self.root / "nodev"),
+                        FEATHER_HMBIRD_SYS=str(self.fake / "proc/sys/hmbird_II"),
+                        FEATHER_HTTP_PORT=str(port),
+                        PATH=str(fakebin) + os.pathsep + os.environ.get("PATH", ""))
         self.daemon = None
-
-    @staticmethod
-    def _free_port():
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            return sock.getsockname()[1]
 
     def tearDown(self):
         if self.daemon is not None and self.daemon.poll() is None:
+            self.daemon.send_signal(signal.SIGTERM)
             try:
-                self._socket_command("stop")
-                self.daemon.wait(timeout=3)
-            except Exception:
-                self.daemon.send_signal(signal.SIGTERM)
-                try:
-                    self.daemon.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    self.daemon.kill()
-                    self.daemon.wait()
+                self.daemon.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.daemon.kill()
+                self.daemon.wait()
         self.temp.cleanup()
 
-    def _start(self, initial_profile="game"):
-        self.daemon = subprocess.Popen([str(self.binary), "run"], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        wait_for(lambda: (self.data / "control.sock").exists(), message="daemon socket")
-        self._wait_profile(initial_profile)
+    # ----------------------------------------------------------- helpers
+    def start(self, profile="game"):
+        self.daemon = subprocess.Popen([str(self.binary), "run"], env=self.env, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, start_new_session=True)
+        wait_for(lambda: (self.data / "control.sock").exists(), message="socket")
+        wait_for(lambda: self.status().get("profile") == profile, message=f"profile {profile}")
 
-    def _socket_command(self, command):
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(3)
-        sock.connect(str(self.data / "control.sock"))
-        sock.sendall((command + "\n").encode())
-        sock.shutdown(socket.SHUT_WR)
-        chunks = []
+    def cmd(self, line):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(5)
+        s.connect(str(self.data / "control.sock"))
+        s.sendall((line + "\n").encode())
+        s.shutdown(socket.SHUT_WR)
+        out = b""
         while True:
-            part = sock.recv(65536)
+            part = s.recv(65536)
             if not part:
                 break
-            chunks.append(part)
-        sock.close()
-        return b"".join(chunks).decode(errors="replace")
+            out += part
+        s.close()
+        return out.decode(errors="replace")
 
-    def _state(self):
+    def status(self):
         try:
-            return dict(line.split("=", 1) for line in (self.data / "state").read_text().splitlines() if "=" in line)
-        except FileNotFoundError:
+            return dict(l.split("=", 1) for l in self.cmd("status").splitlines() if "=" in l)
+        except OSError:
             return {}
 
-    def _wait_profile(self, profile, timeout=8):
-        wait_for(lambda: self._state().get("profile") == profile, timeout, f"profile {profile}")
+    def fg(self, *pids):
+        (self.cg / "top-app/cgroup.procs").write_text("\n".join(str(p) for p in pids) + "\n")
 
-    def _set_foreground(self, package, pid):
-        proc_dir = self.proc / str(pid)
-        proc_dir.mkdir(exist_ok=True)
-        (proc_dir / "cmdline").write_text(package)
-        (self.cgroup / "top-app" / "cgroup.procs").write_text(str(pid))
-        self.win_fg.write_text(package + "\n")
+    def caps(self):
+        return tuple((self.cpu / p / "scaling_max_freq").read_text().strip() for p in ("policy0", "policy6"))
 
-    def _caps(self):
-        return tuple((self.cpu / policy / "scaling_max_freq").read_text().strip() for policy in ("policy0", "policy6"))
+    def uclamp(self, group):
+        return (self.cg / group / "cpu.uclamp.max").read_text().strip()
 
-    def test_official_game_releases_daily_cap_and_socket_flood_does_not_tick(self):
-        self._start()
-        self.assertEqual({g: (self.cgroup / g / "cpu.uclamp.max").read_text().strip() for g in self.original_uclamp}, self.original_uclamp)
-        self.assertEqual((self.cpu / "policy0" / "scaling_min_freq").read_text().strip(), "300000")
-        self.assertEqual((self.cgroup / "background" / "cpuset.cpus").read_text().strip(), "0-7")
-        self.assertEqual((self.proc / "sys" / "hmbird_II" / "frame_per_sec").read_text().strip(), "120")
-        self.assertEqual((self.proc / "sys" / "walt" / "sched_boost").read_text().strip(), "1")
+    # ------------------------------------------------------------- tests
+    def test_socket_flood_does_not_shorten_hysteresis(self):
+        self.start()
+        self.fg(1111, 5555)
+        for _ in range(20):
+            self.cmd("status")
+        time.sleep(0.3)
+        self.assertEqual(self.status().get("profile"), "game", "离开游戏必须满 3 秒迟滞，命令流量不能计时")
+        wait_for(lambda: self.status().get("profile") == "daily", 7, "daily")
 
-        self._set_foreground("com.test.app", 5555)
-        for _ in range(10):
-            self._socket_command("status")
-        time.sleep(0.2)
-        self.assertEqual(self._state().get("profile"), "game", "socket requests must not count as debounce ticks")
-        self._wait_profile("daily", timeout=7)
-        wait_for(lambda: int(self._caps()[0]) < 3628800, timeout=5, message="daily cap after launch boost")
-        daily_caps = self._caps()
-        self.assertLess(int(daily_caps[0]), 3628800)
-        active_uclamp = {g: (self.cgroup / g / "cpu.uclamp.max").read_text().strip() for g in self.original_uclamp}
-        self.assertEqual(active_uclamp["background"], "30.00")
-        self.assertEqual((self.proc / "sys" / "walt" / "sched_boost").read_text().strip(), "0")
-        self.assertEqual(active_uclamp["foreground"], "55.00")
+    def test_game_entry_releases_even_when_readback_is_thermally_lower(self):
+        self.fg(1111, 5555)
+        self.start("daily")
+        wait_for(lambda: self.caps()[0] == "2611200", 4, "daily cap")
+        (self.cpu / "policy0/scaling_max_freq").write_text("1555200")  # 温控压低有效值
+        self.fg(1111, 4242)
+        wait_for(lambda: self.status().get("profile") == "game", 3, "game")
+        self.assertEqual(self.caps(), ("3628800", "4608000"))
 
-        self._set_foreground("com.test.game", 4242)
-        self._wait_profile("game", timeout=4)
-        self.assertEqual(self._caps(), ("3628800", "4608000"), "release module-owned daily caps on game entry")
-        self.assertEqual((self.proc / "sys" / "walt" / "sched_boost").read_text().strip(), "1")
-        self.assertEqual({g: (self.cgroup / g / "cpu.uclamp.max").read_text().strip() for g in self.original_uclamp}, self.original_uclamp)
-        self.assertEqual((self.cpu / "policy0" / "scaling_min_freq").read_text().strip(), "300000")
-        self.assertEqual((self.cgroup / "background" / "cpuset.cpus").read_text().strip(), "0-7")
-
-    def test_perf_and_restore_preserve_an_external_lower_cap(self):
-        self._set_foreground("com.test.app", 5555)
-        self._start("daily")
-        wait_for(lambda: int((self.cpu / "policy0" / "scaling_max_freq").read_text().strip()) < 3628800, timeout=7, message="daily cap")
-        wait_for(lambda: int((self.cpu / "policy0" / "scaling_max_freq").read_text().strip()) == 2611200, timeout=5, message="daily cap after launch boost")
-
-        external_cap = "1900800"
-        (self.cpu / "policy0" / "scaling_max_freq").write_text(external_cap)
-        response = self._socket_command("mode perf")
-        self.assertIn("applied=perf", response)
-        self.assertEqual((self.cpu / "policy0" / "scaling_max_freq").read_text().strip(), external_cap, "100% profile must not lift an external lower cap")
-        self.assertEqual((self.cpu / "policy6" / "scaling_max_freq").read_text().strip(), "4608000")
-
-        response = self._socket_command("mode daily")
-        self.assertIn("applied=daily", response)
-        self.assertEqual((self.cpu / "policy0" / "scaling_max_freq").read_text().strip(), external_cap, "a lower profile must not raise an external lower cap")
-
-        result = subprocess.run([str(self.binary), "restore"], env=self.env, text=True, capture_output=True, timeout=4)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual((self.cpu / "policy0" / "scaling_max_freq").read_text().strip(), external_cap, "restore_all must preserve the external cap")
-
-    def test_launch_boost_caps_revert_at_monotonic_deadline(self):
-        self._set_foreground("com.test.app", 5555)
-        self._start("daily")
-        daily = lambda: int((self.cpu / "policy0" / "scaling_max_freq").read_text().strip()) < 3628800
-        wait_for(daily, timeout=7, message="initial launch boost expiry")
-        self._set_foreground("com.test.other", 6666)
-        wait_for(lambda: int((self.cpu / "policy0" / "scaling_max_freq").read_text().strip()) == 3628800, timeout=3, message="launch boost cap")
-        wait_for(daily, timeout=5, message="launch boost cap restoration")
-
-    def test_restore_rpc_and_stop_only_target_daemon(self):
-        self._start()
-        result = subprocess.run([str(self.binary), "restore"], env=self.env, text=True, capture_output=True, timeout=4)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("ok=restored", result.stdout)
-        wait_for(lambda: self._state().get("profile") == "off", message="restored off state")
-        self.assertEqual(self._state().get("cfg_enable"), "0")
-        self.assertEqual(self._caps(), ("3628800", "4608000"))
-        result = subprocess.run([str(self.binary), "stop"], env=self.env, text=True, capture_output=True, timeout=6)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.daemon.wait(timeout=3)
-        self.assertEqual(self._state().get("profile"), "stopped")
-        self.assertEqual(self._caps(), ("3628800", "4608000"))
-
+    def test_restore_and_stop_only_target_daemon(self):
+        self.fg(1111, 5555)
+        self.start("daily")
+        wait_for(lambda: self.uclamp("background") == "30.00", 4, "uclamp applied")
+        r = subprocess.run([str(self.binary), "restore"], env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertIn("ok=restored", r.stdout)
+        wait_for(lambda: self.status().get("profile") == "off", 3, "off")
+        self.assertEqual(self.caps(), ("3628800", "4608000"))
+        self.assertEqual(self.uclamp("background"), "max")
+        self.assertFalse((self.data / ".restore.journal").exists())
+        r = subprocess.run([str(self.binary), "stop"], env=self.env, capture_output=True, text=True, timeout=8)
+        self.assertEqual(r.returncode, 0)
+        self.daemon.wait(timeout=4)
+        # 复用 PID：pid 文件指向测试进程本身，stop 不能误杀
         (self.data / "featherd-daemon.pid").write_text(str(os.getpid()))
-        subprocess.run([str(self.binary), "stop"], env=self.env, check=True, timeout=3)
+        subprocess.run([str(self.binary), "stop"], env=self.env, check=True, timeout=8)
         os.kill(os.getpid(), 0)
-        self.assertEqual(self._caps(), ("3628800", "4608000"), "stale/reused PID must not trigger hardware restore")
 
     def test_disable_marker_restores_then_exits(self):
-        self._start()
+        self.fg(1111, 5555)
+        self.start("daily")
+        wait_for(lambda: self.caps()[0] == "2611200", 4, "daily cap")
         (self.moddir / "disable").write_text("")
         self.daemon.wait(timeout=4)
-        self.assertEqual(self._state().get("profile"), "stopped")
-        self.assertEqual(self._caps(), ("3628800", "4608000"))
+        self.assertEqual(self.caps(), ("3628800", "4608000"))
+        self.assertEqual(self.uclamp("foreground"), "max")
+
+    def test_raw_uclamp_interface_round_trips(self):
+        for g in ("background", "system-background", "foreground", "top-app"):
+            (self.cg / g / "cpu.uclamp.max").write_text("1024\n")
+        self.fg(1111, 5555)
+        self.start("daily")
+        wait_for(lambda: self.uclamp("background") == "307", 4, "raw 30%")
+        self.assertEqual(self.uclamp("foreground"), "563")
+        self.fg(1111, 4242)
+        wait_for(lambda: self.status().get("profile") == "game", 3, "game")
+        self.assertEqual(self.uclamp("background"), "1024", "official 游戏必须还原原值")
+
+    def test_enable_zero_releases_everything_and_resumes(self):
+        self.fg(1111, 5555)
+        self.start("daily")
+        wait_for(lambda: self.caps()[0] == "2611200", 4, "daily cap")
+        self.assertIn("applied=", self.cmd("set enable 0"))
+        wait_for(lambda: self.caps() == ("3628800", "4608000"), 3, "released")
+        self.cmd("set enable 1")
+        wait_for(lambda: self.caps()[0] == "2611200", 4, "re-applied")
+
+    def test_app_rule_custom_caps(self):
+        (self.data / "apps.conf").write_text("com.test.app custom 50 40 0 0\n")
+        self.fg(1111, 5555)
+        self.start("custom")
+        wait_for(lambda: self.caps() == ("1555200", "1555200"), 4, "custom caps 50/40")
+
+    def test_custom_app_edit_applies_immediately(self):
+        self.fg(1111, 5555)
+        self.start("daily")
+        self.assertIn("ok=app:", self.cmd("app set com.test.app custom 50 40 0 0"))
+        self.assertEqual(self.caps(), ("1555200", "1555200"))
+        self.assertIn("ok=app:", self.cmd("app set com.test.app custom 75 65 0 0"))
+        self.assertEqual(self.caps(), ("2611200", "2880000"))
+        self.assertIn("ok=deleted:", self.cmd("app del com.test.app"))
+        self.assertEqual(self.status().get("profile"), "daily")
+
+    def test_charge_suspend_does_not_oscillate_when_status_changes(self):
+        ps = self.fake / "sys/class/power_supply/battery"
+        usb = self.fake / "sys/class/power_supply/usb"
+        self.fg(1111, 5555)
+        self.start("daily")
+        self.cmd("set charge_ctrl 1")
+        (usb / "online").write_text("1\n")
+        (ps / "capacity").write_text("50\n")
+        (ps / "temp").write_text("540\n")
+        (ps / "status").write_text("Charging\n")
+        wait_for(lambda: (ps / "input_suspend").read_text().strip() == "1", 4, "input_suspend=1")
+        # 模拟驱动在 input_suspend=1 后把 battery/status 改为 Not charging（线未拔）
+        (ps / "status").write_text("Not charging\n")
+        time.sleep(2.3)
+        self.assertEqual((ps / "input_suspend").read_text().strip(), "1", "线未拔且温度未降，不能振荡解除暂停")
+        self.assertEqual(self.status().get("chg_suspend"), "1")
+        # 拔线（usb/online=0）后必须立刻还原
+        (usb / "online").write_text("0\n")
+        wait_for(lambda: (ps / "input_suspend").read_text().strip() == "0", 4, "unplug restores suspend")
+        self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "6000000")
+
+    def test_charge_tick_respects_enable_zero(self):
+        ps = self.fake / "sys/class/power_supply/battery"
+        self.fg(1111, 5555)
+        self.start("daily")
+        self.cmd("set charge_ctrl 1")
+        (ps / "capacity").write_text("50\n")
+        (ps / "temp").write_text("500\n")
+        (ps / "status").write_text("Charging\n")
+        wait_for(lambda: (ps / "constant_charge_current_max").read_text().strip() == "4500000", 4, "75% limit")
+        self.assertIn("ok=restored", self.cmd("restore"))
+        self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "6000000")
+        time.sleep(2.3)
+        self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "6000000", "enable=0 时不能再次限流")
+
+    def test_screen_off_drops_caps_even_with_screen_off_saver_zero(self):
+        self.fg(1111, 5555)
+        self.start("daily")
+        self.cmd("set screen_off_saver 0")
+        self.cmd("set boost_ms 5000")
+        # 切应用触发启动放开窗口
+        p6 = self.fake / "proc/6666"
+        (p6 / "task/6666").mkdir(parents=True)
+        (p6 / "cmdline").write_text("com.test.other")
+        (p6 / "oom_score_adj").write_text("0")
+        self.fg(1111, 6666)
+        wait_for(lambda: self.caps() == ("3628800", "4608000"), 3, "launch boost lifted")
+        (self.fake / "sys/class/backlight/panel0-backlight/brightness").write_text("0\n")
+        wait_for(lambda: self.caps()[0] == "2611200", 3, "screen off tightens caps even with saver=0")
+
+    def test_hmbird_mode_transitions_clean_up_stale_nodes(self):
+        hm = self.fake / "proc/sys/hmbird_II"
+        self.start("game")
+        self.cmd("set hmbird_tune 1")
+        self.cmd("set game_mode aggressive")
+        wait_for(lambda: (hm / "coefficient").read_text().strip() == "1152,1024", 3, "aggressive coeff")
+        self.assertEqual((hm / "frame_per_sec").read_text().strip(), "165")
+        self.assertEqual((self.cpu / "policy0/scaling_min_freq").read_text().strip(), "1555200")
+        self.assertGreater(int(self.status().get("threads", "0")), 0)
+        # aggressive -> light：必须清理实验系数、地板、线程属性，保留 frame_per_sec
+        self.cmd("set game_mode light")
+        self.assertEqual((hm / "coefficient").read_text().strip(), "1024,1024")
+        self.assertEqual((self.cpu / "policy0/scaling_min_freq").read_text().strip(), "384000")
+        self.assertEqual(self.status().get("threads"), "0")
+        self.assertEqual((hm / "frame_per_sec").read_text().strip(), "165")
+        # 关闭 frame_per_sec 对齐：必须还原
+        self.cmd("set hmbird_frame_per_sec -1")
+        self.assertEqual((hm / "frame_per_sec").read_text().strip(), "120")
+
+    def test_external_config_edit_not_swallowed_by_status_poll(self):
+        self.fg(1111, 5555)
+        self.start("daily")
+        wait_for(lambda: self.caps()[0] == "2611200", 4, "daily cap")
+        conf = self.data / "config.ini"
+        text = conf.read_text(encoding="utf-8").replace("intensity=50", "intensity=80")
+        conf.write_text(text, encoding="utf-8")
+        st = conf.stat()
+        os.utime(conf, (st.st_atime, st.st_mtime + 2))
+        # 紧接着读 status（模拟 WebUI 抢在 inotify 前触发 cfg_load）
+        self.assertEqual(self.status().get("cfg_intensity"), "80")
+        wait_for(lambda: self.caps()[0] == "1900800", 2, "external config change still applied")
+
+    def test_startup_with_disable_marker_does_not_touch_hardware(self):
+        self.fg(1111, 5555)
+        (self.moddir / "disable").write_text("")
+        r = subprocess.run([str(self.binary), "run"], env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(self.caps(), ("3628800", "4608000"))
+        self.assertEqual(self.uclamp("background"), "max")
+        self.assertFalse((self.data / ".restore.journal").exists())
 
 
 if __name__ == "__main__":

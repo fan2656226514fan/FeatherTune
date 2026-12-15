@@ -1,5 +1,5 @@
 /* ============================================================================
-   羽量调校 · WebUI 逻辑  (v1.1)
+   羽量调校 · WebUI 逻辑  (v2.0)
    ---------------------------------------------------------------------------
    三条通道，按优先级探测：
      1. exec   —— 管理器的 ksu.exec（KernelSU / Magisk+MMRL / APatch）
@@ -26,11 +26,11 @@ const MOCK_STATE = {
   battery: '78', temp: '33', cap_perf: '2611200', cap_prime: '2854400',
   max_perf: '3628800', max_prime: '4608000', gov_perf: 'schedutil',
   gov_prime: 'schedutil', hmbird: '1', hmbird_live: '0', hmbird_tuned: '0',
-  threads: '0', boost_killed: '3', intensity: '50',
+  threads: '0', boost_killed: '0', intensity: '50', interactive: '0',
   runner: 'running', model: 'OnePlus 15 (PLK110)', android: '17', sdk: '37',
   cfg_enable: '1', cfg_mode: 'auto', cfg_intensity: '50', cfg_auto_game: '1',
-  cfg_thread_opt: '1', cfg_screen_off: '1', cfg_kill_boost: '1',
-  cfg_io: '1', cfg_gpu: '1', cfg_launch_boost: '1', games: '148'
+  cfg_thread_opt: '1', cfg_screen_off: '1', cfg_kill_boost: '0', cfg_touch_aware: '1',
+  cfg_io: '0', cfg_launch_boost: '1', games: '148'
 };
 const MOCK_GAMES = ['com.miHoYo.Yuanshen', 'com.miHoYo.hkrpg', 'com.tencent.tmgp.sgame',
   'com.kurogame.mingchao', 'com.hypergryph.arknights', 'com.mojang.minecraftpe'];
@@ -103,8 +103,8 @@ const WEB_TOKEN = (() => {
   return token;
 })();
 function httpNeedsToken(path) {
-  return !['/', '/index.html', '/style.css', '/app.js', '/favicon.ico', '/status', '/version',
-    '/games', '/rules', '/log'].includes(path.split('?')[0]);
+  // v2.0：除静态页面与版本号外，所有接口都要求令牌（前台应用、日志属于隐私）
+  return !['/', '/index.html', '/style.css', '/app.js', '/favicon.ico', '/version'].includes(path.split('?')[0]);
 }
 async function httpGetOn(base, path, ms = 1600) {
   if (httpNeedsToken(path) && !WEB_TOKEN) return 'err=missing_token\n';
@@ -135,8 +135,6 @@ function httpMap(cmd) {
   if (cmd.startsWith('app ')) return '/app?' + cmd.slice(4).split(/\s+/)
       .map((v, i) => (i === 0 ? 'op=' : i === 1 ? 'p=' : i === 2 ? 'm=' : i === 3 ? 'a=' : i === 4 ? 'b=' : i === 5 ? 'c=' : 'd=') + q(v))
       .join('&');
-  if (cmd === 'apps') return '/apps';
-  if (cmd === 'labels') return '/labels';
   if (cmd.startsWith('log')) return '/log?n=' + (cmd.split(/\s+/)[1] || 60);
   if (cmd.startsWith('pkg add ')) return '/games/add?p=' + q(cmd.slice(8).trim());
   if (cmd.startsWith('pkg del ')) return '/games/del?p=' + q(cmd.slice(8).trim());
@@ -213,12 +211,19 @@ function parseKV(txt) {
 }
 const $  = (s) => document.querySelector(s);
 const $$ = (s) => Array.from(document.querySelectorAll(s));
+function dom(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
 const fmtMHz = (khz) => {
   const n = parseInt(khz, 10);
   if (!n) return '—';
   return n >= 1000000 ? (n / 1000000).toFixed(2) + 'G' : Math.round(n / 1000) + 'M';
 };
-const PROFILE_CN = { daily: '均衡', battery: '省电', game: '游戏', perf: '满速', sleep: '熄屏' };
+const PROFILE_CN = { daily: '均衡', battery: '省电', game: '游戏', perf: '满速', sleep: '熄屏',
+  camera: '相机', custom: '自定义', off: '已停用', stopped: '已停止', starting: '启动中' };
 const TRANSPORT_CN = { exec: '内核接口', http: '本机端口', demo: '演示', '': '未连接' };
 
 let state = {};
@@ -324,7 +329,7 @@ function render() {
   const bp = parseInt(state.boost_probed || '0', 10);
   const bm = parseInt(state.boost_mode || '0', 10);
   const bsrc = bm === 1 ? 'WALT' : bm === 2 ? 'oplus_touch' : bm === 3 ? 'legacy' : '';
-  $('#stBoost').textContent = bk > 0 ? bk + ' 项' : (bp > 0 ? '节点不可写' : '无节点');
+  $('#stBoost').textContent = state.cfg_kill_boost !== '1' ? '保留厂商' : (bk > 0 ? bk + ' 项' : (bp > 0 ? '节点不可写' : '无节点'));
   if (bk > 0) $('#stBoost').title = `来源 ${bsrc}，候选存在 ${bp} 个`;
   $('#stBoost').classList.toggle('on', bk > 0);
   const tc = $('#stTransport');
@@ -336,37 +341,22 @@ function render() {
   const map = {
     auto_game: state.cfg_auto_game, thread_opt: state.cfg_thread_opt,
     screen_off_saver: state.cfg_screen_off, kill_boost: state.cfg_kill_boost,
-    launch_boost: state.cfg_launch_boost, io_tune: state.cfg_io, gpu_tune: state.cfg_gpu,
-    charge_ctrl: state.cfg_charge_ctrl, accel_ctrl: state.cfg_accel_ctrl
+    launch_boost: state.cfg_launch_boost, io_tune: state.cfg_io,
+    touch_aware: state.cfg_touch_aware, charge_ctrl: state.cfg_charge_ctrl
   };
   $$('.switch input').forEach((el) => {
     const k = el.dataset.key;
     if (k in map && map[k] !== undefined) el.checked = map[k] === '1';
   });
 
-  // 充电状态：加速中 / 暂停 / 限流百分比 / 未接管
+  // 充电状态：暂停 / 限流百分比 / 未接管
   const chgEl = $('#chgState');
   if (chgEl) {
     const suspended = state.chg_suspend === '1';
     const pct = parseInt(state.chg_last_pct || '-1', 10);
     const soc = parseInt(state.battery || '0', 10);
     const temp = parseInt(state.temp || '0', 10);
-    const accelOn = state.cfg_accel_ctrl === '1';
-    const accelLive = state.accel === '1';
-    const accelVal = parseInt(state.accel_spoof || '0', 10);
-    const accelStop = parseInt(state.cfg_accel_stop || '45', 10);
-    if (accelLive) {
-      const same = state.accel_eff === '2';
-      chgEl.textContent = same ? '加速中·同段' : '加速中';
-      chgEl.classList.add('on');
-      $('#chgSub').textContent = same
-        ? `${soc}% · 真实 ${temp}℃ 与伪装 ${(accelVal / 10).toFixed(1)}℃ 同段，功率不会变（机身发烫时才生效）`
-        : `${soc}% · 真实 ${temp}℃ → 伪装 ${(accelVal / 10).toFixed(1)}℃`;
-    } else if (accelOn && state.accel_blocked === '1') {
-      chgEl.textContent = '已退出';
-      chgEl.classList.remove('on');
-      $('#chgSub').textContent = `${soc}% · ${temp}℃ 到 ${accelStop}℃ 线，已还原真实温度`;
-    } else if (state.cfg_charge_ctrl !== '1' && !accelOn) {
+    if (state.cfg_charge_ctrl !== '1') {
       chgEl.textContent = '已关闭';
       chgEl.classList.remove('on');
       $('#chgSub').textContent = '不干预厂商充电曲线';
@@ -437,11 +427,11 @@ function render() {
   renderSceneTable(parseInt(slider.value, 10), p);
 }
 
-/* 场景上限表：与 daemon 侧 profile_pct() 同一套公式 */
+/* 场景空闲上限表：与 daemon 侧 policy::spec() 同一套公式（触控/启动期间日常档不限） */
 const SCENE_BASE = [
-  { key: 'sleep',   name: '熄屏', perf: 30,  prime: 25 },
+  { key: 'sleep',   name: '熄屏', perf: 60,  prime: 50 },
   { key: 'battery', name: '省电', perf: 50,  prime: 45 },
-  { key: 'daily',   name: '日常', perf: 72,  prime: 62 },
+  { key: 'daily',   name: '日常（空闲）', perf: 72,  prime: 62 },
   { key: 'game',    name: '游戏', perf: 100, prime: 100 }
 ];
 function scenePct(base, intensity) {
@@ -451,13 +441,17 @@ function scenePct(base, intensity) {
 function renderSceneTable(intensity, curProfile) {
   const box = $('#sceneRows');
   if (!box) return;
-  box.innerHTML = SCENE_BASE.map((s) => {
+  box.textContent = '';
+  SCENE_BASE.forEach((s) => {
     const fixed = s.key === 'game';
     const pf = fixed ? '满频' : scenePct(s.perf, intensity) + '%';
     const pr = fixed ? '满频' : scenePct(s.prime, intensity) + '%';
-    const on = (curProfile === s.key) ? ' cur' : '';
-    return `<div class="tr${on}"><span>${s.name}</span><span>${pf}</span><span>${pr}</span></div>`;
-  }).join('');
+    const row = dom('div', curProfile === s.key ? 'tr cur' : 'tr');
+    row.appendChild(dom('span', '', s.name));
+    row.appendChild(dom('span', '', pf));
+    row.appendChild(dom('span', '', pr));
+    box.appendChild(row);
+  });
 }
 
 /* ------------------------------------------------------------------- 开关 */
@@ -540,23 +534,31 @@ let gamesCache = [];
 let pickMode = false;
 
 function renderRules(text) {
+  const box = $('#rulesView');
+  if (!box) return;
   const rows = (text || '').split('\n')
     .map((l) => l.replace(/#.*$/, '').trim())
     .filter(Boolean)
     .map((l) => l.split(/\s+/))
     .filter((a) => a.length >= 3)
     .map((a) => ({ re: a[1], tgt: a[2] }));
-  if (!rows.length) { $('#rulesView').innerHTML = '<div class="empty">（空）</div>'; return; }
-  $('#rulesView').innerHTML = rows.map((r) => {
+  box.textContent = '';
+  if (!rows.length) {
+    box.appendChild(dom('div', 'empty', '（空）'));
+    return;
+  }
+  rows.forEach((r) => {
     const hot = (r.tgt === 'prime' || r.tgt === 'prime1');
-    return `<div class="rule-row"><code>${r.re.replace(/</g, '&lt;')}</code>` +
-           `<span class="tag${hot ? ' t-game' : ''}">${r.tgt}</span></div>`;
-  }).join('');
+    const row = dom('div', 'rule-row');
+    row.appendChild(dom('code', '', r.re));
+    row.appendChild(dom('span', hot ? 'tag t-game' : 'tag', r.tgt));
+    box.appendChild(row);
+  });
 }
 
 async function readRules() {
   if (TRANSPORT === 'exec') {
-    const r = await ksuExecOnce('cat ' + shellQuote(`/data/adb/modules/${MODID}/etc/rules.conf`));
+    const r = await ksuExecOnce('cat ' + shellQuote('/data/adb/feather/rules.conf'));
     return r || '';
   }
   const r = await httpGet('/rules');
@@ -626,46 +628,44 @@ function nativeInfo(pkgs) {
 }
 
 // 图标地址：管理器里优先用 ksu://icon（系统渲染，PNG），否则走 daemon 的抠图缓存。
-// v=3 是抠图算法版本：换算法时浏览器缓存也要失效。
-const ICON_VER = 3;
+// v=4 是抠图算法版本：换算法时浏览器缓存也要失效。
+const ICON_VER = 4;
 function daemonIcon(pkg) {
   return `${HTTP_BASE}/icon?p=${encodeURIComponent(pkg)}&v=${ICON_VER}`;
 }
 function iconSrc(pkg) {
-  return ksuObj() ? `ksu://icon/${pkg}` : daemonIcon(pkg);
+  return (ksuObj() && /^[A-Za-z0-9._-]+$/.test(pkg)) ? `ksu://icon/${pkg}` : daemonIcon(pkg);
 }
 // 一张图可能有两级来源：ksu://icon 失败 → daemon；再失败 → 首字母
-function bindIconFallback(box) {
-  box.querySelectorAll('img.ico').forEach((img) => {
-    const hide = () => {
-      img.style.display = 'none';
-      if (img.parentNode) img.parentNode.classList.add('ph');
-    };
-    const loadDaemon = async () => {
-      const url = img.getAttribute('data-fb');
-      img.removeAttribute('data-fb');
-      if (!url || !WEB_TOKEN) { hide(); return; }
-      const ac = new AbortController();
-      const timer = setTimeout(() => ac.abort(), 8000);
-      try {
-        const response = await fetch(url, { headers: { 'X-Feather-Token': WEB_TOKEN }, signal: ac.signal });
-        if (!response.ok || !(response.headers.get('Content-Type') || '').startsWith('image/')) { hide(); return; }
-        const blob = await response.blob();
-        if (!img.isConnected) return;
-        const objectUrl = URL.createObjectURL(blob);
-        const release = () => URL.revokeObjectURL(objectUrl);
-        img.addEventListener('load', release, { once: true });
-        img.addEventListener('error', release, { once: true });
-        img.src = objectUrl;
-      } catch (e) { hide(); }
-      finally { clearTimeout(timer); }
-    };
-    img.addEventListener('error', () => {
-      if (img.hasAttribute('data-fb')) loadDaemon();
-      else hide();
-    });
-    if (!img.hasAttribute('src')) loadDaemon();
+function bindIconImg(img) {
+  const hide = () => {
+    img.style.display = 'none';
+    if (img.parentNode) img.parentNode.classList.add('ph');
+  };
+  const loadDaemon = async () => {
+    const url = img.getAttribute('data-fb');
+    img.removeAttribute('data-fb');
+    if (!url || !WEB_TOKEN) { hide(); return; }
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 8000);
+    try {
+      const response = await fetch(url, { headers: { 'X-Feather-Token': WEB_TOKEN }, signal: ac.signal });
+      if (!response.ok || !(response.headers.get('Content-Type') || '').startsWith('image/')) { hide(); return; }
+      const blob = await response.blob();
+      if (!img.isConnected) return;
+      const objectUrl = URL.createObjectURL(blob);
+      const release = () => URL.revokeObjectURL(objectUrl);
+      img.addEventListener('load', release, { once: true });
+      img.addEventListener('error', release, { once: true });
+      img.src = objectUrl;
+    } catch (e) { hide(); }
+    finally { clearTimeout(timer); }
+  };
+  img.addEventListener('error', () => {
+    if (img.hasAttribute('data-fb')) loadDaemon();
+    else hide();
   });
+  if (!img.hasAttribute('src')) loadDaemon();
 }
 
 let labelsMap = {};
@@ -748,34 +748,50 @@ function renderApps() {
   $('#appCount').textContent = `${configured} 个已配置 / 共 ${appListCache.length} 个应用`;
 
   const box = $('#appList');
+  box.textContent = '';
   if (!list.length) {
-    box.innerHTML = '<div class="empty">没有匹配的应用</div>';
+    box.appendChild(dom('div', 'empty', '没有匹配的应用'));
     return;
   }
-  box.innerHTML = list.map((a) => {
+  list.forEach((a) => {
     const modeText = a.mode === 'follow' ? (a.game ? '游戏名单' : '跟随场景') : (MODE_CN[a.mode] || a.mode);
     const title = a.label || a.pkg.split('.').pop();
     const initial = (a.label || a.pkg.replace(/^com\.|^cn\.|^net\./, '')).charAt(0).toUpperCase();
     const src = iconSrc(a.pkg);
-    // ksu://icon 拿不到（系统应用不在管理器列表里）时，再退到 daemon 抠图
-    const imageSource = src.startsWith('ksu://')
-      ? `src="${src}" data-fb="${daemonIcon(a.pkg)}"` : `data-fb="${src}"`;
-    return `
-    <button class="row btn-row" data-pkg="${a.pkg}">
-      <span class="ico-wrap"><img class="ico" loading="lazy" decoding="async"
-        width="38" height="38" alt=""
-        ${imageSource}><i class="ph-l">${initial}</i></span>
-      <div class="row-main">
-        <span class="row-title">${title}</span>
-        <span class="row-sub">${a.pkg} · ${modeText}</span>
-      </div>
-      <span class="chip ${a.mode === 'follow' ? '' : 'on'}">${a.mode === 'follow' ? '—' : (MODE_CN[a.mode] || a.mode)}</span>
-    </button>`;
-  }).join('');
 
-  bindIconFallback(box);
-  box.querySelectorAll('[data-pkg]').forEach((btn) => {
-    btn.addEventListener('click', () => openSheet(btn.dataset.pkg));
+    const btn = dom('button', 'row btn-row');
+    btn.dataset.pkg = a.pkg;
+
+    const wrap = dom('span', 'ico-wrap');
+    const img = dom('img', 'ico');
+    img.setAttribute('loading', 'lazy');
+    img.setAttribute('decoding', 'async');
+    img.setAttribute('width', '38');
+    img.setAttribute('height', '38');
+    img.setAttribute('alt', '');
+    // ksu://icon 拿不到（系统应用不在管理器列表里）时，再退到 daemon 抠图
+    if (src.startsWith('ksu://')) {
+      img.setAttribute('src', src);
+      img.setAttribute('data-fb', daemonIcon(a.pkg));
+    } else {
+      img.setAttribute('data-fb', src);
+    }
+    wrap.appendChild(img);
+    wrap.appendChild(dom('i', 'ph-l', initial));
+    btn.appendChild(wrap);
+
+    const main = dom('div', 'row-main');
+    main.appendChild(dom('span', 'row-title', title));
+    main.appendChild(dom('span', 'row-sub', `${a.pkg} · ${modeText}`));
+    btn.appendChild(main);
+
+    const chip = dom('span', a.mode === 'follow' ? 'chip' : 'chip on',
+      a.mode === 'follow' ? '—' : (MODE_CN[a.mode] || a.mode));
+    btn.appendChild(chip);
+
+    btn.addEventListener('click', () => openSheet(a.pkg));
+    box.appendChild(btn);
+    bindIconImg(img);
   });
 }
 
@@ -909,6 +925,7 @@ $('#btnRetry')?.addEventListener('click', async () => {
   const tab = new URLSearchParams(hash).get('tab') || (hash.includes('=') ? '' : hash) || qs.get('tab');
   if (tab) showTab(tab);
 
-  if (!DEMO) setInterval(() => { if (TRANSPORT) refresh(); }, 3000);
+  // 页面不可见（切到后台）时停止轮询，避免 WebUI 自己耗电
+  if (!DEMO) setInterval(() => { if (TRANSPORT && !document.hidden) refresh(); }, 3000);
 })();
 

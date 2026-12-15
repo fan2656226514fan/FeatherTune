@@ -1,35 +1,36 @@
 // ============================================================================
-//  FeatherTune · 羽量调校 —— Rust 版共享状态
+//  state.rs —— 全局状态
 //
-//  这个文件只放「所有模块都要读写」的东西：路径、配置、拓扑、充电/加速节点、
-//  前台检测缓存、hmbird 快照、规则表。C 版是散落的 static 全局，这里收进一个
-//  State 结构，用 st() 取可变引用。
-//
-//  为什么用 static mut 而不是加锁：守护进程是单线程 poll 循环（和 C 版一样），
-//  所有入口都在同一个线程里串行调用，加锁只会引入额外开销。
+//  守护进程是单线程事件循环，所有入口（tick、socket、HTTP、inotify、输入事件）
+//  都在同一线程串行执行，因此用一个全局 State + st() 访问，不加锁。
+//  不变量：任何代码都不能跨线程调用 st()。
 // ============================================================================
 #![allow(static_mut_refs)]
 
-// ------------------------------------------------------------------ 常量 ----
-pub const APP_VER: &str = "v1.5.1-rc1";
-pub const APP_VC: i32 = 10101;
-pub const MAX_FREQ: usize = 64;
-pub const MAX_POL: usize = 4;
+use std::fs::File;
+use std::time::Instant;
+
+pub const APP_VER: &str = "v2.0.0";
+pub const APP_VC: i32 = 20000;
+pub const MAX_POL: usize = 8;
 pub const MAX_RULES: usize = 64;
-pub const MAX_SEEN: usize = 2048;
-pub const MAX_APPS: usize = 128;
-pub const MAX_LABELS: usize = 512;
-pub const HM_SAVE_MAX: usize = 8;
+pub const MAX_SEEN: usize = 4096;
+pub const MAX_APPS: usize = 256;
+pub const MAX_LABELS: usize = 1024;
+pub const MAX_GAMES: usize = 2048;
 
 // ------------------------------------------------------------------- 路径 ----
 #[derive(Default, Clone)]
 pub struct Paths {
     pub data: String,
+    pub moddir: String,
     pub cpu: String,
-    pub cgrp: String,
+    pub cpuset: String,
     pub cpuctl: String,
+    pub cset_node: String,
     pub sys: String,
     pub proc_: String,
+    pub dev: String,
     pub hm: String,
     pub conf: String,
     pub games: String,
@@ -42,8 +43,8 @@ pub struct Paths {
     pub pid: String,
     pub sock: String,
     pub web: String,
+    pub journal: String,
     pub bright: String,
-    pub cset_node: String,
 }
 
 fn env_or(k: &str, def: &str) -> String {
@@ -56,39 +57,27 @@ fn env_or(k: &str, def: &str) -> String {
 pub fn path_init() -> Paths {
     let mut p = Paths::default();
     p.data = env_or("FEATHER_DATA", "/data/adb/feather");
+    p.moddir = env_or("FEATHER_MODDIR", "/data/adb/modules/feather_tune");
     p.cpu = env_or("FEATHER_CPU_ROOT", "/sys/devices/system/cpu");
-
-    // cpuset 根：Android 13+ 多数机型在 /dev/cpuset（cgroup v1 语义，节点名 cpus），
-    // 少数在 /sys/fs/cgroup。uclamp 则在 /dev/cpuctl（cpu 控制器）。三者不能混用。
-    p.cgrp = match std::env::var("FEATHER_CGROUP_ROOT") {
+    // cpuset：Android 多在 /dev/cpuset（v1，节点 cpus）；cpu 控制器（uclamp）在 /dev/cpuctl
+    p.cpuset = match std::env::var("FEATHER_CGROUP_ROOT") {
         Ok(v) if !v.is_empty() => v,
-        _ => {
-            if std::path::Path::new("/dev/cpuset/top-app").exists() {
-                "/dev/cpuset".to_string()
-            } else {
-                "/sys/fs/cgroup".to_string()
-            }
-        }
+        _ if std::path::Path::new("/dev/cpuset/top-app").exists() => "/dev/cpuset".into(),
+        _ => "/sys/fs/cgroup".into(),
     };
     p.cpuctl = match std::env::var("FEATHER_CPUCTL_ROOT") {
         Ok(v) if !v.is_empty() => v,
-        _ => {
-            if std::path::Path::new("/dev/cpuctl/top-app").exists() {
-                "/dev/cpuctl".to_string()
-            } else {
-                p.cgrp.clone()
-            }
-        }
+        _ if std::path::Path::new("/dev/cpuctl/top-app").exists() => "/dev/cpuctl".into(),
+        _ => p.cpuset.clone(),
     };
-    // cgroup v1 里叫 cpus，v2 里叫 cpuset.cpus
-    p.cset_node = if std::path::Path::new(&format!("{}/background/cpus", p.cgrp)).exists() {
-        "cpus".to_string()
+    p.cset_node = if std::path::Path::new(&format!("{}/background/cpus", p.cpuset)).exists() {
+        "cpus".into()
     } else {
-        "cpuset.cpus".to_string()
+        "cpuset.cpus".into()
     };
-
     p.sys = env_or("FEATHER_SYS_ROOT", "/sys");
     p.proc_ = env_or("FEATHER_PROC_ROOT", "/proc");
+    p.dev = env_or("FEATHER_DEV_ROOT", "/dev");
     p.hm = env_or("FEATHER_HMBIRD_SYS", "/proc/sys/hmbird_II");
     p.conf = format!("{}/config.ini", p.data);
     p.games = format!("{}/games.conf", p.data);
@@ -100,124 +89,98 @@ pub fn path_init() -> Paths {
     p.log = format!("{}/feather.log", p.data);
     p.pid = format!("{}/featherd-daemon.pid", p.data);
     p.sock = format!("{}/control.sock", p.data);
-    p.web = env_or("FEATHER_WEBROOT", "/data/adb/modules/feather_tune/webroot");
+    p.journal = format!("{}/.restore.journal", p.data);
+    p.web = env_or("FEATHER_WEBROOT", &format!("{}/webroot", p.moddir));
     p
 }
 
-// ------------------------------------------------------------------ 配置 ----
+// ------------------------------------------------------------------- 配置 ----
 #[derive(Clone)]
 pub struct Cfg {
     pub enable: i32,
+    pub mode: String,
     pub intensity: i32,
     pub auto_game: i32,
     pub screen_off_saver: i32,
-    pub thread_opt: i32,
-    pub kill_boost: i32,
-    pub io_tune: i32,
-    pub gpu_tune: i32,
+    pub touch_aware: i32,
+    pub touch_hold_ms: i32,
     pub launch_boost: i32,
     pub boost_ms: i32,
-    pub log_level: i32,
-    pub hmbird_tune: i32,
-    pub hmbird_reserved: i32,
-    pub hmbird_frame: i32,
+    pub kill_boost: i32,
+    pub thread_opt: i32,
+    pub game_mode: String,
     pub game_min_pct: i32,
-    pub game_bg_cpus: i32,
-    pub mode: String,
+    pub hmbird_tune: i32,
     pub hm_coeff: String,
     pub hm_high: String,
+    pub hmbird_reserved: i32,
     pub hm_heavy: String,
+    pub hmbird_frame: i32,
+    pub io_tune: i32,
+    pub log_level: i32,
+    pub daemon_pin: i32,
     pub charge_ctrl: i32,
     pub charge_knee_soc: i32,
     pub charge_temp_wall: i32,
     pub charge_resume_temp: i32,
-    pub accel_ctrl: i32,
-    pub accel_tbat: i32,
-    pub accel_stop_temp: i32,
-    pub accel_resume_temp: i32,
-    pub accel_gentle: i32,
-    pub accel_gauge: i32,
-    pub game_mode: String,
     pub chg_curve: String,
-    /// 电芯串联数覆盖：0 = 自动（DT oplus,batt_num → voltage_max 兜底）
     pub battery_cells: i32,
-    /// 1 = 守护进程把自己钉在性能簇（cpu0-5），不去唤醒超大核
-    pub daemon_pin: i32,
 }
 
 impl Default for Cfg {
     fn default() -> Self {
         Cfg {
             enable: 1,
+            mode: "auto".into(),
             intensity: 50,
             auto_game: 1,
             screen_off_saver: 1,
-            thread_opt: 1,
-            kill_boost: 1,
-            io_tune: 0,
-            gpu_tune: 0,
+            touch_aware: 1,
+            touch_hold_ms: 1500,
             launch_boost: 1,
-            boost_ms: 4000,
-            log_level: 1,
-            hmbird_tune: 0,
-            hmbird_reserved: 192,
-            hmbird_frame: 0,
+            boost_ms: 3000,
+            kill_boost: 0,
+            thread_opt: 1,
+            game_mode: "official".into(),
             game_min_pct: 42,
-            game_bg_cpus: 1,
-            mode: "auto".into(),
+            hmbird_tune: 0,
             hm_coeff: "1152,1024".into(),
             hm_high: "56,60".into(),
+            hmbird_reserved: 192,
             hm_heavy: "0,360,128".into(),
+            hmbird_frame: 0,
+            io_tune: 0,
+            log_level: 1,
+            daemon_pin: 1,
             charge_ctrl: 0,
             charge_knee_soc: 67,
             charge_temp_wall: 50,
             charge_resume_temp: 45,
-            accel_ctrl: 0,
-            accel_tbat: 0,
-            accel_stop_temp: 45,
-            accel_resume_temp: 42,
-            accel_gentle: 0,
-            accel_gauge: 0,
-            game_mode: "official".into(),
             chg_curve: "36:100,38:88,40:78,42:66,44:55,50:50".into(),
             battery_cells: 0,
-            daemon_pin: 1,
         }
     }
 }
 
-// ---------------------------------------------------------------- 拓扑 ----
-#[derive(Clone)]
+// ------------------------------------------------------------------- 拓扑 ----
+#[derive(Clone, Default)]
 pub struct Policy {
     pub path: String,
-    pub name: String, // "policy0" 这类，日志里直接用
-    pub max: i64,
-    pub min: i64,
+    pub name: String,
+    pub max: i64, // cpuinfo_max_freq
+    pub min: i64, // cpuinfo_min_freq
     pub freq: Vec<i64>,
-    pub is_prime: bool,
-    /// 这个 policy 实际管的 CPU 列表（来自 affected_cpus）；规则目标据此动态换算掩码
     pub cpus: Vec<u32>,
+    pub capacity: i64,
 }
 
-// -------------------------------------------------------------- 充电节点 ----
-/// kind: 0 = 未知/µA 节点，1 = mA 节点，2 = charger v2 的 battery/current_now
-/// （HIDL 智能充电限流，单位 mA，只在息屏时生效，0 表示解除）
-#[derive(Clone, Default)]
-pub struct Node {
-    pub path: String,
-    pub orig: String,
-    pub valid: bool,
-    pub kind: i32,
-}
-
-// ---------------------------------------------------------------- 规则 ----
+// ----------------------------------------------------------------- 文件表 ----
 #[derive(Clone)]
 pub struct Rule {
     pub pkg: String,
     pub pat: String,
     pub target: String,
     pub re: crate::util::Regex,
-    pub valid: bool,
 }
 
 #[derive(Clone)]
@@ -237,130 +200,173 @@ pub struct Label {
 }
 
 #[derive(Clone)]
-pub struct HmSave {
-    pub node: String,
-    pub val: String,
+pub struct JournalEntry {
+    pub path: String,
+    pub orig: String,
 }
 
-// ---------------------------------------------------------------- 状态 ----
+// --------------------------------------------------------------- 运行时 ----
+#[derive(Default)]
+pub struct Runtime {
+    pub cur: String,
+    pub cand: String,
+    pub cand_since: Option<Instant>,
+    pub last_fg: String,
+    pub burst_until: Option<Instant>,
+    pub touch_down: bool,
+    pub touch_last: Option<Instant>,
+    pub interactive: bool,
+    pub screen: bool,
+    pub screen_since: Option<Instant>,
+    pub screen_recheck: Vec<Instant>,
+    pub start_ts: i64,
+    pub last_batt: i64,
+    pub last_temp: i64,
+    pub last_status: String,
+    pub cap_pct: (i32, i32),
+    pub reason: String,
+    pub cfg_changed: bool,
+    pub state_sig: u64,
+    pub state_written: Option<Instant>,
+    pub app_idx: isize,
+    pub app_sig: Option<(String, String, i32, i32, i32, i32)>,
+}
+
+#[derive(Default)]
+pub struct FgState {
+    pub cands: Vec<(i64, String, i32)>, // pid, 包名, oom_score_adj
+    pub sig: u64,
+    pub cache: String,
+    pub source: i32, // 1=cgroup+adj 2=cgroup 启发式 3=dumpsys
+    pub fail_n: u32,
+    pub last_dumpsys: Option<Instant>,
+    pub ime: String,
+    pub ime_loaded: bool,
+    pub refreshed: Option<Instant>,
+}
+
+#[derive(Default)]
+pub struct HmState {
+    pub present: bool,
+    pub tuned: bool,
+    pub seen: Vec<i64>,
+    pub seen_pid: i64,
+    pub threads_pinned: i64,
+    pub prop_tids: Vec<(String, i64)>, // (节点, tid)：退出游戏时清除
+    pub aff_tids: Vec<i64>,
+    pub pin_kind: i32,
+}
+
+#[derive(Default)]
+pub struct BoostState {
+    pub killed: i32,
+    pub probed: i32,
+    pub mode: i32,
+    pub attempted: bool,
+    pub targets: Option<Vec<String>>,
+}
+
+pub struct InputDev {
+    pub file: File,
+    pub path: String,
+    pub name: String,
+    pub touch: bool,
+    pub muted_until: Option<Instant>,
+}
+
+#[derive(Default)]
+pub struct InputState {
+    pub devs: Vec<InputDev>,
+    pub scanned: bool,
+    pub touch_ok: bool,
+    pub key_ok: bool,
+    pub events: u64,
+}
+
+#[derive(Default)]
+pub struct EventState {
+    pub ino_fd: i32,
+    pub wd_topapp: Vec<i32>,
+    pub wd_data: i32,
+    pub wd_mod: i32,
+    pub wd_bright: i32,
+    pub ok: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct ChgNode {
+    pub path: String,
+    pub orig: String,
+    pub valid: bool,
+    pub kind: i32, // 0=µA 1=mA 2=charger v2 current_now（息屏 HIDL 限流）
+}
+
+#[derive(Default)]
+pub struct ChargeState {
+    pub cur: ChgNode,
+    pub suspend: ChgNode,
+    pub ready: bool,
+    pub active: bool,
+    pub suspended: bool,
+    pub last_pct: i32,
+    pub gear: i32,
+    pub orig_cur: i64,
+    pub base_ma: i64,
+    pub v2_written: i64,
+    pub peak_w10: i64,
+    pub peak_on_w10: i64,
+    pub peak_off_w10: i64,
+    pub cells: i32,
+}
+
+// ------------------------------------------------------------------- 状态 ----
 pub struct State {
     pub p: Paths,
     pub c: Cfg,
-    pub log_level: i32,
+    pub trace: Option<String>,
+    pub tz_off: i64,
+    pub log_writes: u64,
+    pub daemon: bool,
 
     pub pol: Vec<Policy>,
     pub idx_perf: isize,
     pub idx_prime: isize,
-    pub base_max: [i64; MAX_POL],
-    pub base_min: [i64; MAX_POL],
-    pub base_ok: bool,
+    pub idx_low: isize,
+    pub req_max: [i64; MAX_POL],
+    pub req_min: [i64; MAX_POL],
+    pub uclamp_ok: bool,
 
     pub refresh: i64,
     pub model: String,
-    /// 厂商营销名（ColorOS: ro.product.marketname，如「一加 15T」）
     pub market: String,
-    /// ro.product.device，如 OP5D0B / PLK110
     pub device: String,
-    /// ro.board.platform，如 sun / canoe
     pub platform: String,
     pub android: String,
 
-    pub uclamp_ok: bool,
-    pub uclamp_touched: bool,
-    pub game_extras: bool,
-    pub bg_cpus_orig: String,
+    pub journal: Vec<JournalEntry>,
+    pub rt: Runtime,
+    pub fg: FgState,
+    pub hm: HmState,
+    pub boost: BoostState,
+    pub input: InputState,
+    pub ev: EventState,
+    pub chg: ChargeState,
 
-    // 充电控制
-    pub chg_cur: Node,
-    pub chg_suspend: Node,
-    pub chg_cd: Node,
-    pub chg_ready: bool,
-    pub chg_active: bool,
-    pub chg_suspended: bool,
-    pub chg_last_pct: i32,
-    pub chg_gear: i32,
-    pub chg_orig_cur: i64,
-    /// 息屏智能充电接口的基准电流（mA）：本段充电里见过的最大值（高水位）
-    pub chg_base_ma: i64,
-    /// 本次充电是否已经向 current_now 写过限流（息屏语义专用）
-    pub chg_v2_written: i32,
-
-    // 充电加速
-    pub acc_shell: Node,
-    pub acc_batt: Node,
-    pub acc_sub: Node,
-    pub acc_ready: bool,
-    pub acc_spoofing: bool,
-    pub acc_blocked: bool,
-    pub acc_written: i32,
-    pub acc_dt_val: i32,
-    /// 上次读到的 DT 温度分桶表（0.1℃），`charge why` 用它算“真实/伪装落在哪一段”
-    pub acc_dt: Vec<i32>,
-    /// 0=未知 1=伪装把曲线换到了更高电流段 2=与真实温度同段（无增益）
-    pub accel_eff: i32,
-
-    // 功率采样
-    pub chg_peak_w10: i64,
-    /// 分亮屏/息屏记录峰值：厂商「亮屏限流」只能靠两个数对比看出来
-    pub chg_peak_on_w10: i64,
-    pub chg_peak_off_w10: i64,
-    pub chg_last_log: i64,
-    pub cells: i32,
-
-    // hmbird
-    pub hb_present: bool,
-    pub hb_tuned: bool,
-    pub hb_save: Vec<HmSave>,
-    pub pm_errno: i32,
-    pub pin_kind: i32,
-
-    pub boost_killed: i32,
-    /// boost 候选里实际存在的节点数（区分「没有节点」和「有节点但写不进」）
-    pub boost_probed: i32,
-    /// 1=WALT 2=oplus touch_boost 3=legacy；0=一个都没找到
-    pub boost_mode: i32,
-    /// 被 boost_off() 改过的节点原值（退出时逐个还原，而不是统一写 1/0）
-    pub boost_save: Vec<HmSave>,
-
-    // 线程归位
-    pub seen: Vec<i64>,
-    pub seen_pid: i64,
-    pub threads_pinned: i64,
-    pub schedprop_pinned: i64,
-
-    // 前台判定
-    pub fg_cands: Vec<String>,
-    pub fg_source: i32,
-    pub fg_cache: String,
-    pub fg_ts: i64,
-    pub topapp_sig: u32,
-    pub max_pid: i64,
-    pub ime_pkg: String,
-    pub ime_loaded: bool,
-
-    // 文件表
     pub apps: Vec<AppRule>,
     pub labels: Vec<Label>,
     pub games: Vec<String>,
     pub rules: Vec<Rule>,
-    pub apps_mtime: (i64, i64),
-    pub labels_mtime: (i64, i64),
-    pub games_mtime: (i64, i64),
-    pub rules_mtime: (i64, i64),
-    pub conf_mtime: (i64, i64),
-
-    pub cur_app: isize, // 当前生效的 apps[] 下标，-1 = 无
-    pub prof: String,
-    pub cap_perf: i64,
-    pub cap_prime: i64,
-    pub applied: String,
+    pub apps_mtime: Option<(i64, i64)>,
+    pub labels_mtime: Option<(i64, i64)>,
+    pub games_mtime: Option<(i64, i64)>,
+    pub rules_mtime: Option<(i64, i64)>,
+    pub conf_mtime: Option<(i64, i64)>,
 
     pub http_port: i32,
     pub http_errno: i32,
+    pub web_token: Option<String>,
     pub unzip: String,
-    /// 所有解压工具都试过且都不可用：别再每取一个图标就重试 8 遍
     pub unzip_none: bool,
-    /// 图标缓存版本检查只做一次（换算法时自动清旧缓存）
     pub icon_ver_checked: bool,
 }
 
@@ -369,86 +375,43 @@ impl State {
         State {
             p: Paths::default(),
             c: Cfg::default(),
-            log_level: 1,
+            trace: None,
+            tz_off: 0,
+            log_writes: 0,
+            daemon: false,
             pol: Vec::new(),
             idx_perf: -1,
             idx_prime: -1,
-            base_max: [0; MAX_POL],
-            base_min: [0; MAX_POL],
-            base_ok: false,
+            idx_low: -1,
+            req_max: [0; MAX_POL],
+            req_min: [0; MAX_POL],
+            uclamp_ok: true,
             refresh: 0,
             model: String::new(),
             market: String::new(),
             device: String::new(),
             platform: String::new(),
             android: String::new(),
-            uclamp_ok: true,
-            uclamp_touched: false,
-            game_extras: false,
-            bg_cpus_orig: String::new(),
-            chg_cur: Node::default(),
-            chg_suspend: Node::default(),
-            chg_cd: Node::default(),
-            chg_ready: false,
-            chg_active: false,
-            chg_suspended: false,
-            chg_last_pct: -1,
-            chg_gear: 0,
-            chg_orig_cur: 0,
-            chg_base_ma: 0,
-            chg_v2_written: 0,
-            acc_shell: Node::default(),
-            acc_batt: Node::default(),
-            acc_sub: Node::default(),
-            acc_ready: false,
-            acc_spoofing: false,
-            acc_blocked: false,
-            acc_written: 0,
-            acc_dt_val: 0,
-            acc_dt: Vec::new(),
-            accel_eff: 0,
-            chg_peak_w10: 0,
-            chg_peak_on_w10: 0,
-            chg_peak_off_w10: 0,
-            chg_last_log: 0,
-            cells: 0,
-            hb_present: false,
-            hb_tuned: false,
-            hb_save: Vec::new(),
-            pm_errno: 0,
-            pin_kind: 0,
-            boost_killed: 0,
-            boost_probed: 0,
-            boost_mode: 0,
-            boost_save: Vec::new(),
-            seen: Vec::new(),
-            seen_pid: -1,
-            threads_pinned: 0,
-            schedprop_pinned: 0,
-            fg_cands: Vec::new(),
-            fg_source: 0,
-            fg_cache: String::new(),
-            fg_ts: 0,
-            topapp_sig: 0,
-            max_pid: 0,
-            ime_pkg: String::new(),
-            ime_loaded: false,
+            journal: Vec::new(),
+            rt: Runtime { last_batt: -1, last_temp: -1, app_idx: -1, screen: true, ..Default::default() },
+            fg: FgState::default(),
+            hm: HmState { seen_pid: -1, ..Default::default() },
+            boost: BoostState::default(),
+            input: InputState::default(),
+            ev: EventState { ino_fd: -1, wd_data: -1, wd_mod: -1, wd_bright: -1, ..Default::default() },
+            chg: ChargeState { last_pct: -1, ..Default::default() },
             apps: Vec::new(),
             labels: Vec::new(),
             games: Vec::new(),
             rules: Vec::new(),
-            apps_mtime: (0, 0),
-            labels_mtime: (0, 0),
-            games_mtime: (0, 0),
-            rules_mtime: (0, 0),
-            conf_mtime: (0, 0),
-            cur_app: -1,
-            prof: String::new(),
-            cap_perf: 0,
-            cap_prime: 0,
-            applied: String::new(),
+            apps_mtime: None,
+            labels_mtime: None,
+            games_mtime: None,
+            rules_mtime: None,
+            conf_mtime: None,
             http_port: 7891,
             http_errno: 0,
+            web_token: None,
             unzip: String::new(),
             unzip_none: false,
             icon_ver_checked: false,
@@ -458,7 +421,7 @@ impl State {
 
 static mut ST: Option<State> = None;
 
-/// 全局状态。调用前必须先 state_init()。
+/// 全局状态（单线程使用）
 pub fn st() -> &'static mut State {
     unsafe {
         if ST.is_none() {
@@ -472,6 +435,13 @@ pub fn state_init() {
     unsafe {
         ST = Some(State::fresh());
     }
-    let p = path_init();
-    st().p = p;
+    st().p = path_init();
+    st().trace = std::env::var("FEATHER_WR_TRACE").ok().filter(|v| !v.is_empty());
+    if let Ok(hp) = std::env::var("FEATHER_HTTP_PORT") {
+        if let Ok(v) = hp.parse::<i32>() {
+            if v > 0 && v < 65536 {
+                st().http_port = v;
+            }
+        }
+    }
 }

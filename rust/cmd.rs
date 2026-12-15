@@ -1,1139 +1,442 @@
 // ============================================================================
-//  cmd.rs —— state 落盘 + 所有 CLI 命令（输出协议与 C 版逐字一致）
+//  cmd.rs —— 命令分发 / 实时状态 / 诊断 / state 落盘
+//
+//  守护进程在线时，命令都在守护进程内执行（socket / HTTP），status 由内存实时
+//  生成；守护进程不在时 CLI 只做只读查询，修改类命令只写配置、不碰硬件
+//  （避免短命进程改了节点却没有人负责还原）。
 // ============================================================================
-#![allow(static_mut_refs)]
-
 use std::fs;
-use std::io::Write;
+use std::time::Instant;
 
 use crate::cfg::*;
 use crate::charge::*;
-use crate::cpu::*;
-use crate::state::{st, MAX_APPS};
+use crate::state::{st, APP_VC, APP_VER};
+use crate::topo::*;
 use crate::util::*;
+use crate::{freq, hmbird, icon, journal, policy, tune};
 
-// ---------------------------------------------------------------- state ----
-pub fn state_write(cur: &str, fg: &str, game: bool, batt: i64, temp: i64, screen: bool, up: i64) {
-    let tmp = format!("{}/.state.tmp", st().p.data);
-    let mut f = match fs::File::create(&tmp) {
-        Ok(f) => f,
-        Err(_) => return,
-    };
-    let ip = st().idx_perf;
-    let ipr = st().idx_prime;
-    let mut s = String::new();
-    let mode = st().c.mode.clone();
-    s.push_str(&format!("mode={}\n", mode));
-    s.push_str(&format!("profile={}\n", cur));
-    s.push_str(&format!("screen={}\n", if screen { 1 } else { 0 }));
-    s.push_str(&format!("fg={}\n", fg));
-    s.push_str(&format!("game={}\n", if game { 1 } else { 0 }));
-    s.push_str(&format!("battery={}\n", batt));
-    s.push_str(&format!("temp={}\n", temp));
-    s.push_str(&format!("cap_perf={}\n", st().cap_perf));
-    s.push_str(&format!("cap_prime={}\n", st().cap_prime));
-    s.push_str(&format!(
-        "max_perf={}\n",
-        if ip >= 0 { st().pol[ip as usize].max } else { 0 }
-    ));
-    s.push_str(&format!(
-        "max_prime={}\n",
-        if ipr >= 0 { st().pol[ipr as usize].max } else { 0 }
-    ));
-    s.push_str(&format!("gov_perf={}\n", gov_of(ip)));
-    s.push_str(&format!("gov_prime={}\n", gov_of(ipr)));
-    s.push_str(&format!("hmbird={}\n", if st().hb_present { 1 } else { 0 }));
-    s.push_str(&format!(
-        "hmbird_live={}\n",
-        if hmbird_live() { 1 } else { 0 }
-    ));
-    s.push_str(&format!("hmbird_tuned={}\n", if st().hb_tuned { 1 } else { 0 }));
-    s.push_str(&format!("threads={}\n", st().threads_pinned));
-    s.push_str(&format!(
-        "accel={}\n",
-        if st().acc_spoofing { 1 } else { 0 }
-    ));
-    s.push_str(&format!("accel_spoof={}\n", st().acc_written));
-    s.push_str(&format!(
-        "accel_blocked={}\n",
-        if st().acc_blocked { 1 } else { 0 }
-    ));
-    s.push_str(&format!("accel_eff={}\n", st().accel_eff));
-    let anode = if st().acc_shell.valid {
-        "oplus_dbg_tbat"
-    } else if st().acc_batt.valid {
-        "gauge_dbg_tbat"
-    } else {
-        "-"
-    };
-    s.push_str(&format!("accel_node={}\n", anode));
+fn b(v: bool) -> i32 {
+    v as i32
+}
+
+fn pol_max(idx: isize) -> i64 {
+    pol(idx).map(|p| p.max).unwrap_or(0)
+}
+
+/// 核心状态（WebUI 依赖这些键名）
+pub fn core_status() -> String {
+    let s = st();
+    let (ip, ipr) = (s.idx_perf, s.idx_prime);
     let (mv, ma) = chg_read_power();
-    let w10 = power_w10(mv, ma);
-    // 充电状态只读一次：WebUI 用它决定显示「功率」还是「未充电/已充满」
-    let chg_stt = battery_status();
-    let charging = chg_stt.contains("Charging");
-    s.push_str(&format!(
-        "chg_mv={}\nchg_ma={}\nchg_w={}\nchg_peak={}\nchg_peak_on={}\nchg_peak_off={}\n",
-        mv,
-        ma,
-        w10,
-        st().chg_peak_w10,
-        st().chg_peak_on_w10,
-        st().chg_peak_off_w10
-    ));
-    // 电芯数与充电节点类型：WebUI 需要它们才能把功率换算对、并解释“为什么限流没生效”
-    s.push_str(&format!(
-        "charging={}\ncells={}\nchg_status={}\nchg_gear={}\nchg_node={}\n",
-        if charging { 1 } else { 0 },
-        battery_cells(),
-        chg_stt,
-        st().chg_gear,
-        if st().chg_cur.valid {
-            chg_kind_name(st().chg_cur.kind)
+    let charging = s.rt.last_status.contains("Charging");
+    let profile = if s.daemon {
+        if s.rt.cur.is_empty() {
+            "starting".to_string()
         } else {
-            "none"
+            s.rt.cur.clone()
         }
-    ));
-    s.push_str(&format!("boost_killed={}\n", st().boost_killed));
-    s.push_str(&format!(
-        "boost_probed={}\nboost_mode={}\n",
-        st().boost_probed,
-        st().boost_mode
-    ));    s.push_str(&format!("intensity={}\n", st().c.intensity));
-    // WebUI 的开关/分段控件全靠这些 cfg_* 回填；缺了它们，页面上的开关永远是关的、
-    // 充电策略永远显示“已关闭”——之前“改了没反应”有一半是这个原因。
-    s.push_str(&format!(
-        "cfg_enable={}\ncfg_mode={}\ncfg_intensity={}\ncfg_auto_game={}\ncfg_thread_opt={}\n\
-         cfg_screen_off={}\ncfg_kill_boost={}\ncfg_io={}\ncfg_gpu={}\ncfg_launch_boost={}\n\
-         cfg_charge_ctrl={}\ncfg_accel_ctrl={}\ncfg_accel_stop={}\ncfg_game_mode={}\n",
-        st().c.enable,
-        st().c.mode,
-        st().c.intensity,
-        st().c.auto_game,
-        st().c.thread_opt,
-        st().c.screen_off_saver,
-        st().c.kill_boost,
-        st().c.io_tune,
-        st().c.gpu_tune,
-        st().c.launch_boost,
-        st().c.charge_ctrl,
-        st().c.accel_ctrl,
-        st().c.accel_stop_temp,
-        st().c.game_mode
-    ));
-    s.push_str(&format!("uptime={}\n", up));
-    s.push_str(&format!("updated={}\n", now_s()));
-    let _ = f.write_all(s.as_bytes());
-    drop(f);
-    let _ = fs::rename(&tmp, &st().p.state);
+    } else {
+        "stopped".to_string()
+    };
+    let c = &s.c;
+    let mut o = String::with_capacity(2048);
+    let mut kv = |k: &str, v: String| {
+        o.push_str(k);
+        o.push('=');
+        o.push_str(&v);
+        o.push('\n');
+    };
+    kv("mode", c.mode.clone());
+    kv("profile", profile.clone());
+    kv("reason", s.rt.reason.clone());
+    kv("screen", b(s.rt.screen).to_string());
+    kv("fg", s.rt.last_fg.clone());
+    kv("game", b(profile == "game").to_string());
+    kv("interactive", b(s.rt.interactive || s.rt.burst_until.map(|t| Instant::now() < t).unwrap_or(false)).to_string());
+    kv("battery", s.rt.last_batt.to_string());
+    kv("temp", s.rt.last_temp.to_string());
+    kv("cap_perf", freq::cap_khz(ip).to_string());
+    kv("cap_prime", freq::cap_khz(ipr).to_string());
+    kv("cap_perf_pct", s.rt.cap_pct.0.to_string());
+    kv("cap_prime_pct", s.rt.cap_pct.1.to_string());
+    kv("max_perf", pol_max(ip).to_string());
+    kv("max_prime", pol_max(ipr).to_string());
+    kv("gov_perf", gov_of(ip));
+    kv("gov_prime", gov_of(ipr));
+    kv("hmbird", b(s.hm.present).to_string());
+    kv("hmbird_live", b(hmbird::live()).to_string());
+    kv("hmbird_tuned", b(s.hm.tuned).to_string());
+    kv("threads", s.hm.threads_pinned.to_string());
+    kv("uclamp_active", b(tune::uclamp_touched()).to_string());
+    kv("boost_killed", s.boost.killed.to_string());
+    kv("boost_probed", s.boost.probed.to_string());
+    kv("boost_mode", s.boost.mode.to_string());
+    kv("touch_dev", b(s.input.touch_ok).to_string());
+    kv("key_dev", b(s.input.key_ok).to_string());
+    kv("inotify", b(s.ev.ok).to_string());
+    kv("fg_source", s.fg.source.to_string());
+    kv("journal", s.journal.len().to_string());
+    kv("chg_mv", mv.to_string());
+    kv("chg_ma", ma.to_string());
+    kv("chg_w", power_w10(mv, ma).to_string());
+    kv("chg_peak", s.chg.peak_w10.to_string());
+    kv("chg_peak_on", s.chg.peak_on_w10.to_string());
+    kv("chg_peak_off", s.chg.peak_off_w10.to_string());
+    kv("charging", b(charging).to_string());
+    kv("cells", battery_cells().to_string());
+    kv("chg_status", s.rt.last_status.clone());
+    kv("chg_gear", s.chg.gear.to_string());
+    kv("chg_node", if s.chg.cur.valid { chg_kind_name(s.chg.cur.kind).to_string() } else { "none".into() });
+    kv("chg_suspend", b(s.chg.suspended).to_string());
+    kv("chg_last_pct", s.chg.last_pct.to_string());
+    kv("intensity", c.intensity.to_string());
+    kv("cfg_enable", c.enable.to_string());
+    kv("cfg_mode", c.mode.clone());
+    kv("cfg_intensity", c.intensity.to_string());
+    kv("cfg_auto_game", c.auto_game.to_string());
+    kv("cfg_thread_opt", c.thread_opt.to_string());
+    kv("cfg_screen_off", c.screen_off_saver.to_string());
+    kv("cfg_touch_aware", c.touch_aware.to_string());
+    kv("cfg_kill_boost", c.kill_boost.to_string());
+    kv("cfg_io", c.io_tune.to_string());
+    kv("cfg_launch_boost", c.launch_boost.to_string());
+    kv("cfg_charge_ctrl", c.charge_ctrl.to_string());
+    kv("cfg_game_mode", c.game_mode.clone());
+    kv("cfg_log_level", c.log_level.to_string());
+    kv("version", APP_VER.to_string());
+    o
 }
 
-// --------------------------------------------------------------- apply ----
-pub fn apply_now() -> String {
-    let (want, fg) = decide_now();
-    apply_profile(&want);
-    st().applied = want.clone();
-    // 命令路径立刻落盘：WebUI 点一下就要看到新状态
-    let b = battery_cap();
-    state_write(
-        &want,
-        &fg,
-        want == "game",
-        if b > 0 { b } else { 100 },
-        battery_temp(),
-        screen_on(),
-        0,
-    );
-    format!(
-        "applied={} perf={} prime={}\n",
-        want,
-        st().cap_perf,
-        st().cap_prime
-    )
+fn volatile(line: &str) -> bool {
+    ["chg_mv=", "chg_ma=", "chg_w=", "temp=", "uptime=", "updated=", "interactive="].iter().any(|k| line.starts_with(k))
 }
 
-// ----------------------------------------------------------------- icon ----
-fn pkg_ok(pkg: &str) -> bool {
-    if pkg.is_empty() || pkg.len() > 120 {
-        return false;
+/// 只有内容（去掉易变字段）变化，或距上次写入超过 60 秒时才落盘
+pub fn state_write(force: bool) {
+    let mut s = core_status();
+    let sig = s.lines().filter(|l| !volatile(l)).fold(0xcbf29ce484222325u64, |h, l| {
+        l.bytes().fold(h, |h, c| (h ^ c as u64).wrapping_mul(0x100000001b3))
+    });
+    let now = Instant::now();
+    let stale = st().rt.state_written.map(|t| now.duration_since(t).as_secs() >= 60).unwrap_or(true);
+    if !force && sig == st().rt.state_sig && !stale {
+        return;
     }
-    pkg.bytes()
-        .all(|c| is_alnum(c) || c == b'.' || c == b'_' || c == b'-')
-}
-
-/* 为什么不用 `command -v unzip`：
- *   Android 的 toybox **没有 unzip 子命令**，`command -v unzip` 在真机上基本是空的；
- *   而 `command -v toybox` 一定成功 —— 旧实现因此选中了 "toybox unzip"，
- *   每条命令都失败，最后所有应用都退化成首字母色块。
- *   现在改成「拿真 APK 跑一次 -l，输出里出现 res/ 才算可用」，并且把
- *   KernelSU / APatch / Magisk 自带的 busybox 绝对路径也列进来。 */
-const UNZIP_CANDS: [&str; 8] = [
-    "/data/adb/ksu/bin/busybox unzip",
-    "/data/adb/ap/bin/busybox unzip",
-    "/data/adb/magisk/busybox unzip",
-    "/system/bin/busybox unzip",
-    "busybox unzip",
-    "unzip",
-    "/system/bin/unzip",
-    "toybox unzip",
-];
-
-/// 管理器给守护进程的 PATH 经常缺 /system/bin（不同管理器差异很大），
-/// 而 pm / busybox / timeout 全在那里。抠图这条链路显式补全 PATH。
-const TOOL_PATH: &str = "/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk:/system/bin:\
-/system/xbin:/vendor/bin:/odm/bin:/sbin:/system/sbin:/usr/bin:/bin";
-
-fn shell_run(cmd: &str, secs: i32) -> Option<(String, i32)> {
-    let inherited = std::env::var("PATH").unwrap_or_default();
-    // PATH 里可能有空格/括号（Windows 版 WSL 的 PATH 就有 "Program Files (x86)"），
-    // 赋值必须整体加引号，否则 sh 在 '(' 处直接语法错误。
-    let full = format!(
-        "PATH='{}:{}'; export PATH; timeout {} {}",
-        TOOL_PATH, inherited, secs, cmd
-    );
-    popen_capture(&full)
-}
-
-fn apk_paths(pkg: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    if let Some((s, rc)) = shell_run(&format!("pm path {} 2>/dev/null", pkg), 4) {
-        if rc == 0 {
-            for line in s.lines() {
-                if let Some(p) = line.trim().strip_prefix("package:") {
-                    if !p.is_empty() && !out.iter().any(|x| x == p) {
-                        out.push(p.to_string());
-                    }
-                }
-            }
-        }
+    s.push_str(&format!("uptime={}\nupdated={}\n", now_s() - st().rt.start_ts, now_s()));
+    if write_atomic(&st().p.state.clone(), s.as_bytes(), false) {
+        st().rt.state_sig = sig;
+        st().rt.state_written = Some(now);
     }
-    // base.apk 一定带 resources；split 里只有代码/资源补丁，图标不在里面
-    out.sort_by_key(|p| if p.ends_with("/base.apk") { 0 } else { 1 });
+}
+
+pub fn write_stopped_state(profile: &str) {
+    let mut s = core_status();
+    s = s
+        .lines()
+        .map(|l| if l.starts_with("profile=") { format!("profile={}", profile) } else { l.to_string() })
+        .collect::<Vec<_>>()
+        .join("\n");
+    s.push_str(&format!("\nupdated={}\n", now_s()));
+    write_atomic(&st().p.state.clone(), s.as_bytes(), false);
+}
+
+fn cmd_status() -> String {
+    let mut out = if st().daemon {
+        core_status()
+    } else {
+        // 守护进程不在：沿用最后一次落盘的运行信息，硬件状态现读
+        let mut t = fs::read_to_string(&st().p.state).unwrap_or_else(|_| "profile=stopped\n".into());
+        t = t
+            .lines()
+            .filter(|l| !l.starts_with("runner=") && !l.starts_with("pid="))
+            .map(|l| if l.starts_with("profile=") && !l.contains("off") { "profile=stopped".to_string() } else { l.to_string() })
+            .collect::<Vec<_>>()
+            .join("\n");
+        t.push('\n');
+        t
+    };
+    let pid = rdnum(&st().p.pid);
+    let running = st().daemon || crate::daemon_pid_matches(pid);
+    out.push_str(&format!("runner={}\npid={}\n", if running { "running" } else { "stopped" }, if running { pid.max(0) } else { 0 }));
+    if let Some(k) = rdline("/proc/sys/kernel/osrelease") {
+        out.push_str(&format!("kernel={}\n", k));
+    }
+    let (ip, ipr) = (st().idx_perf, st().idx_prime);
+    out.push_str(&format!("perf_policy={}:{}\n", pol(ip).map(|p| p.name.clone()).unwrap_or("-".into()), pol_max(ip)));
+    out.push_str(&format!("prime_policy={}:{}\n", pol(ipr).map(|p| p.name.clone()).unwrap_or("-".into()), pol_max(ipr)));
+    for i in 0..st().pol.len() {
+        let n = st().pol[i].name.clone();
+        out.push_str(&format!("gov_{}={}\nmax_{}={}\n", n, gov_of(i as isize), n, cur_max(i as isize)));
+    }
+    let s = st();
+    out.push_str(&format!(
+        "market={}\nmodel={}\ndevice={}\nplatform={}\nandroid={}\ngames={}\nscx_ops={}\n",
+        s.market,
+        s.model,
+        s.device,
+        s.platform,
+        s.android,
+        s.games.len(),
+        hmbird::scx_ops()
+    ));
+    if !st().daemon {
+        out.push_str(&format!("cfg_enable={}\ncfg_mode={}\ncfg_game_mode={}\n", s.c.enable, s.c.mode, s.c.game_mode));
+    }
     out
 }
 
-fn try_list(prefix: &str, apk: &str) -> Option<String> {
-    let (s, rc) = shell_run(&format!("{} -l \"{}\" 2>/dev/null", prefix, apk), 8)?;
-    if rc != 0 {
-        return None;
-    }
-    if s.contains("res/") || s.contains(".png") || s.contains(".webp") {
-        Some(s)
-    } else {
-        None
-    }
-}
-
-fn unzip_list(apk: &str) -> Option<(String, String)> {
-    let cached = st().unzip.clone();
-    if !cached.is_empty() {
-        if let Some(l) = try_list(&cached, apk) {
-            return Some((cached, l));
-        }
-        st().unzip.clear(); // 缓存的工具这次不灵了（被卸载/路径变了），重新探测
-    }
-    if st().unzip_none {
-        return None;
-    }
-    for c in UNZIP_CANDS {
-        if let Some(l) = try_list(c, apk) {
-            st().unzip = c.to_string();
-            logv(&format!("icon: 解压工具 = {}", c));
-            return Some((c.to_string(), l));
-        }
-    }
-    st().unzip_none = true;
-    logv("icon: 没有可用的 unzip（busybox / toybox / unzip 全失败），图标退化为首字母");
-    None
-}
-
-/// 给一个 APK 条目打分：优先「图标本体」，排除自适应图标的前景/背景层、
-/// 通知栏小图标、启动图/横幅这些「长得像图标但不是图标」的资源。
-fn icon_score(low: &str) -> i32 {
-    let file = low.rsplit('/').next().unwrap_or(low);
-    let stem = file.split('.').next().unwrap_or(file);
-    for bad in [
-        "foreground",
-        "background",
-        "monochrome",
-        "notification",
-        "statusbar",
-        "stat_sys",
-        "qs_",
-        "widget",
-        "splash",
-        "banner",
-        "shadow",
-        "watermark",
-        "_bg",
-        "bg_",
-        "badge",
-        "-bg",
-        "_mask",
-    ] {
-        if stem.contains(bad) {
-            return -1;
-        }
-    }
-    let mut s = if stem == "ic_launcher" {
-        1000
-    } else if stem.starts_with("ic_launcher") {
-        800 // ic_launcher_round / ic_launcher_forever 之类
-    } else if stem == "icon" || stem.starts_with("app_icon") {
-        900
-    } else if stem.contains("icon") || stem.contains("logo") {
-        600
-    } else if low.contains("/mipmap") {
-        400
-    } else if low.contains("/drawable") {
-        200
-    } else {
-        50 // 资源名被混淆（res/ab.png）时只能靠尺寸/形状判断，先给个底分
-    };
-    for (d, v) in [
-        ("xxxhdpi", 60),
-        ("xxhdpi", 50),
-        ("xhdpi", 40),
-        ("hdpi", 30),
-        ("mdpi", 20),
-        ("ldpi", 10),
-    ] {
-        if low.contains(d) {
-            s += v;
-            break;
-        }
-    }
-    if stem.ends_with("_round") {
-        s -= 150; // 有方图标时优先方的，实在没有才用圆形
-    }
-    s
-}
-
-#[derive(Clone)]
-struct Cand {
-    apk: String,
-    name: String,
-    score: i32,
-    size: i64,
-}
-
-/// 从 `unzip -l` 输出里收集候选，按 (名字分, 体积) 排序
-fn icon_candidates(list: &str, apk: &str) -> Vec<Cand> {
-    let mut v: Vec<Cand> = Vec::new();
-    for line in list.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 2 {
-            continue;
-        }
-        let name = *cols.last().unwrap();
-        let low = name.to_ascii_lowercase();
-        if !low.starts_with("res/") {
-            continue;
-        }
-        if !(low.ends_with(".png")
-            || low.ends_with(".webp")
-            || low.ends_with(".jpg")
-            || low.ends_with(".jpeg"))
-        {
-            continue;
-        }
-        let size = parse_leading_num(cols[0]);
-        if size <= 0 {
-            continue;
-        }
-        let score = icon_score(&low);
-        if score <= 0 {
-            continue;
-        }
-        v.push(Cand {
-            apk: apk.to_string(),
-            name: name.to_string(),
-            score,
-            size,
-        });
-    }
-    v.sort_by(|a, b| b.score.cmp(&a.score).then(b.size.cmp(&a.size)));
-    v
-}
-
-// ---- 图片尺寸：只读文件头，不依赖任何解码库 ----
-fn be32(b: &[u8], o: usize) -> i64 {
-    if o + 4 > b.len() {
-        return 0;
-    }
-    ((b[o] as i64) << 24) | ((b[o + 1] as i64) << 16) | ((b[o + 2] as i64) << 8) | b[o + 3] as i64
-}
-
-fn be16(b: &[u8], o: usize) -> i64 {
-    if o + 2 > b.len() {
-        return 0;
-    }
-    ((b[o] as i64) << 8) | b[o + 1] as i64
-}
-
-fn le16(b: &[u8], o: usize) -> i64 {
-    if o + 2 > b.len() {
-        return 0;
-    }
-    (b[o] as i64) | ((b[o + 1] as i64) << 8)
-}
-
-fn le24(b: &[u8], o: usize) -> i64 {
-    if o + 3 > b.len() {
-        return 0;
-    }
-    (b[o] as i64) | ((b[o + 1] as i64) << 8) | ((b[o + 2] as i64) << 16)
-}
-
-fn le32(b: &[u8], o: usize) -> i64 {
-    le16(b, o) | (le16(b, o + 2) << 16)
-}
-
-/// 返回 (宽, 高)。支持 PNG / WebP(VP8,VP8L,VP8X) / JPEG。看不懂就 None。
-fn img_dims(b: &[u8]) -> Option<(i64, i64)> {
-    if b.len() > 24 && &b[0..4] == b"\x89PNG" {
-        let (w, h) = (be32(b, 16), be32(b, 20));
-        if w > 0 && h > 0 {
-            return Some((w, h));
-        }
-    }
-    if b.len() > 30 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
-        let chunk = &b[12..16];
-        if chunk == b"VP8X" {
-            let (w, h) = (le24(b, 24) + 1, le24(b, 27) + 1);
-            if w > 0 && h > 0 {
-                return Some((w, h));
-            }
-        } else if chunk == b"VP8L" && b[20] == 0x2f {
-            let bits = le32(b, 21);
-            return Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1));
-        } else if chunk == b"VP8 " {
-            for i in 20..b.len().saturating_sub(9) {
-                if b[i] == 0x9d && b[i + 1] == 0x01 && b[i + 2] == 0x2a {
-                    let w = le16(b, i + 3) & 0x3fff;
-                    let h = le16(b, i + 5) & 0x3fff;
-                    if w > 0 && h > 0 {
-                        return Some((w, h));
-                    }
-                }
-            }
-        }
-    }
-    if b.len() > 16 && b[0] == 0xFF && b[1] == 0xD8 {
-        let mut i = 2;
-        while i + 9 < b.len() {
-            if b[i] != 0xFF {
-                i += 1;
-                continue;
-            }
-            let m = b[i + 1];
-            if m == 0xD8 || m == 0xD9 || (0xD0..=0xD7).contains(&m) {
-                i += 2;
-                continue;
-            }
-            let len = be16(b, i + 2) as usize;
-            if len < 2 {
-                break;
-            }
-            let sof = (0xC0..=0xC3).contains(&m)
-                || (0xC5..=0xC7).contains(&m)
-                || (0xC9..=0xCB).contains(&m)
-                || (0xCD..=0xCF).contains(&m);
-            if sof {
-                let (h, w) = (be16(b, i + 5), be16(b, i + 7));
-                if w > 0 && h > 0 {
-                    return Some((w, h));
-                }
-                return None;
-            }
-            i += 2 + len;
-        }
-    }
-    None
-}
-
-const ICON_MISS_TTL: i64 = 30 * 60; // 失败缓存 30 分钟；旧格式（只有包名）视为过期，自动重试
-
-fn icon_missed(pkg: &str) -> bool {
-    let mf = format!("{}/.miss", st().p.icons);
-    let text = match fs::read_to_string(&mf) {
-        Ok(t) => t,
-        Err(_) => return false,
-    };
-    let now = now_s();
-    for l in text.lines() {
-        let mut it = l.trim().split('\t');
-        if it.next().unwrap_or("") != pkg {
-            continue;
-        }
-        let ts = it.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
-        return ts > 0 && now >= ts && now - ts < ICON_MISS_TTL;
-    }
-    false
-}
-
-fn icon_mark_miss(pkg: &str) {
-    let mf = format!("{}/.miss", st().p.icons);
-    let now = now_s();
-    let old = fs::read_to_string(&mf).unwrap_or_default();
-    let mut out = String::new();
-    let mut n = 0;
-    for l in old.lines() {
-        let mut it = l.trim().split('\t');
-        let p = it.next().unwrap_or("");
-        if p.is_empty() || p == pkg {
-            continue;
-        }
-        let ts = it.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
-        if ts == 0 || now - ts >= ICON_MISS_TTL || n >= 400 {
-            continue;
-        }
-        out.push_str(&format!("{}\t{}\n", p, ts));
-        n += 1;
-    }
-    out.push_str(&format!("{}\t{}\n", pkg, now));
-    let _ = fs::write(&mf, out);
-}
-
-fn icon_unmark(pkg: &str) {
-    let mf = format!("{}/.miss", st().p.icons);
-    let old = fs::read_to_string(&mf).unwrap_or_default();
-    let mut out = String::new();
-    for l in old.lines() {
-        let p = l.trim().split('\t').next().unwrap_or("");
-        if !p.is_empty() && p != pkg {
-            out.push_str(&format!("{}\n", l.trim()));
-        }
-    }
-    let _ = fs::write(&mf, out);
-}
-
-const ICON_CACHE_VER: &str = "3";
-
-/// 抠图算法变了就清一次缓存：v1.4.1 之前缓存里可能躺着透明前景层或不相干的 drawable，
-/// 不清掉的话「修好了」用户也看不到。
-fn icon_ver_check() {
-    if st().icon_ver_checked {
-        return;
-    }
-    st().icon_ver_checked = true;
-    let dir = st().p.icons.clone();
-    mkdir_p(&dir);
-    let vp = format!("{}/.ver", dir);
-    let cur = fs::read_to_string(&vp).unwrap_or_default();
-    if cur.trim() == ICON_CACHE_VER {
-        return;
-    }
-    let mut wiped = 0;
-    if let Ok(rd) = fs::read_dir(&dir) {
-        for e in rd.flatten() {
-            if fs::remove_file(e.path()).is_ok() {
-                wiped += 1;
-            }
-        }
-    }
-    let _ = fs::write(&vp, format!("{}\n", ICON_CACHE_VER));
-    logmsg(&format!(
-        "icon: 缓存版本 {} -> {}，清理 {} 个旧文件",
-        if cur.trim().is_empty() {
-            "无"
-        } else {
-            cur.trim()
-        },
-        ICON_CACHE_VER,
-        wiped
-    ));
-}
-
-/// 把 APK 里的图标抠出来；成功返回缓存文件路径。
-/// force=true 时先丢掉旧缓存和负缓存（WebUI 的点「刷新」/ CLI `icon <pkg> force`）。
-pub fn icon_get(pkg: &str, force: bool) -> Option<String> {
-    if !pkg_ok(pkg) {
-        return None;
-    }
-    icon_ver_check();
-    mkdir_p(&st().p.icons);
-    let out = format!("{}/{}", st().p.icons, pkg);
-    let legacy = format!("{}/{}.png", st().p.icons, pkg);
-    if force {
-        let _ = fs::remove_file(&out);
-        let _ = fs::remove_file(&legacy);
-        icon_unmark(pkg);
-    } else {
-        if let Ok(md) = fs::metadata(&out) {
-            if md.len() > 0 {
-                return Some(out); // 已缓存
-            }
-        }
-        if let Ok(md) = fs::metadata(&legacy) {
-            if md.len() > 0 {
-                let _ = fs::rename(&legacy, &out); // 老版本缓存的是 <pkg>.png
-                return Some(out);
-            }
-        }
-        if icon_missed(pkg) {
-            return None;
-        }
-    }
-    let apks = apk_paths(pkg);
-    if apks.is_empty() {
-        icon_mark_miss(pkg);
-        logv(&format!("icon: {} 的 pm path 为空", pkg));
-        return None;
-    }
-    let mut cands: Vec<Cand> = Vec::new();
-    let mut tool = String::new();
-    for apk in &apks {
-        if let Some((t, list)) = unzip_list(apk) {
-            tool = t;
-            for c in icon_candidates(&list, apk) {
-                if !cands.iter().any(|x| x.name == c.name) {
-                    cands.push(c);
-                }
-            }
-            if !cands.is_empty() {
-                break; // base.apk 里已经找到，split 不用再看
-            }
-        }
-    }
-    if cands.is_empty() {
-        icon_mark_miss(pkg);
-        logv(&format!("icon: {} 的 APK 里没有可用图片资源", pkg));
-        return None;
-    }
-    cands.sort_by(|a, b| b.score.cmp(&a.score).then(b.size.cmp(&a.size)));
-    let pool: Vec<Cand> = cands.into_iter().take(5).collect();
-    let tmp = format!("{}/{}.part", st().p.icons, pkg);
-    let mut best: Option<(i64, String, i32)> = None; // (面积, 条目名, 分数)
-    for c in &pool {
-        let cmd = format!(
-            "{} -p \"{}\" \"{}\" > \"{}\" 2>/dev/null",
-            tool, c.apk, c.name, tmp
-        );
-        let ok = shell_run(&cmd, 10).map(|(_, rc)| rc == 0).unwrap_or(false);
-        if !ok {
-            continue;
-        }
-        let bytes = match fs::read(&tmp) {
-            Ok(b) if b.len() >= 64 => b,
-            _ => continue,
-        };
-        let dims = img_dims(&bytes);
-        let square = dims.map(|(w, h)| w == h && w >= 48).unwrap_or(false);
-        let confident = c.score >= 600; // 名字就写着 ic_launcher/icon
-        if !confident && !square {
-            continue; // 名字不可信、形状也不像图标 → 不要拿它冒充
-        }
-        if confident {
-            let tiny = dims.map(|(w, h)| w < 16 || h < 16).unwrap_or(false);
-            if tiny {
-                continue;
-            }
-            let _ = fs::rename(&tmp, &out);
-            logv(&format!(
-                "icon: {} <- {} ({} B, score={}, {:?})",
-                pkg,
-                c.name,
-                bytes.len(),
-                c.score,
-                dims
-            ));
-            return Some(out);
-        }
-        let area = dims.map(|(w, h)| w * h).unwrap_or(0);
-        if best.as_ref().map(|b| area > b.0).unwrap_or(true) {
-            let _ = fs::rename(&tmp, &out);
-            best = Some((area, c.name.clone(), c.score));
-        }
-    }
-    if let Some((area, name, score)) = best {
-        logv(&format!(
-            "icon: {} <- {} (按尺寸选中, {}px², score={})",
-            pkg, name, area, score
+fn cmd_doctor() -> String {
+    let mut o = format!("== FeatherTune doctor {} ==\n", APP_VER);
+    o.push_str(&format!("kernel={}\n", rdline("/proc/sys/kernel/osrelease").unwrap_or("?".into())));
+    o.push_str(&format!("daemon={} inotify={} touch_dev={} key_dev={} input_events={}\n", b(st().daemon), b(st().ev.ok), b(st().input.touch_ok), b(st().input.key_ok), st().input.events));
+    o.push_str(&masks_lines());
+    for i in 0..st().pol.len() {
+        let p = st().pol[i].clone();
+        o.push_str(&format!(
+            "{}: gov={} cur={} max_eff={} min_eff={} req_max={} req_min={}\n",
+            p.name,
+            gov_of(i as isize),
+            cur_freq(i as isize),
+            cur_max(i as isize),
+            cur_min(i as isize),
+            st().req_max.get(i).copied().unwrap_or(0),
+            st().req_min.get(i).copied().unwrap_or(0)
         ));
-        return Some(out);
     }
-    let _ = fs::remove_file(&tmp);
-    icon_mark_miss(pkg);
-    logv(&format!(
-        "icon: {} 没有合适的位图（可能是纯自适应图标/矢量图标），退回首字母",
-        pkg
-    ));
-    None
+    let walt = format!("{}/sys/walt", st().p.proc_);
+    let w = |n: &str| rdline(&format!("{}/{}", walt, n)).unwrap_or("-".into());
+    o.push_str(&format!("walt={} upmigrate={} downmigrate={} input_boost_ms={} sched_boost_on_input={}\n", b(is_dir(&walt)), w("sched_upmigrate"), w("sched_downmigrate"), w("input_boost_ms"), w("sched_boost_on_input")));
+    o.push_str(&format!("hmbird present={} live={} tuned={} scx_ops={}\n", b(st().hm.present), b(hmbird::live()), b(st().hm.tuned), hmbird::scx_ops()));
+    for k in ["coefficient", "perf_high_ratio", "cpus_reserved", "frame_per_sec", "heavy_boost"] {
+        if let Some(v) = rdline(&format!("{}/{}", st().p.hm, k)) {
+            o.push_str(&format!("  {}={}\n", k, v));
+        }
+    }
+    for g in tune::GROUPS {
+        let p = format!("{}/{}/cpu.uclamp.max", st().p.cpuctl, g);
+        let cs = format!("{}/{}/{}", st().p.cpuset, g, st().p.cset_node);
+        o.push_str(&format!("{} uclamp_max={} cpuset={} writable={}\n", g, rdline(&p).unwrap_or("n/a".into()), rdline(&cs).unwrap_or("n/a".into()), b(writable(&p))));
+    }
+    o.push_str(&format!("cpuset_root={} cpuctl_root={} uclamp_ok={}\n", st().p.cpuset, st().p.cpuctl, b(st().uclamp_ok)));
+    o.push_str(&format!("brightness={} ({})\n", if st().p.bright.is_empty() { "n/a".into() } else { rdline(&st().p.bright.clone()).unwrap_or("?".into()) }, st().p.bright));
+    // 前台识别
+    let fgp = crate::fg::foreground(false);
+    o.push_str(&format!("fg={} source={} (1=cgroup+adj 2=cgroup 3=dumpsys) ime={}\n", if fgp.is_empty() { "-" } else { fgp.as_str() }, st().fg.source, st().fg.ime));
+    for (pid, pkg, adj) in st().fg.cands.clone() {
+        o.push_str(&format!("  cand pid={} adj={} {}{}\n", pid, adj, pkg, if is_game(&pkg) { " [game]" } else { "" }));
+    }
+    o.push_str("boost nodes:\n");
+    for p in tune::boost_targets() {
+        if exists(&p) {
+            o.push_str(&format!("  {} = {} ({})\n", p, rdline(&p).unwrap_or("?".into()), if writable(&p) { "rw" } else { "ro" }));
+        }
+    }
+    o.push_str(&format!("journal entries={}\n", st().journal.len()));
+    for e in st().journal.iter().take(20) {
+        o.push_str(&format!("  {} <= {}\n", e.path, e.orig));
+    }
+    o.push_str(&format!("rules={} games={} apps={}\n", st().rules.len(), st().games.len(), st().apps.len()));
+    for (i, r) in st().rules.iter().take(12).enumerate() {
+        o.push_str(&format!("  rule{}: {} | {} | {}\n", i, r.pkg, r.pat, r.target));
+    }
+    if st().hm.present {
+        let me = unsafe { getpid() } as i64;
+        for (n, v) in [("prefer_cluster", "0x1"), ("prefer_cpu", "0x1"), ("prefer_preempt", "1")] {
+            o.push_str(&format!("selftest {}={}\n", n, if hmbird::selftest(n, v, me) { "ok" } else { "FAIL" }));
+        }
+    }
+    o.push_str(&format!("battery={}% {} temp={} cells={}\n", battery_cap(), battery_status(), battery_temp(), battery_cells()));
+    charge_init();
+    o.push_str(&format!("charge ctrl={} node={} kind={} suspend_node={}\n", st().c.charge_ctrl, if st().chg.cur.valid { st().chg.cur.path.clone() } else { "-".into() }, chg_kind_name(st().chg.cur.kind), if st().chg.suspend.valid { st().chg.suspend.path.clone() } else { "-".into() }));
+    let pid = rdnum(&st().p.pid);
+    o.push_str(&format!("daemon pid={} alive={}\n", pid.max(0), b(pid_alive(pid))));
+    o
 }
 
-// ----------------------------------------------------------- run_cmd ----
-pub fn run_cmd(line: &str) -> String {
-    let args: Vec<&str> = line.split_whitespace().collect();
-    if args.is_empty() {
-        return "err=empty\n".to_string();
-    }
-    let cmd = args[0];
-
-    cfg_load();
-    detect_topology();
-    capture_syscaps();
-    detect_refresh();
-    detect_paths();
-    hmbird_detect();
-    games_load();
-    rules_load();
-    apps_load();
-    labels_load();
-
-    match cmd {
-        "restore" => {
-            if !cfg_set("enable", "0") {
-                return "err=write\n".to_string();
-            }
-            st().applied.clear();
-            crate::cpu::restore_all();
-            let up = fs::read_to_string(&st().p.state)
-                .ok()
-                .and_then(|text| {
-                    text.lines()
-                        .find_map(|line| line.strip_prefix("uptime="))
-                        .map(|v| atoi_safe(v, 0) as i64)
-                })
-                .unwrap_or(0);
-            let batt = battery_cap();
-            state_write(
-                "off",
-                "",
-                false,
-                if batt > 0 { batt } else { 100 },
-                battery_temp(),
-                screen_on(),
-                up,
-            );
-            return "ok=restored\n".to_string();
-        }
-        "stop" => {
-            crate::request_stop();
-            return "ok=stopping\n".to_string();
-        }
-        "status" => return cmd_status(),
-        "doctor" => return cmd_doctor(),
-        "apply" => return apply_now(),
-        "log" => return cmd_log(args.get(1).map(|s| atoi_safe(s, 40)).unwrap_or(40)),
-        "games" | "pkg" => return cmd_pkg(&args),
-        "set" => {
-            if args.len() >= 3 {
-                if !cfg_set(args[1], args[2]) {
-                    return "err=write\n".to_string();
-                }
-                return apply_now();
-            }
-            return "err=usage\n".to_string();
-        }
-        "mode" => {
-            if args.len() >= 2 {
-                let ok = ["auto", "daily", "battery", "game", "perf", "sleep"];
-                if !ok.contains(&args[1]) {
-                    return "err=bad_mode\n".to_string();
-                }
-                cfg_set("mode", args[1]);
-                return apply_now();
-            }
-            return "err=usage\n".to_string();
-        }
-        "apps" | "app" => return cmd_apps(&args),
-        "labels" => {
-            let mut out = String::new();
-            for l in st().labels.clone() {
-                if out.len() + 200 < 65536 {
-                    out.push_str(&format!("{}={}\n", l.pkg, l.name));
-                }
-            }
-            return out;
-        }
-        "icon" => {
-            if args.len() < 2 {
-                return "err=missing_pkg\n".to_string();
-            }
-            let force = args
-                .get(2)
-                .map(|s| *s == "force" || *s == "1" || *s == "-f")
-                .unwrap_or(false);
-            return match icon_get(args[1], force) {
-                Some(p) => format!("ok={}\n", p),
-                None => "err=no_icon\n".to_string(),
-            };
-        }
-        "apprule" => {
-            let mut out = String::new();
-            for a in st().apps.clone() {
-                if out.len() + 200 < 65536 {
-                    out.push_str(&format!(
-                        "{}|{}|{}|{}|{}|{}\n",
-                        a.pkg, a.mode, a.perf, a.prime, a.floor, a.threads
-                    ));
-                }
-            }
-            return out;
-        }
-        "charge" => return cmd_charge(args.get(1).copied().unwrap_or(""), args.get(2).copied()),
-        "boost" => return cmd_boost(),
-        "masks" => return masks_lines(),
-        "version" => return format!("{} ({})\n", crate::state::APP_VER, crate::state::APP_VC),
-        "power" => return cmd_power(),
-        "probe" => return cmd_probe(),
-        _ => {}
-    }
-    "err=unknown_cmd\n".to_string()
-}
-
-fn cmd_log(want: i32) -> String {
-    let p = st().p.log.clone();
-    let text = fs::read_to_string(&p).unwrap_or_default();
+fn cmd_log(n: i32) -> String {
+    let text = fs::read_to_string(&st().p.log).unwrap_or_default();
     if text.is_empty() {
-        return "(空)\n".to_string();
+        return "(空)\n".into();
     }
     let lines: Vec<&str> = text.lines().collect();
-    let want = want.max(0) as usize;
-    let skip = lines.len().saturating_sub(want);
+    let skip = lines.len().saturating_sub(n.clamp(1, 500) as usize);
+    let mut out = lines[skip..].join("\n");
+    out.push('\n');
+    out
+}
+
+fn rewrite_lines<F: Fn(&str) -> bool>(path: &str, drop: F, append: Option<String>) -> bool {
+    let old = fs::read_to_string(path).unwrap_or_default();
     let mut out = String::new();
-    for l in &lines[skip..] {
-        out.push_str(l);
+    for line in old.lines() {
+        if !drop(line) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if let Some(a) = append {
+        out.push_str(&a);
         out.push('\n');
     }
-    out
+    write_atomic(path, out.as_bytes(), true)
 }
 
 fn cmd_pkg(args: &[&str]) -> String {
-    let a1 = args.get(1).copied().unwrap_or("");
-    if args.len() == 1 || a1 == "list" {
-        let mut out = String::new();
-        for g in st().games.clone() {
-            out.push_str(&format!("{}\n", g));
-        }
-        return out;
+    let a1 = args.get(1).copied().unwrap_or("list");
+    if a1 == "list" {
+        return st().games.iter().map(|g| format!("{}\n", g)).collect();
     }
-    if a1 == "add" && args.len() >= 3 {
-        let p = st().p.games.clone();
-        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&p) {
-            let _ = writeln!(f, "{}", args[2]);
-        }
-        st().games_mtime = (0, 0);
-        return format!("ok=added:{}\n", args[2]);
+    let Some(pkg) = args.get(2).copied() else { return "err=usage\n".into() };
+    if !pkg_ok(pkg) {
+        return "err=bad_pkg\n".into();
     }
-    if a1 == "del" && args.len() >= 3 {
-        let p = st().p.games.clone();
-        let tmp = format!("{}/.g.tmp", st().p.data);
-        let old = fs::read_to_string(&p).unwrap_or_default();
-        let mut out = String::new();
-        for line in old.lines() {
-            if line.trim() != args[2] {
-                out.push_str(line);
-                out.push('\n');
-            }
-        }
-        let _ = fs::write(&tmp, out);
-        let _ = fs::rename(&tmp, &p);
-        st().games_mtime = (0, 0);
-        return format!("ok=removed:{}\n", args[2]);
+    let p = st().p.games.clone();
+    let ok = match a1 {
+        "add" => is_game(pkg) || rewrite_lines(&p, |_| false, Some(pkg.to_string())),
+        "del" => rewrite_lines(&p, |l| l.trim() == pkg, None),
+        _ => return "err=usage\n".into(),
+    };
+    st().games_mtime = Some((-1, -1));
+    games_load();
+    if !ok {
+        return "err=write\n".into();
     }
-    "err=usage\n".to_string()
+    if st().daemon {
+        apply_now();
+    }
+    format!("ok={}:{}\n", if a1 == "add" { "added" } else { "removed" }, pkg)
 }
 
 fn cmd_apps(args: &[&str]) -> String {
     let a1 = args.get(1).copied().unwrap_or("");
-    if a1 == "set" && args.len() >= 3 {
-        // app set <pkg> <mode> [perf prime floor threads]
-        let pkg = args[2];
+    let papps = st().p.apps.clone();
+    if a1 == "set" || a1 == "del" {
+        let Some(pkg) = args.get(2).copied() else { return "err=usage\n".into() };
+        if !pkg_ok(pkg) {
+            return "err=bad_pkg\n".into();
+        }
+        let first_is = |l: &str| l.split_whitespace().next() == Some(pkg);
+        if a1 == "del" {
+            if !rewrite_lines(&papps, first_is, None) {
+                return "err=write\n".into();
+            }
+            st().apps_mtime = Some((-1, -1));
+            apps_load();
+            if st().daemon {
+                apply_now();
+            }
+            return format!("ok=deleted:{}\n", pkg);
+        }
         let mode = args.get(3).copied().unwrap_or("custom");
-        let mut pp = args.get(4).map(|s| atoi_safe(s, 100)).unwrap_or(100);
-        let mut pr = args.get(5).map(|s| atoi_safe(s, 100)).unwrap_or(100);
-        let mut fl = args.get(6).map(|s| atoi_safe(s, 0)).unwrap_or(0);
-        let th = args.get(7).map(|s| atoi_safe(s, 1)).unwrap_or(1);
-        pp = pp.clamp(20, 100);
-        pr = pr.clamp(20, 100);
-        fl = fl.clamp(0, 95);
-        let papps = st().p.apps.clone();
-        let tmp = format!("{}/.a.tmp", st().p.data);
-        let old = fs::read_to_string(&papps).unwrap_or_default();
-        let mut out = String::new();
-        for line in old.lines() {
-            let t = line.trim_start_matches([' ', '\t']);
-            let first = t.split([' ', '\t', '\r', '\n']).next().unwrap_or("");
-            if first == pkg {
-                continue; // 旧行丢掉，末尾重写
-            }
-            out.push_str(line);
-            out.push('\n');
+        if !APP_MODES.contains(&mode) {
+            return "err=bad_mode\n".into();
         }
-        out.push_str(&format!("{} {} {} {} {} {}\n", pkg, mode, pp, pr, fl, th));
-        if fs::write(&tmp, out).is_err() {
-            return "err=write_failed\n".to_string();
+        let num = |i: usize, d: i32| args.get(i).map(|s| atoi_safe(s, d)).unwrap_or(d);
+        let (pp, pr, fl, th) = (num(4, 100).clamp(20, 100), num(5, 100).clamp(20, 100), num(6, 0).clamp(0, 95), num(7, 1).clamp(0, 1));
+        let line = format!("{} {} {} {} {} {}", pkg, mode, pp, pr, fl, th);
+        if !rewrite_lines(&papps, first_is, if mode == "follow" { None } else { Some(line) }) {
+            return "err=write\n".into();
         }
-        let _ = fs::rename(&tmp, &papps);
-        st().apps_mtime = (0, 0);
+        st().apps_mtime = Some((-1, -1));
         apps_load();
-        labels_load();
-        return format!(
-            "ok=app:{} mode={} perf={} prime={} floor={} thr={}\n",
-            pkg, mode, pp, pr, fl, th
-        );
+        if st().daemon {
+            apply_now();
+        }
+        return format!("ok=app:{} mode={} perf={} prime={} floor={} thr={}\n", pkg, mode, pp, pr, fl, th);
     }
-    if a1 == "del" && args.len() >= 3 {
-        let papps = st().p.apps.clone();
-        let tmp = format!("{}/.a.tmp", st().p.data);
-        let old = fs::read_to_string(&papps).unwrap_or_default();
-        let mut out = String::new();
-        for line in old.lines() {
-            let t = line.trim_start_matches([' ', '\t']);
-            let first = t.split([' ', '\t', '\r', '\n']).next().unwrap_or("");
-            if first == args[2] {
-                continue;
-            }
-            out.push_str(line);
-            out.push('\n');
-        }
-        if fs::write(&tmp, out).is_err() {
-            return "err=write_failed\n".to_string();
-        }
-        let _ = fs::rename(&tmp, &papps);
-        st().apps_mtime = (0, 0);
-        apps_load();
-        return format!("ok=deleted:{}\n", args[2]);
-    }
-    // apps [list]：本机第三方应用 + 它们的策略
-    if let Some(t) = popen_all("pm list packages -3 2>/dev/null | sed 's/^package://'", 8) {
-        let mut out = String::new();
-        for ln in t.lines() {
-            if ln.is_empty() || out.len() + 200 >= 65536 {
-                continue;
-            }
-            let ar = app_find(ln);
-            let mode = if ar >= 0 {
-                st().apps[ar as usize].mode.clone()
-            } else {
-                "-".to_string()
-            };
-            let lb = label_of(ln).unwrap_or_default();
-            out.push_str(&format!(
-                "{}|{}|{}|{}\n",
-                ln,
-                mode,
-                if is_game(ln) { 1 } else { 0 },
-                lb
-            ));
-        }
-        if !out.is_empty() {
-            return out;
-        }
-    }
-    // pm 读不到时至少把已配置的应用列出来
+    // apps [list]：第三方应用 + 已有策略
     let mut out = String::new();
-    for a in st().apps.clone() {
-        let lb = label_of(&a.pkg).unwrap_or_default();
-        out.push_str(&format!(
-            "{}|{}|{}|{}\n",
-            a.pkg,
-            a.mode,
-            if is_game(&a.pkg) { 1 } else { 0 },
-            lb
-        ));
-    }
-    for g in st().games.clone() {
-        if app_find(&g) >= 0 {
-            continue;
+    if let Some((t, 0)) = run_argv(&["pm", "list", "packages", "-3"], 10000, 1024 * 1024) {
+        for ln in t.lines() {
+            let p = ln.trim().strip_prefix("package:").unwrap_or(ln.trim());
+            if !pkg_ok(p) || out.len() > 120_000 {
+                continue;
+            }
+            let ar = app_find(p);
+            let mode = if ar >= 0 { st().apps[ar as usize].mode.clone() } else { "-".into() };
+            out.push_str(&format!("{}|{}|{}|{}\n", p, mode, b(is_game(p)), label_of(p).unwrap_or_default()));
         }
-        let lb = label_of(&g).unwrap_or_default();
-        out.push_str(&format!("{}|follow|1|{}\n", g, lb));
+    }
+    if out.is_empty() {
+        for a in st().apps.clone() {
+            out.push_str(&format!("{}|{}|{}|{}\n", a.pkg, a.mode, b(is_game(&a.pkg)), label_of(&a.pkg).unwrap_or_default()));
+        }
+        for g in st().games.clone() {
+            if app_find(&g) < 0 {
+                out.push_str(&format!("{}|follow|1|{}\n", g, label_of(&g).unwrap_or_default()));
+            }
+        }
     }
     out
 }
 
-/// 直接回答「为什么充电功率没有提升」：把真实温度、伪装值、DT 分桶表、限流节点
-/// 一起摆出来，并给出结论。
-fn charge_why() -> String {
+fn cmd_charge() -> String {
     charge_init();
-    accel_init();
-    let mut out = String::new();
-    let soc = battery_cap();
-    let temp = battery_temp();
-    let stt = battery_status();
     let (mv, ma) = chg_read_power();
-    let w10 = power_w10(mv, ma);
-    let cells = battery_cells();
-    out.push_str(&format!(
-        "soc={}% temp={}℃ status={} screen={}\n",
-        soc,
-        temp,
-        stt,
-        if screen_on() { 1 } else { 0 }
-    ));
-    out.push_str(&format!(
-        "power={}.{}W cells={} vbat={}mV ibat={:+}mA peak={}.{}W\n",
-        w10 / 10,
-        w10 % 10,
-        cells,
+    let cur_path = st().chg.cur.path.clone();
+    let cur_valid = st().chg.cur.valid;
+    let orig = if cur_valid {
+        journal::orig_of(&cur_path).or_else(|| rdline(&cur_path)).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let c = &st().chg;
+    format!(
+        "enabled={} active={} suspended={} gear={} last_pct={}\nnode={} kind={} orig={}\nsuspend_node={}\nsoc={} temp={} status={} knee={} wall={} resume={} curve={}\npower={:.1}W cells={} vbat={}mV ibat={:+}mA adapter={:.1}W peak={:.1}W on={:.1}W off={:.1}W\n",
+        st().c.charge_ctrl,
+        b(c.active),
+        b(c.suspended),
+        c.gear,
+        c.last_pct,
+        if c.cur.valid { c.cur.path.as_str() } else { "-" },
+        chg_kind_name(c.cur.kind),
+        orig,
+        if c.suspend.valid { c.suspend.path.as_str() } else { "-" },
+        battery_cap(),
+        battery_temp(),
+        battery_status(),
+        st().c.charge_knee_soc,
+        st().c.charge_temp_wall,
+        st().c.charge_resume_temp,
+        st().c.chg_curve,
+        power_w10(mv, ma) as f64 / 10.0,
+        battery_cells(),
         mv / 1000,
         current_ma(ma),
-        st().chg_peak_w10 / 10,
-        st().chg_peak_w10 % 10
-    ));
-    // 适配器/协议天花板：67W 到底是模块没生效，还是这条线就只能给这么多
-    let adapter = adapter_power_w10();
-    let input = input_power_w10();
-    if adapter > 0 {
-        out.push_str(&format!(
-            "adapter: {}.{}W (usb voltage_max={}mV × current_max={}mA)\n",
-            adapter / 10,
-            adapter % 10,
-            rdnum(&format!("{}/class/power_supply/usb/voltage_max", st().p.sys)) / 1000,
-            rdnum(&format!("{}/class/power_supply/usb/current_max", st().p.sys)) / 1000
-        ));
-    }
-    if input > 0 {
-        out.push_str(&format!("input: {}.{}W\n", input / 10, input % 10));
-    }
-    // 亮屏/息屏峰值分开看：120W 这种档位基本只在息屏时给
-    out.push_str(&format!(
-        "peak: on={}.{}W off={}.{}W\n",
-        st().chg_peak_on_w10 / 10,
-        st().chg_peak_on_w10 % 10,
-        st().chg_peak_off_w10 / 10,
-        st().chg_peak_off_w10 % 10
-    ));
-    if adapter > 0 && adapter < 900 && stt.contains("Charging") {
-        out.push_str(
-            "note: 适配器/协议上限低于 90W —— 本次充电不可能超过它；温度伪装只解除温度限流\n",
-        );
-    }
-    out.push_str(&format!(
-        "limit: node={} kind={} written={}\n",
-        if st().chg_cur.valid {
-            st().chg_cur.path.clone()
-        } else {
-            "-".to_string()
-        },
-        if st().chg_cur.valid {
-            chg_kind_name(st().chg_cur.kind)
-        } else {
-            "none"
-        },
-        st().chg_v2_written
-    ));
-    if !st().chg_cur.valid {
-        out.push_str("limit: 本机没有可写电流节点 → charge_ctrl 不可能生效\n");
-    } else if st().chg_cur.kind == 2 {
-        if screen_on() {
-            out.push_str(
-                "limit: 亮屏 → charger v2 把 current_now 写入当成“取消限流”，模块已释放；只有熄屏才限流\n",
-            );
-        } else {
-            out.push_str("limit: 息屏 → 可限流（SOC≥拐点且温度到墙才降）\n");
-        }
-    }
-    out.push_str(&format!(
-        "accel: node={} target={} auto_dt={} spoofing={} blocked={}\n",
-        if st().acc_shell.valid {
-            "oplus_dbg_tbat"
-        } else if st().acc_batt.valid {
-            "gauge_dbg_tbat"
-        } else {
-            "MISSING"
-        },
-        accel_target(),
-        st().acc_dt_val,
-        if st().acc_spoofing { 1 } else { 0 },
-        if st().acc_blocked { 1 } else { 0 }
-    ));
-    // 真实机身/电池温度（内核 pps_ufcs 曲线默认用 shell_temp）
-    let shell = thermal_by("shell");
-    let batt = thermal_by("batt");
-    if let Some((n, t)) = &shell {
-        out.push_str(&format!(
-            "real: shell {}={}℃ → {} ({})\n",
-            n,
-            fmt_t10(*t),
-            region_name(region_of(*t)),
-            region_of(*t)
-        ));
-    }
-    if let Some((n, t)) = &batt {
-        out.push_str(&format!(
-            "real: batt {}={}℃ → {} ({})\n",
-            n,
-            fmt_t10(*t),
-            region_name(region_of(*t)),
-            region_of(*t)
-        ));
-    }
-    // 距离「电池温度降流线」还有多少度：34.8℃ 时这条线根本没碰到，加速自然没东西可解
-    if temp > 0 {
-        let line = batt_derate_temp();
-        let mine = temp * 10;
-        out.push_str(&format!(
-            "headroom: batt {}℃ → 降流线 {}℃（{}）\n",
-            temp,
-            fmt_t10(line),
-            if mine < line {
-                format!("还有 {}℃", fmt_t10(line - mine))
-            } else {
-                "已过线，厂商正在降流".to_string()
-            }
-        ));
-    }
-    // 亮屏充电：厂商 HAL 自己限流，用户态没有可写的开关（提示词里的 led_on 节点不存在）
-    if stt.contains("Charging")
-        && screen_on()
-        && w10 > 0
-        && w10 < 800
-        && (adapter == 0 || adapter >= 900)
-        && temp > 0
-        && temp * 10 < batt_derate_temp()
-    {
-        out.push_str(
-            "note: 亮屏 + 无温度降流 + 适配器够 → 剩下的解释就是厂商的亮屏限流；锁屏 3~5 分钟再看 peak.off\n",
-        );
-    }
-    if st().acc_dt.len() >= 3 {
-        let r = st().acc_dt.clone();
-        out.push_str(&format!(
-            "dt: {:?}  normal_high=[{}, {}) = {}~{}℃\n",
-            r,
-            r[r.len() - 3],
-            r[r.len() - 2],
-            fmt_t10(r[r.len() - 3] as i64),
-            fmt_t10(r[r.len() - 2] as i64 - 1)
-        ));
-        let tgt = accel_target() as i64;
-        out.push_str(&format!(
-            "fake: {}℃ → {} ({})\n",
-            fmt_t10(tgt),
-            region_name(region_of(tgt)),
-            region_of(tgt)
-        ));
-        if !stt.contains("Charging") {
-            out.push_str("verdict: 当前没在充电，加速不参与\n");
-        } else if !st().acc_shell.valid && !st().acc_batt.valid {
-            out.push_str("verdict: 没有 oplus_chg 温度参数节点，加速不可用\n");
-        } else {
-            let real = shell.as_ref().or(batt.as_ref()).map(|(_, t)| region_of(*t));
-            match real {
-                Some(rr) if rr >= 0 => {
-                    if rr == region_of(tgt) {
-                        out.push_str(&format!(
-                            "verdict: 真实 {} 与伪装 {} 同段，电流档不变 → 没有增益\n",
-                            region_name(rr),
-                            region_name(region_of(tgt))
-                        ));
-                    } else {
-                        out.push_str(&format!(
-                            "verdict: 真实 {} → 伪装 {}，曲线换到更高电流段（这条才会让功率变高）\n",
-                            region_name(rr),
-                            region_name(region_of(tgt))
-                        ));
-                    }
-                }
-                _ => out.push_str("verdict: 读不到 thermal_zone 的 shell/batt 温度，无法判断段位\n"),
+        adapter_power_w10() as f64 / 10.0,
+        c.peak_w10 as f64 / 10.0,
+        c.peak_on_w10 as f64 / 10.0,
+        c.peak_off_w10 as f64 / 10.0
+    )
+}
+
+fn cmd_power() -> String {
+    let (mv, ma) = chg_read_power();
+    let w10 = power_w10(mv, ma);
+    let mut out = format!(
+        "soc={} temp={} status={} cells={}\nbattery: vbat={}mV ibat={:+}mA → {}.{}W\n",
+        battery_cap(),
+        battery_temp(),
+        battery_status(),
+        battery_cells(),
+        mv / 1000,
+        current_ma(ma),
+        w10 / 10,
+        w10 % 10
+    );
+    let dir = format!("{}/class/power_supply", st().p.sys);
+    let mut names: Vec<String> = fs::read_dir(&dir).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+    names.sort();
+    for n in names.iter().take(12) {
+        let mut line = String::new();
+        for a in ["online", "status", "type", "voltage_now", "voltage_max", "current_now", "current_max", "capacity", "temp"] {
+            if let Some(v) = rdline(&format!("{}/{}/{}", dir, n, a)) {
+                line.push_str(&format!("{}={} ", a, v));
             }
         }
-    } else {
-        out.push_str("verdict: 没读到 DT oplus,temp_range，加速档位未知（可用 accel_tbat 手动指定）\n");
+        if !line.is_empty() {
+            out.push_str(&format!("{}: {}\n", n, line.trim_end()));
+        }
     }
     out
 }
@@ -1141,927 +444,106 @@ fn charge_why() -> String {
 fn cmd_boost() -> String {
     let mut out = String::new();
     let walt = format!("{}/sys/walt", st().p.proc_);
-    out.push_str(&format!(
-        "walt_dir={} exists={}\n",
-        walt,
-        if exists(&walt) { 1 } else { 0 }
-    ));
     if let Ok(rd) = fs::read_dir(&walt) {
-        let mut names: Vec<String> = rd
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|n| n.contains("boost"))
-            .collect();
+        let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.contains("boost")).collect();
         names.sort();
         out.push_str(&format!("walt_boost_nodes={}\n", names.join(",")));
     }
-    let targets = boost_targets();
-    out.push_str(&format!(
-        "candidates={} mode_now={} probed={} killed={}\n",
-        targets.len(),
-        st().boost_mode,
-        st().boost_probed,
-        st().boost_killed
-    ));
-    // 只读探测其它厂商 boost 入口（frame_boost 不关：关掉会破坏 165Hz 帧同步）
-    for d in [
-        "/proc/oplus_frame_boost",
-        "/sys/kernel/oplus_boost",
-        "/sys/module/cpu_boost",
-        "/sys/module/msm_performance",
-    ] {
-        out.push_str(&format!("probe {} exists={}\n", d, if exists(d) { 1 } else { 0 }));
-    }
-    if let Some(v) = rdline("/proc/oplus_frame_boost/sys_ctrl") {
-        out.push_str(&format!("frame_boost sys_ctrl={}\n", v));
-    }
-    for p in targets {
-        if !exists(&p) {
-            continue;
-        }
-        out.push_str(&format!(
-            "{}\n  val={} writable={}\n",
-            p,
-            rdline(&p).unwrap_or_else(|| "-".to_string()),
-            if writable(&p) { 1 } else { 0 }
-        ));
-    }
-    out
-}
-
-fn cmd_charge(sub: &str, arg: Option<&str>) -> String {
-    let mut out = String::new();
-    if sub == "why" {
-        return charge_why();
-    }
-    if sub == "sweep" {
-        let ms = arg.and_then(|s| s.parse::<u64>().ok()).unwrap_or(4000);
-        return accel_sweep(ms);
-    }
-    if sub == "probe" {
-        out.push_str(&format!(
-            "soc={} temp={}\n",
-            battery_cap(),
-            battery_temp()
-        ));
-        out.push_str(&format!("status={}\n", battery_status()));
-        // 只读探测：这台机器到底开放了哪些限流接口。
-        // charger v2（OnePlus 15）上只有 battery/current_now 可写，且仅息屏生效。
-        const ALL: [&str; 22] = [
-            "/class/power_supply/battery/constant_charge_current_max",
-            "/class/power_supply/battery/constant_charge_current",
-            "/class/power_supply/battery/current_max",
-            "/class/power_supply/battery/input_current_limit",
-            "/class/power_supply/battery/current_now",
-            "/class/power_supply/battery/input_suspend",
-            "/class/power_supply/battery/charge_disable",
-            "/class/power_supply/battery/charging_enabled",
-            "/class/power_supply/battery/charge_control_limit",
-            "/class/power_supply/battery/voltage_max",
-            "/class/power_supply/usb/current_max",
-            "/class/power_supply/usb/input_current_limit",
-            "/class/power_supply/usb/online",
-            "/class/oplus_chg/battery/current_max",
-            "/class/oplus_chg/battery/chg_current_max",
-            "/class/oplus_chg/battery/fastchg_current_max",
-            "/class/oplus_chg/battery/input_suspend",
-            "/class/oplus_chg/battery/cool_down",
-            "/class/oplus_chg/battery/normal_cool_down",
-            "/module/oplus_chg_v2/parameters/oplus_dbg_tbat",
-            "/module/oplus_chg_v2/parameters/gauge_dbg_tbat",
-            "/class/oplus_mms/common/overwrite",
-        ];
-        for c in ALL {
-            let p = format!("{}{}", st().p.sys, c);
-            let w = writable(&p);
-            let v = rdline(&p);
-            out.push_str(&format!(
-                "{} {} {}\n",
-                c,
-                if v.is_some() { "read" } else { "----" },
-                if w { "WRITE" } else { "-" }
-            ));
-            if let Some(v) = v {
-                out.push_str(&format!("    = {}\n", v));
-            }
-        }
-        return out;
-    }
-
-    charge_init();
-    out.push_str(&format!(
-        "enabled={} active={} suspended={} last_pct={}\n",
-        st().c.charge_ctrl,
-        if st().chg_active { 1 } else { 0 },
-        if st().chg_suspended { 1 } else { 0 },
-        st().chg_last_pct
-    ));
-    out.push_str(&format!(
-        "node={} orig={}\n",
-        if st().chg_cur.valid {
-            st().chg_cur.path.clone()
-        } else {
-            "-".to_string()
-        },
-        st().chg_cur.orig
-    ));
-    out.push_str(&format!(
-        "cur: kind={} base={}{} written={}\n",
-        if st().chg_cur.valid {
-            chg_kind_name(st().chg_cur.kind)
-        } else {
-            "none"
-        },
-        if st().chg_cur.kind == 2 {
-            chg_base_ma()
-        } else {
-            st().chg_orig_cur
-        },
-        if st().chg_cur.valid && st().chg_cur.kind == 0 {
-            "uA"
-        } else {
-            "mA"
-        },
-        st().chg_v2_written
-    ));
-    if !st().chg_cur.valid {
-        out.push_str(
-            "cur: 本机没有可写的电流节点，限流阶梯不生效（charger v2 只开放 battery/current_now，\n\
-             cur: 若它也不可写，说明内核没编 oplus,smart_charging_screenoff，用户态无法限流）\n",
-        );
-    } else if st().chg_cur.kind == 2 {
-        out.push_str(
-            "cur: charger v2 的息屏智能充电接口：只有熄屏时才真正限流，亮屏会被内核反向取消\n",
-        );
-    }
-    out.push_str(&format!(
-        "suspend_node={}\n",
-        if st().chg_suspend.valid {
-            st().chg_suspend.path.clone()
-        } else {
-            "-".to_string()
-        }
-    ));
-    out.push_str(&format!(
-        "soc={} temp={} knee={} wall={} resume={} curve={}\n",
-        battery_cap(),
-        battery_temp(),
-        st().c.charge_knee_soc,
-        st().c.charge_temp_wall,
-        st().c.charge_resume_temp,
-        st().c.chg_curve
-    ));
-    accel_init();
-    out.push_str(&format!(
-        "accel: enabled={} gauge={} target={} auto_dt={} stop={} gentle={}\n",
-        st().c.accel_ctrl,
-        st().c.accel_gauge,
-        accel_target(),
-        st().acc_dt_val,
-        st().c.accel_stop_temp,
-        st().c.accel_gentle
-    ));
-    out.push_str(&format!(
-        "accel_node shell={} orig={} | batt={} orig={} | sub={}\n",
-        if st().acc_shell.valid {
-            st().acc_shell.path.clone()
-        } else {
-            "-".to_string()
-        },
-        orig_or_dash(&st().acc_shell),
-        if st().acc_batt.valid {
-            st().acc_batt.path.clone()
-        } else {
-            "-".to_string()
-        },
-        orig_or_dash(&st().acc_batt),
-        if st().acc_sub.valid {
-            st().acc_sub.path.clone()
-        } else {
-            "-".to_string()
-        }
-    ));
-    // 运行时状态只能来自守护进程写的 state 文件：这条命令是独立进程
-    let mut rt_s: i32 = -1;
-    let mut rt_v: i32 = -1;
-    let mut rt_b: i32 = -1;
-    let mut rt_ok = false;
-    if let Ok(text) = fs::read_to_string(&st().p.state) {
-        for line in text.lines() {
-            if let Some(v) = line.strip_prefix("accel_spoof=") {
-                rt_v = atoi_safe(v, 0);
-            } else if let Some(v) = line.strip_prefix("accel_blocked=") {
-                rt_b = atoi_safe(v, 0);
-            } else if let Some(v) = line.strip_prefix("accel=") {
-                rt_s = atoi_safe(v, 0);
-            } else if line.starts_with("updated=") {
-                rt_ok = true;
-            }
-        }
-    }
-    out.push_str(&format!(
-        "accel_rt: spoofing={} value={} blocked={} (state {})\n",
-        rt_s,
-        rt_v,
-        rt_b,
-        if rt_ok { "ok" } else { "缺失/守护进程没跑" }
-    ));
-
-    let stt = battery_status();
-    let (uv, ua) = chg_read_power();
-    let w10 = power_w10(uv, ua);
-    out.push_str(&format!(
-        "power: status={} {}S vbat={}mV ibat={:+}mA → {}.{}W（{}）\n",
-        stt,
-        battery_cells(),
-        uv / 1000,
-        current_ma(ua),
-        w10 / 10,
-        w10 % 10,
-        if ua < 0 {
-            "充入电池"
-        } else {
-            "放电/入不敷出，PC USB 口常见，测加速请用原装充电头"
-        }
-    ));
-    out
-}
-
-fn cmd_power() -> String {
-    let mut out = String::new();
-    let stt = battery_status();
-    let (mv, ma) = chg_read_power();
-    let w10 = power_w10(mv, ma);
-    out.push_str(&format!(
-        "soc={} temp={} status={} cells={}\n",
-        battery_cap(),
-        battery_temp(),
-        stt,
-        battery_cells()
-    ));
-    out.push_str(&format!(
-        "battery: vbat={}mV ibat={:+}mA → {}.{}W\n",
-        mv / 1000,
-        current_ma(ma),
-        w10 / 10,
-        w10 % 10
-    ));
-    let dir = format!("{}/class/power_supply", st().p.sys);
-    let rd = match fs::read_dir(&dir) {
-        Ok(d) => d,
-        Err(_) => {
-            out.push_str("err=no_power_supply\n");
-            return out;
-        }
-    };
-    const ATTRS: [&str; 14] = [
-        "online",
-        "status",
-        "type",
-        "real_type",
-        "voltage_now",
-        "voltage_max",
-        "current_now",
-        "current_max",
-        "input_current_limit",
-        "charge_type",
-        "constant_charge_current_max",
-        "capacity",
-        "temp",
-        "cycle_count",
-    ];
-    let mut names: Vec<String> = rd
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .filter(|n| !n.starts_with('.') && is_dir(&format!("{}/{}", dir, n)))
-        .collect();
-    names.sort();
-    for n in names.iter().take(12) {
-        let pd = format!("{}/{}", dir, n);
-        let mut line = String::new();
-        for a in ATTRS {
-            if let Some(v) = rdline(&format!("{}/{}", pd, a)) {
-                line.push_str(&format!("{}={} ", a, v));
-            }
-        }
-        if !line.is_empty() {
-            out.push_str(&format!("{}: {}\n", n, line));
-        }
-    }
-    out
-}
-
-/// 调度栈只读探测：WALT / sched_ext(hmbird) / 厂商 frame_boost / cpu_capacity。
-///
-/// 背景：给一加 15 做调优时经常拿到「WALT 那一套」的通用建议（/proc/sys/walt/*），
-/// 但这台机器的实际调度器是 sched_ext（风驰 hmbird_II）。先把「哪套接口真的存在」
-/// 打出来，再决定要不要写，避免对着不存在的节点调半天。
-fn scx_ops_name() -> String {
-    for p in ["/sys/kernel/sched_ext/root/ops", "/proc/sys/kernel/sched_ext/ops"] {
-        if let Some(v) = rdline(p) {
-            if !v.is_empty() {
-                return v;
-            }
-        }
-    }
-    "-".to_string()
-}
-
-fn sched_probe_lines() -> String {
-    let mut o = String::new();
-    let wdir = format!("{}/sys/walt", st().p.proc_);
-    let up = format!("{}/sched_upmigrate", wdir);
-    o.push_str(&format!(
-        "walt={} upmigrate={} downmigrate={}\n",
-        if exists(&up) { "yes" } else { "no" },
-        rdline(&up).unwrap_or_else(|| "-".to_string()),
-        rdline(&format!("{}/sched_downmigrate", wdir)).unwrap_or_else(|| "-".to_string())
-    ));
-    // 本机的 cpufreq governor：WALT 机器上是 "walt"（kernel/sched/walt/cpufreq_walt.c），
-    // 不是 schedutil；写 tunable 时目录名要跟着变。
-    let mut govs = String::new();
-    for i in 0..st().pol.len() {
-        govs.push_str(&format!("{}={} ", st().pol[i].name, gov_of(i as isize)));
-    }
-    o.push_str(&format!("governor: {}\n", govs.trim_end()));
-    o.push_str(&format!(
-        "walt_boost: input_boost_ms={} sched_boost_on_input={} sched_boost={}\n",
-        rdline(&format!("{}/input_boost_ms", wdir)).unwrap_or_else(|| "-".to_string()),
-        rdline(&format!("{}/sched_boost_on_input", wdir)).unwrap_or_else(|| "-".to_string()),
-        rdline(&format!("{}/sched_boost", wdir)).unwrap_or_else(|| "-".to_string())
-    ));
-    o.push_str(&format!(
-        "scx_ops={} hmbird_live={}\n",
-        scx_ops_name(),
-        if hmbird_live() { 1 } else { 0 }
-    ));
-    let fb = "/proc/oplus_frame_boost/info";
-    o.push_str(&format!(
-        "frame_boost={} {}\n",
-        if exists(fb) { "yes" } else { "no" },
-        rdline(fb).unwrap_or_else(|| "-".to_string())
-    ));
-    o.push_str(&format!(
-        "daemon_pin={} perf_mask=0x{:x}\n",
-        st().c.daemon_pin,
-        perf_mask()
-    ));
-    let mut caps = String::new();
-    for i in 0..st().pol.len() {
-        let n = st().pol[i].name.clone();
-        let cpu = n.trim_start_matches("policy");
-        let c = rdnum(&format!("{}/cpu{}/cpu_capacity", st().p.cpu, cpu));
-        caps.push_str(&format!("{}={} ", n, c));
-    }
-    o.push_str(&format!("cpu_capacity: {}\n", caps.trim_end()));
-    o
-}
-
-fn cmd_status() -> String {
-    let mut out = String::new();
-    match fs::read_to_string(&st().p.state) {
-        Ok(t) => out.push_str(&t),
-        Err(_) => out.push_str("profile=unknown\n"),
-    }
-    let pid = rdnum(&st().p.pid);
-    out.push_str(&format!(
-        "runner={}\n",
-        if pid_alive(pid) { "running" } else { "stopped" }
-    ));
-    out.push_str(&format!("pid={}\n", if pid > 0 { pid } else { 0 }));
-
-    if let Some(b) = rdline("/proc/sys/kernel/osrelease") {
-        out.push_str(&format!("kernel={}\n", b));
-    }
-    if let Some(b) = rdline("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq") {
-        out.push_str(&format!("gpu_cur={}\n", b));
-    }
-    let ip = st().idx_perf;
-    let ipr = st().idx_prime;
-    out.push_str(&format!(
-        "perf_policy={}:{}\n",
-        if ip >= 0 { policy_name(ip) } else { "-".to_string() },
-        if ip >= 0 { st().pol[ip as usize].max } else { 0 }
-    ));
-    out.push_str(&format!(
-        "prime_policy={}:{}\n",
-        if ipr >= 0 {
-            policy_name(ipr)
-        } else {
-            "-".to_string()
-        },
-        if ipr >= 0 {
-            st().pol[ipr as usize].max
-        } else {
-            0
-        }
-    ));
-    for i in 0..st().pol.len() {
-        let n = st().pol[i].name.clone();
-        out.push_str(&format!("gov_{}={}\n", n, gov_of(i as isize)));
-        out.push_str(&format!("max_{}={}\n", n, policy_cap_now(i as isize)));
-    }
-    out.push_str(&format!(
-        "hmbird_present={}\n",
-        if st().hb_present { 1 } else { 0 }
-    ));
-    out.push_str(&sched_probe_lines());
-    out.push_str(&format!("market={}\n", st().market));
-    out.push_str(&format!("model={}\n", st().model));
-    out.push_str(&format!("device={}\n", st().device));
-    out.push_str(&format!("platform={}\n", st().platform));
-    out.push_str(&format!("android={}\n", st().android));
-    let c = &st().c;
-    out.push_str(&format!("cfg_enable={}\n", c.enable));
-    out.push_str(&format!("cfg_mode={}\n", c.mode));
-    out.push_str(&format!("cfg_intensity={}\n", c.intensity));
-    out.push_str(&format!("cfg_auto_game={}\n", c.auto_game));
-    out.push_str(&format!("cfg_thread_opt={}\n", c.thread_opt));
-    out.push_str(&format!("cfg_screen_off={}\n", c.screen_off_saver));
-    out.push_str(&format!("cfg_kill_boost={}\n", c.kill_boost));
-    out.push_str(&format!("cfg_io={}\n", c.io_tune));
-    out.push_str(&format!("cfg_gpu={}\n", c.gpu_tune));
-    out.push_str(&format!("cfg_launch_boost={}\n", c.launch_boost));
-    out.push_str(&format!("cfg_log_level={}\n", c.log_level));
-    out.push_str(&format!("cfg_charge_ctrl={}\n", c.charge_ctrl));
-    out.push_str(&format!("cfg_accel_ctrl={}\n", c.accel_ctrl));
-    out.push_str(&format!("cfg_accel_tbat={}\n", c.accel_tbat));
-    out.push_str(&format!("cfg_accel_stop={}\n", c.accel_stop_temp));
-    out.push_str(&format!("cfg_accel_gentle={}\n", c.accel_gentle));
-    out.push_str(&format!("cfg_accel_gauge={}\n", c.accel_gauge));
-    out.push_str(&format!("cfg_game_mode={}\n", c.game_mode));
-    out.push_str(&format!("chg_last_pct={}\n", st().chg_last_pct));
-    out.push_str(&format!(
-        "chg_suspend={}\n",
-        if st().chg_suspended { 1 } else { 0 }
-    ));
-    out.push_str(&format!("chg_gear={}\n", st().chg_gear));
-    out.push_str(&format!(
-        "chg_node={}\n",
-        if st().chg_cur.valid {
-            st().chg_cur.path.clone()
-        } else {
-            "-".to_string()
-        }
-    ));
-    let cdv = if st().chg_cd.valid {
-        rdline(&st().chg_cd.path).unwrap_or_else(|| "-".to_string())
-    } else {
-        "-".to_string()
-    };
-    out.push_str(&format!("chg_cool_down={}\n", cdv));
-    out.push_str(&format!("games={}\n", st().games.len()));
-    out.push_str(&format!("version={}\n", crate::state::APP_VER));
-    out
-}
-
-fn policy_name(idx: isize) -> String {
-    if idx < 0 {
-        return "-".to_string();
-    }
-    let p = &st().pol[idx as usize].path;
-    p.rsplit('/').next().unwrap_or("-").to_string()
-}
-
-fn cmd_doctor() -> String {
-    let mut out = String::new();
-    out.push_str(&format!(
-        "== FeatherTune doctor {} ==\n",
-        crate::state::APP_VER
-    ));
-    let kern = rdline("/proc/sys/kernel/osrelease").unwrap_or_else(|| "?".to_string());
-    out.push_str(&format!("kernel={}\n", kern));
-    let (ip, ipr) = (st().idx_perf, st().idx_prime);
-    out.push_str(&format!(
-        "policies={} perf={}({}) prime={}({})\n",
-        st().pol.len(),
-        if ip >= 0 { policy_name(ip) } else { "-".to_string() },
-        if ip >= 0 { st().pol[ip as usize].max } else { 0 },
-        if ipr >= 0 {
-            policy_name(ipr)
-        } else {
-            "-".to_string()
-        },
-        if ipr >= 0 {
-            st().pol[ipr as usize].max
-        } else {
-            0
-        }
-    ));
-    for i in 0..st().pol.len() {
-        let base = if st().base_ok && i < crate::state::MAX_POL {
-            st().base_max[i]
-        } else {
-            0
-        };
-        out.push_str(&format!(
-            "{}: gov={} max={}/{} min={} freqs={} base_max={}\n",
-            st().pol[i].name,
-            gov_of(i as isize),
-            policy_cap_now(i as isize),
-            st().pol[i].max,
-            st().pol[i].min,
-            st().pol[i].freq.len(),
-            base
-        ));
-    }
-    out.push_str(&format!(
-        "hmbird present={} live={} tuned={} sysctl={}\n",
-        if st().hb_present { 1 } else { 0 },
-        if hmbird_live() { 1 } else { 0 },
-        if st().hb_tuned { 1 } else { 0 },
-        st().p.hm
-    ));
-    for k in [
-        "coefficient",
-        "perf_high_ratio",
-        "cpus_reserved",
-        "cpus_exclusive",
-        "freq_policy",
-        "frame_per_sec",
-        "heavy_boost",
-    ] {
-        let p = format!("{}/{}", st().p.hm, k);
-        if let Some(b) = rdline(&p) {
-            out.push_str(&format!("  {}={}\n", k, b));
-        }
-    }
-    for g in ["top-app", "foreground", "background", "system-background"] {
-        let p = format!("{}/{}/cpu.uclamp.max", st().p.cgrp, g);
-        out.push_str(&format!(
-            "{} uclamp_max={}\n",
-            g,
-            rdline(&p).unwrap_or_else(|| "n/a".to_string())
-        ));
-    }
-    out.push_str(&sched_probe_lines());
-    let bright = if st().p.bright.is_empty() {
-        "n/a".to_string()
-    } else {
-        rdline(&st().p.bright.clone()).unwrap_or_else(|| "?".to_string())
-    };
-    out.push_str(&format!("brightness={}\n", bright));
-
-    out.push_str(&format!(
-        "battery={}% {} temp={}\n",
-        battery_cap(),
-        battery_status(),
-        battery_temp()
-    ));
-    {
-        accel_init();
-        let an = if st().acc_shell.valid {
-            Some(st().acc_shell.clone())
-        } else if st().acc_batt.valid {
-            Some(st().acc_batt.clone())
-        } else {
-            None
-        };
-        let av = an
-            .as_ref()
-            .and_then(|n| rdline(&n.path))
-            .unwrap_or_else(|| "-".to_string());
-        let node = if st().acc_shell.valid {
-            "oplus_dbg_tbat"
-        } else if st().acc_batt.valid {
-            "gauge_dbg_tbat"
-        } else {
-            "MISSING"
-        };
-        out.push_str(&format!(
-            "accel ctrl={} gauge={} node={} now={} orig={} target={} dt={} spoofing={} blocked={}\n",
-            st().c.accel_ctrl,
-            st().c.accel_gauge,
-            node,
-            av,
-            an.as_ref().map(|n| n.orig.clone()).unwrap_or_else(|| "-".to_string()),
-            accel_target(),
-            st().acc_dt_val,
-            if st().acc_spoofing { 1 } else { 0 },
-            if st().acc_blocked { 1 } else { 0 }
-        ));
-        if !st().acc_shell.valid && !st().acc_batt.valid {
-            out.push_str("  note: 没有 oplus_chg 的温度参数节点（非 OPPO 机型），充电加速不生效\n");
-        } else if !st().acc_shell.valid {
-            out.push_str("  note: 只有 gauge_dbg_tbat（会连电池保护一起骗），需要 accel_gauge=1 才启用\n");
-        } else if st().acc_dt_val == 0 {
-            out.push_str("  note: 没读到 DT oplus,temp_range，用默认 25.0℃；没效果就试 set accel_tbat 200\n");
-        }
-    }
-    {
-        charge_init();
-        out.push_str(&format!(
-            "charge ctrl={} knee={} wall={} node={} kind={} suspend={}\n",
-            st().c.charge_ctrl,
-            st().c.charge_knee_soc,
-            st().c.charge_temp_wall,
-            if st().chg_cur.valid {
-                st().chg_cur.path.clone()
-            } else {
-                "-".to_string()
-            },
-            if st().chg_cur.valid {
-                chg_kind_name(st().chg_cur.kind)
-            } else {
-                "none"
-            },
-            if st().chg_suspend.valid {
-                st().chg_suspend.path.clone()
-            } else {
-                "-".to_string()
-            },
-        ));
-        if !st().chg_cur.valid {
-            out.push_str("  note: 没有可写的电流节点 → charge_ctrl 在本机不生效（内核没给用户态限流接口）\n");
-        } else if st().chg_cur.kind == 2 {
-            out.push_str("  note: 走 charger v2 的 battery/current_now，仅息屏限流（亮屏由厂商 HAL 接管）\n");
-        }
-    }
-    {
-        let idir = st().p.icons.clone();
-        let mut cached = 0;
-        let mut miss = 0;
-        if let Ok(rd) = fs::read_dir(&idir) {
-            for e in rd.flatten() {
-                let n = e.file_name().to_string_lossy().to_string();
-                if n == ".miss" {
-                    miss = fs::read_to_string(e.path())
-                        .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
-                        .unwrap_or(0);
-                } else if !n.starts_with('.') {
-                    cached += 1;
-                }
-            }
-        }
-        out.push_str(&format!(
-            "icon tool={} cached={} miss={} dir={}\n",
-            if st().unzip.is_empty() {
-                "-".to_string()
-            } else {
-                st().unzip.clone()
-            },
-            cached,
-            miss,
-            idir
-        ));
-        if st().unzip.is_empty() && st().unzip_none {
-            out.push_str("  note: 没找到可用的 unzip（busybox/toybox/unzip 全失败），图标只能退化\n");
-        }
-    }
-    out.push_str(&format!(
-        "boost_killed={}\ntaskset={}\n",
-        st().boost_killed,
-        if exists("/system/bin/taskset") {
-            "/system/bin/taskset"
-        } else {
-            "none"
-        }
-    ));
-    out.push_str(&format!(
-        "boost: mode={} (1=WALT 2=oplus_touch 3=legacy) probed={} killed={}\n",
-        st().boost_mode, st().boost_probed, st().boost_killed
-    ));
-    out.push_str(&masks_lines());
-    for p in boost_targets() {
+    out.push_str(&format!("kill_boost={} killed={} probed={} mode={}\n", st().c.kill_boost, st().boost.killed, st().boost.probed, st().boost.mode));
+    for p in tune::boost_targets() {
         if exists(&p) {
-            out.push_str(&format!(
-                "  boost node {} = {} ({})\n",
-                p,
-                rdline(&p).unwrap_or_else(|| "?".to_string()),
-                if writable(&p) { "writable" } else { "readonly" }
-            ));
+            out.push_str(&format!("{}\n  val={} writable={}\n", p, rdline(&p).unwrap_or("-".into()), b(writable(&p))));
         }
     }
-    out.push_str(&format!("refresh={}Hz\n", st().refresh));
-    if ip >= 0 {
-        let mp = format!("{}/scaling_min_freq", st().pol[ip as usize].path);
-        out.push_str(&format!(
-            "perf_min={} (baseline {})\n",
-            rdnum(&mp),
-            if st().base_ok {
-                st().base_min[ip as usize]
-            } else {
-                -1
-            }
-        ));
-    }
-    {
-        let bp = format!("{}/background/cpuset.cpus", st().p.cgrp);
-        out.push_str(&format!(
-            "bg_cpuset={}\n",
-            rdline(&bp).unwrap_or_else(|| "n/a".to_string())
-        ));
-    }
-    {
-        let fg = foreground_pkg().unwrap_or_else(|| "-".to_string());
-        out.push_str(&format!(
-            "fg={} (source={} 1=window 2=activity 3=cgroup 0=none) cands={} ime={}\n",
-            fg,
-            st().fg_source,
-            st().fg_cands.len(),
-            if st().ime_pkg.is_empty() {
-                "-".to_string()
-            } else {
-                st().ime_pkg.clone()
-            }
-        ));
-        for (k, c) in st().fg_cands.clone().iter().enumerate() {
-            out.push_str(&format!(
-                "  cand{}={}{}\n",
-                k,
-                c,
-                if is_game(c) { " [game]" } else { "" }
-            ));
-        }
-    }
-    {
-        out.push_str(&format!(
-            "cgroup_root={} (node={})\n",
-            st().p.cgrp,
-            st().p.cset_node
-        ));
-        out.push_str(&format!(
-            "cpuctl_root={} uclamp_ok={}\n",
-            st().p.cpuctl,
-            if st().uclamp_ok { 1 } else { 0 }
-        ));
-        for c in [
-            "/top-app/cgroup.procs",
-            "/top-app/tasks",
-            "/background/cpuset.cpus",
-            "/cgroup.controllers",
-        ] {
-            let p = format!("{}{}", st().p.cgrp, c);
-            out.push_str(&format!(
-                "  probe {} = {}\n",
-                c,
-                if readable(&p) { "readable" } else { "MISSING" }
-            ));
-        }
-        let bgp = format!("{}/background/{}", st().p.cgrp, st().p.cset_node);
-        out.push_str(&format!(
-            "  bg_cpus {} = {}\n",
-            bgp,
-            if writable(&bgp) { "writable" } else { "MISSING" }
-        ));
-        let up = format!("{}/foreground/cpu.uclamp.max", st().p.cpuctl);
-        out.push_str(&format!(
-            "  uclamp {} = {}\n",
-            up,
-            if writable(&up) { "writable" } else { "MISSING" }
-        ));
-        if let Ok(t) = fs::read_to_string("/proc/self/cgroup") {
-            for (k, l) in t.lines().enumerate() {
-                if k >= 4 {
-                    break;
-                }
-                out.push_str(&format!("  self_cgroup: {}\n", l));
-            }
-        }
-    }
-    out.push_str(&format!(
-        "prefer_errno={} (13=EACCES 22=EINVAL 2=ENOENT)\n",
-        st().pm_errno
-    ));
-    {
-        out.push_str(&format!("rules={}\n", st().rules.len()));
-        for (i, r) in st().rules.iter().take(10).enumerate() {
-            out.push_str(&format!(
-                "  rule{}: {} | {} | {}\n",
-                i,
-                r.pkg,
-                r.pat,
-                if r.target.is_empty() { "?" } else { &r.target }
-            ));
-        }
-    }
-    out.push_str(&format!(
-        "pin_kind={} (1=prefer_cluster 2=prefer_cpu 3=single-core 4=multi)\n",
-        st().pin_kind
-    ));
-    if st().hb_present {
-        let me = unsafe { getpid() } as i64;
-        out.push_str(&format!(
-            "selftest prefer_cluster={}\n",
-            if hm_selftest("prefer_cluster", "0x2", me) {
-                "ok"
-            } else {
-                "FAIL"
-            }
-        ));
-        out.push_str(&format!(
-            "selftest prefer_cpu={}\n",
-            if hm_selftest("prefer_cpu", "0x40", me) {
-                "ok"
-            } else {
-                "FAIL"
-            }
-        ));
-        out.push_str(&format!(
-            "selftest prefer_preempt={}\n",
-            if hm_selftest("prefer_preempt", "1", me) {
-                "ok"
-            } else {
-                "FAIL"
-            }
-        ));
-        let pp = format!("{}/frame_per_sec", st().p.hm);
-        out.push_str(&format!(
-            "frame_per_sec_now={}\n",
-            rdline(&pp).unwrap_or_else(|| "n/a".to_string())
-        ));
-    }
-    let pid = rdnum(&st().p.pid);
-    out.push_str(&format!(
-        "daemon pid={} alive={}\n",
-        if pid > 0 { pid } else { 0 },
-        if pid_alive(pid) { 1 } else { 0 }
-    ));
     out
 }
 
-fn cmd_probe() -> String {
-    let mut out = String::new();
-    out.push_str(&format!("version={}\n", crate::state::APP_VER));
-    out.push_str(&format!("cgroup_root={}\n", st().p.cgrp));
-    out.push_str(&format!("cset_node={}\n", st().p.cset_node));
-    out.push_str(&format!("cpuctl_root={}\n", st().p.cpuctl));
-    {
-        let bgp = format!("{}/background/{}", st().p.cgrp, st().p.cset_node);
-        out.push_str(&format!(
-            "bg_cpus={} {}\n",
-            bgp,
-            if writable(&bgp) { "W" } else { "-" }
-        ));
-        out.push_str(&format!(
-            "bg_cpus_val={}\n",
-            rdline(&bgp).unwrap_or_else(|| "?".to_string())
-        ));
-        let tp = format!("{}/top-app/cgroup.procs", st().p.cgrp);
-        let (n, bytes) = match read_all(&tp) {
-            Some(t) => (t.matches('\n').count(), t.len()),
-            None => (0, 0),
-        };
-        out.push_str(&format!("topapp_procs={} read={}\n", n, bytes));
-        for g in ["top-app", "foreground", "background"] {
-            let p = format!("{}/{}/cpu.uclamp.max", st().p.cpuctl, g);
-            out.push_str(&format!(
-                "uclamp_{}={}\n",
-                g,
-                if writable(&p) { "W" } else { "-" }
-            ));
-        }
+/// 守护进程内：立即按当前配置重新求值并应用（跳过迟滞）
+fn apply_now() -> String {
+    if !st().daemon {
+        return "ok=saved daemon=down\n".into();
     }
-    out.push_str(&format!("refresh={}Hz\n", st().refresh));
-    out.push_str(&format!(
-        "hmbird_dir={}\n",
-        if st().hb_present { 1 } else { 0 }
-    ));
-    {
-        let fp = format!("{}/frame_per_sec", st().p.hm);
-        out.push_str(&format!(
-            "frame_per_sec={}\n",
-            rdline(&fp).unwrap_or_else(|| "?".to_string())
-        ));
-        let pc = format!("{}/prefer_cpu", st().p.hm);
-        out.push_str(&format!(
-            "prefer_cpu_entries={}\n",
-            if read_all(&pc).is_some() {
-                "readable"
-            } else {
-                "unreadable"
-            }
-        ));
-    }
-    out.push_str(&format!("rules={}\n", st().rules.len()));
-    out.push_str(&format!(
-        "fg={}\n",
-        foreground_pkg().unwrap_or_default()
-    ));
-    let ip = st().idx_perf;
-    out.push_str(&format!(
-        "perf={} cap={}/{}\n",
-        if ip >= 0 {
-            st().pol[ip as usize].path.clone()
-        } else {
-            "-".to_string()
+    st().rt.cfg_changed = true;
+    policy::evaluate(Instant::now(), true);
+    state_write(true);
+    format!("applied={} perf={} prime={}\n", st().rt.cur, freq::cap_khz(st().idx_perf), freq::cap_khz(st().idx_prime))
+}
+
+pub fn run_cmd(line: &str) -> String {
+    let args: Vec<&str> = line.split_whitespace().collect();
+    let Some(&cmd) = args.first() else { return "err=empty\n".into() };
+    cfg_load();
+    games_load();
+    rules_load();
+    apps_load();
+    labels_load();
+    match cmd {
+        "status" => cmd_status(),
+        "doctor" | "probe" => cmd_doctor(),
+        "apply" => apply_now(),
+        "mode" => match args.get(1) {
+            Some(m) => match cfg_set("mode", m) {
+                Ok(()) => apply_now(),
+                Err(e) => format!("err={}\n", if e == "bad_value" { "bad_mode" } else { e }),
+            },
+            None => "err=usage\n".into(),
         },
-        if ip >= 0 { policy_cap_now(ip) } else { 0 },
-        if ip >= 0 { st().pol[ip as usize].max } else { 0 }
-    ));
-    out
-}
-
-fn orig_or_dash(n: &crate::state::Node) -> String {
-    if n.valid {
-        n.orig.clone()
-    } else {
-        "-".to_string()
+        "set" => match (args.get(1), args.get(2)) {
+            (Some(k), Some(v)) => match cfg_set(k, v) {
+                Ok(()) => apply_now(),
+                Err(e) => format!("err={}\n", e),
+            },
+            _ => "err=usage\n".into(),
+        },
+        "restore" => {
+            if cfg_set("enable", "0").is_err() {
+                return "err=write\n".into();
+            }
+            if st().daemon {
+                policy::restore_all();
+                st().rt.cur = "off".into();
+                state_write(true);
+            } else {
+                journal::replay_leftover();
+            }
+            "ok=restored\n".into()
+        }
+        "stop" => {
+            if st().daemon {
+                crate::request_stop();
+                "ok=stopping\n".into()
+            } else {
+                "err=daemon_down\n".into()
+            }
+        }
+        "log" => cmd_log(args.get(1).map(|s| atoi_safe(s, 60)).unwrap_or(60)),
+        "games" | "pkg" => cmd_pkg(&args),
+        "apps" | "app" => cmd_apps(&args),
+        "apprule" => st().apps.iter().map(|a| format!("{}|{}|{}|{}|{}|{}\n", a.pkg, a.mode, a.perf, a.prime, a.floor, a.threads)).collect(),
+        "labels" => st().labels.iter().map(|l| format!("{}={}\n", l.pkg, l.name)).collect(),
+        "icon" => match args.get(1) {
+            Some(p) => match icon::icon_get(p, matches!(args.get(2), Some(&"force") | Some(&"1") | Some(&"-f"))) {
+                Some(path) => format!("ok={}\n", path),
+                None => "err=no_icon\n".into(),
+            },
+            None => "err=missing_pkg\n".into(),
+        },
+        "charge" => cmd_charge(),
+        "power" => cmd_power(),
+        "boost" => cmd_boost(),
+        "masks" => masks_lines(),
+        "journal" => {
+            if !st().daemon {
+                // 守护进程不在：直接显示磁盘上的遗留日志
+                return fs::read_to_string(&st().p.journal).unwrap_or_else(|_| "entries=0\n".into());
+            }
+            let mut o = format!("entries={}\n", st().journal.len());
+            for e in st().journal.iter() {
+                o.push_str(&format!("{} <= {}\n", e.path, e.orig));
+            }
+            o
+        }
+        "version" => format!("{} ({})\n", APP_VER, APP_VC),
+        _ => "err=unknown_cmd\n".into(),
     }
-}
-
-// 兼容：apps 上限在 state 里定义
-#[allow(dead_code)]
-fn _max_apps() -> usize {
-    MAX_APPS
 }

@@ -124,10 +124,20 @@ class WebBridgeTests(unittest.TestCase):
             self.assertIn(b'v', conn.recv(1024))
 
     def test_02_readonly_and_static_remain_compatible(self):
-        for path in ('/version', '/status', '/', '/app.js', '/style.css', '/rules', '/games'):
+        for path in ('/version', '/', '/app.js', '/style.css'):
             status, headers, body = self.request(path)
             self.assertEqual(status, 200, path)
             self.assertNotEqual(headers.get('Access-Control-Allow-Origin'), '*')
+            self.assertEqual(headers.get('X-Frame-Options'), 'DENY', path)
+            if path == '/':
+                self.assertIn("frame-ancestors 'none'", headers.get('Content-Security-Policy', ''))
+            self.assertNotIn(self.token, body)
+        # v2.0：状态/日志/名单含前台应用等隐私，必须带令牌
+        for path in ('/status', '/rules', '/games', '/log'):
+            status, _, body = self.request(path)
+            self.assertEqual(status, 403, path)
+            status, _, body = self.request(path, {'X-Feather-Token': self.token})
+            self.assertEqual(status, 200, path)
             self.assertNotIn(self.token, body)
         for path in ('/token', '/webui.token', '/data/adb/feather/webui.token'):
             status, _, body = self.request(path)
@@ -140,7 +150,8 @@ class WebBridgeTests(unittest.TestCase):
                  '/games/add?p=com.test.denied', '/games/del?p=com.test.denied',
                  '/app?op=set&p=com.test.denied&m=daily', '/app?op=del&p=com.test.denied',
                  '/apps', '/labels', '/icon?p=com.test.denied',
-                 '/icon?p=com.test.denied&r=force', '/charge?probe=1', '/doctor')
+                 '/icon?p=com.test.denied&r=force', '/charge?probe=1', '/doctor',
+                 '/status', '/log', '/rules', '/games')
         for path in paths:
             for headers in ({}, {'X-Feather-Token': '0' * 64}):
                 status, _, body = self.request(path, headers)
@@ -161,10 +172,21 @@ class WebBridgeTests(unittest.TestCase):
             status, _, body = self.request(path, headers)
             self.assertEqual(status, 200, (path, body))
             self.assertNotIn('err=', body, path)
-        # Authorized cache misses reach icon_get, but never return the token.
+        # 缓存未命中：后台抠图（pending），绝不阻塞也绝不返回令牌
         status, _, body = self.request('/icon?p=com.test.noicon', headers)
-        self.assertEqual(status, 200)
-        self.assertIn('err=no_icon', body)
+        self.assertEqual(status, 404)
+        self.assertRegex(body, r'err=(pending|no_icon)')
+        self.assertNotIn(self.token, body)
+        # 未知配置键、非法取值、非法包名必须被拒绝且不落盘
+        before = (self.data / 'config.ini').read_text()
+        for path in ('/set?k=evil_key&v=1', '/set?k=intensity&v=999', '/set?k=mode&v=custom',
+                     '/set?k=enable&v=1%0Aevil%3D1'):
+            status, _, body = self.request(path, headers)
+            self.assertIn('err=', body, path)
+        self.assertEqual((self.data / 'config.ini').read_text(), before)
+        for path in ('/games/add?p=bad%20pkg', '/games/add?p=..%2F..%2Fx', '/app?op=set&p=com.x&m=evil'):
+            status, _, body = self.request(path, headers)
+            self.assertIn('err=', body, path)
 
     def test_05_host_and_origin_validation(self):
         for host in ('localhost', '127.0.0.1', '[::1]', 'localhost:' + str(self.port)):
@@ -208,7 +230,7 @@ class WebBridgeTests(unittest.TestCase):
             conn.sendall(b'GET /version HTTP/1.1\r\n')
             def trickle():
                 for _ in range(15):
-                    time.sleep(0.18)
+                    time.sleep(0.06)
                     try:
                         conn.sendall(b'X')
                     except OSError:
@@ -218,7 +240,7 @@ class WebBridgeTests(unittest.TestCase):
             self.assertIn(b'408 Request Timeout', conn.recv(4096))
             elapsed = time.monotonic() - start
             sender.join(timeout=3)
-        self.assertLess(elapsed, 3.5)
+        self.assertLess(elapsed, 1.5)
         start = time.monotonic()
         with socket.socket(socket.AF_UNIX) as conn:
             conn.settimeout(6)
@@ -242,19 +264,31 @@ const source = SOURCE;
 function make(hash = '', store = new Map()) {
   const timers = new Map(), messages = [], requests = [], nodes = new Map();
   let serial = 0;
-  function node(key) {
-    if (nodes.has(key)) return nodes.get(key);
-    const n = { value: '50', checked: true, hidden: true, dataset: {}, listeners: {},
+  function makeEl(tag, key) {
+    const attrs = new Map();
+    const n = { tagName: String(tag || 'div').toUpperCase(), value: '50', checked: true, hidden: true,
+      dataset: {}, listeners: {}, children: [], className: '', parentNode: null, isConnected: true,
       classList: { add(){}, remove(){}, toggle(){} }, style: { setProperty(){} },
       addEventListener(type, fn){this.listeners[type] = fn;},
-      querySelectorAll(){return [];}, querySelector(){return node(key + '/child');},
-      setAttribute(){}, getAttribute(){return null;}, scrollIntoView(){}, textContent: '' };
+      appendChild(c){c.parentNode = this; this.children.push(c); return c;},
+      querySelectorAll(){return [];}, querySelector(){return node((key || tag) + '/child');},
+      setAttribute(k, v){attrs.set(k, String(v));}, getAttribute(k){return attrs.has(k) ? attrs.get(k) : null;},
+      hasAttribute(k){return attrs.has(k);}, removeAttribute(k){attrs.delete(k);},
+      scrollIntoView(){}, _text: '',
+      get textContent(){return this._text;},
+      set textContent(v){this._text = String(v); if (v === '') this.children = [];},
+      set innerHTML(_v){throw new Error('unsafe innerHTML sink used');} };
+    return n;
+  }
+  function node(key) {
+    if (nodes.has(key)) return nodes.get(key);
+    const n = makeEl('div', key);
     nodes.set(key, n); return n;
   }
   const modeButton = node('modeButton'); modeButton.dataset.mode = 'game';
   const document = { querySelector: node, querySelectorAll(s){return s === '#modeSeg button' ? [modeButton] : [];},
     getElementById: node, documentElement: node('html'), body: {appendChild(){}},
-    createElement(){return node('new');} };
+    createElement(tag){return makeEl(tag);} };
   const location = { hash, search: '', protocol: 'http:', href: 'http://127.0.0.1:7891/' + hash };
   const context = { document, location, URLSearchParams, URL, AbortController, Date, console,
     history: {state: null, replaceState(state, title, url){location.href=url; location.hash=url.includes('#') ? '#' + url.split('#')[1] : ''; }},
@@ -319,7 +353,23 @@ function make(hash = '', store = new Map()) {
   assert.equal(calls,before+1); // No retry of a command that may already have executed.
   assert(!Object.hasOwn(a.context.window,callbacks[0]));
   assert.equal(a.timers.size,0);
-  console.log('PASS WebUI fragment/session token, authenticated fetch, no false success, string callbacks, errors/timeouts/cleanup and shell quoting');
+  // XSS 防护回归：恶意 appLabel / 包名 / rules 绝不经 innerHTML，原样进入 textContent
+  a.nodes.get('#appSearch').value = '';
+  a.run(`appListCache = [
+    { pkg: 'com.evil.xss', mode: 'follow', game: false, label: '<img src=x onerror=ksu.exec("id")>' },
+    { pkg: 'bad" onclick="alert(1)', mode: 'game', game: true, label: '' }
+  ]; renderApps();`);
+  const appChildren = a.nodes.get('#appList').children;
+  assert.equal(appChildren.length, 2);
+  const titleEl = appChildren[0].children[1].children[0];
+  assert.equal(titleEl.textContent, '<img src=x onerror=ksu.exec("id")>');
+  const badImg = appChildren[1].children[0].children[0];
+  assert.equal(badImg.hasAttribute('src'), false);
+  a.run(`renderRules('* <script>alert(1)</script> <b>prime</b>'); renderSceneTable(50, 'daily');`);
+  assert.equal(a.nodes.get('#rulesView').children[0].children[0].textContent, '<script>alert(1)</script>');
+  assert.equal(a.nodes.get('#rulesView').children[0].children[1].textContent, '<b>prime</b>');
+  assert.equal(a.nodes.get('#sceneRows').children.length, 4);
+  console.log('PASS WebUI fragment/session token, authenticated fetch, no false success, string callbacks, errors/timeouts/cleanup, shell quoting and DOM XSS safety');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 '''
 

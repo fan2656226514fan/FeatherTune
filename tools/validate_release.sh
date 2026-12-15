@@ -1,16 +1,19 @@
 #!/bin/bash
-# Run only after editing agents have released all source files.
+# 全量发布验证（在 Linux/WSL 的项目根目录执行）
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo check --locked
 cargo build --locked --release
-python3 tests/test_policy_regressions.py
-FEATHER_TEST_BIN="$PWD/target/release/feather" python3 tests/test_web_bridge.py
+X86="${CARGO_TARGET_DIR:-target}/release/feather"
+FEATHER_TEST_BIN="$X86" bash tests/run_tests_wsl.sh
+FEATHER_TEST_BIN="$X86" python3 tests/test_policy_regressions.py
+FEATHER_TEST_BIN="$X86" python3 tests/test_web_bridge.py
 python3 tests/test_packaging.py
 for script in module/*.sh module/bin/*.sh; do sh -n "$script"; done
+command -v node >/dev/null 2>&1 && node --check module/webroot/app.js
 bash tools/build_arm64.sh
-# Execute the real packaged AArch64 ELF using a private wrapper on x86 hosts.
+# 在 x86 主机上用 qemu 执行真正打包的 AArch64 ELF
 wrapper=$(mktemp /tmp/feather-arm64.XXXXXX)
 trap 'rm -f "$wrapper"' EXIT
 printf '#!/bin/sh\nexec /usr/bin/qemu-aarch64-static "%s/module/bin/feather" "$@"\n' "$PWD" > "$wrapper"

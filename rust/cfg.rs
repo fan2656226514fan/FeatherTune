@@ -1,151 +1,211 @@
 // ============================================================================
 //  cfg.rs —— config.ini / apps.conf / labels.conf / games.conf / rules.conf
-//            的解析与写回（含 mtime 变更检测，避免每拍重复解析）
+//            解析、校验与写回（mtime 变化才重新解析）
 // ============================================================================
-#![allow(static_mut_refs)]
-
 use std::fs;
-use std::io::Write;
 
-use crate::state::{st, AppRule, Cfg, Label, Rule, MAX_APPS, MAX_LABELS, MAX_RULES};
+use crate::state::{st, AppRule, Cfg, Label, Rule, MAX_APPS, MAX_GAMES, MAX_LABELS, MAX_RULES};
 use crate::util::*;
 
+/// 可写配置键与取值校验。WebUI / HTTP / CLI 的 `set` 只能改这里列出的键。
+enum Kind {
+    Bool,
+    Int(i64, i64),
+    Enum(&'static [&'static str]),
+    Csv(usize, i64, i64), // 逗号分隔的 n 个整数
+    Curve,
+}
+
+const KEYS: &[(&str, Kind)] = &[
+    ("enable", Kind::Bool),
+    ("mode", Kind::Enum(&["auto", "daily", "battery", "game", "perf", "sleep"])),
+    ("intensity", Kind::Int(0, 100)),
+    ("auto_game", Kind::Bool),
+    ("screen_off_saver", Kind::Bool),
+    ("touch_aware", Kind::Bool),
+    ("touch_hold_ms", Kind::Int(300, 10000)),
+    ("launch_boost", Kind::Bool),
+    ("boost_ms", Kind::Int(500, 10000)),
+    ("kill_boost", Kind::Bool),
+    ("thread_opt", Kind::Bool),
+    ("game_mode", Kind::Enum(&["official", "light", "aggressive"])),
+    ("game_min_pct", Kind::Int(0, 90)),
+    ("hmbird_tune", Kind::Bool),
+    ("hmbird_coeff", Kind::Csv(2, 8, 4096)),
+    ("hmbird_high_ratio", Kind::Csv(2, 1, 100)),
+    ("hmbird_reserved", Kind::Int(0, 255)),
+    ("hmbird_heavy", Kind::Csv(3, 0, 4096)),
+    ("hmbird_frame_per_sec", Kind::Int(-1, 240)),
+    ("io_tune", Kind::Bool),
+    ("log_level", Kind::Int(0, 2)),
+    ("daemon_pin", Kind::Bool),
+    ("charge_ctrl", Kind::Bool),
+    ("charge_knee_soc", Kind::Int(0, 100)),
+    ("charge_temp_wall", Kind::Int(35, 55)),
+    ("charge_resume_temp", Kind::Int(30, 50)),
+    ("charge_curve", Kind::Curve),
+    ("battery_cells", Kind::Int(0, 4)),
+];
+
+fn int_ok(v: &str, lo: i64, hi: i64) -> bool {
+    match v.parse::<i64>() {
+        Ok(n) => n >= lo && n <= hi,
+        Err(_) => false,
+    }
+}
+
+/// 校验 key=value；返回 Err(原因)
+pub fn validate(key: &str, val: &str) -> Result<(), &'static str> {
+    let kind = KEYS.iter().find(|(k, _)| *k == key).map(|(_, k)| k).ok_or("unknown_key")?;
+    if val.is_empty() || val.len() > 128 || val.contains(['\n', '\r', '#', '=']) {
+        return Err("bad_value");
+    }
+    let ok = match kind {
+        Kind::Bool => val == "0" || val == "1",
+        Kind::Int(lo, hi) => int_ok(val, *lo, *hi),
+        Kind::Enum(list) => list.contains(&val),
+        Kind::Csv(n, lo, hi) => {
+            let parts: Vec<&str> = val.split(',').collect();
+            parts.len() == *n && parts.iter().all(|p| int_ok(p.trim(), *lo, *hi))
+        }
+        Kind::Curve => val.split(',').all(|t| match t.split_once(':') {
+            Some((a, b)) => int_ok(a.trim(), 0, 90) && int_ok(b.trim(), 20, 100),
+            None => false,
+        }),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("bad_value")
+    }
+}
+
+fn clamp_cfg(c: &mut Cfg) {
+    c.intensity = c.intensity.clamp(0, 100);
+    c.touch_hold_ms = c.touch_hold_ms.clamp(300, 10000);
+    c.boost_ms = c.boost_ms.clamp(500, 10000);
+    c.game_min_pct = c.game_min_pct.clamp(0, 90);
+    c.log_level = c.log_level.clamp(0, 2);
+    c.hmbird_reserved = c.hmbird_reserved.clamp(0, 255);
+    c.hmbird_frame = c.hmbird_frame.clamp(-1, 240);
+    c.charge_knee_soc = c.charge_knee_soc.clamp(0, 100);
+    c.charge_temp_wall = c.charge_temp_wall.clamp(35, 55);
+    c.charge_resume_temp = c.charge_resume_temp.clamp(30, 50);
+    c.battery_cells = c.battery_cells.clamp(0, 4);
+    if !["auto", "daily", "battery", "game", "perf", "sleep"].contains(&c.mode.as_str()) {
+        c.mode = "auto".into();
+    }
+    if !["official", "light", "aggressive"].contains(&c.game_mode.as_str()) {
+        c.game_mode = "official".into();
+    }
+}
+
+/// 读 config.ini；文件未变化返回 false
 pub fn cfg_load() -> bool {
     let pconf = st().p.conf.clone();
-    let mt = mtime(&pconf);
-    if mt == st().conf_mtime && st().conf_mtime.0 != 0 {
+    let mt = Some(mtime(&pconf));
+    if st().conf_mtime == mt {
         return false;
     }
+    let was_loaded = st().conf_mtime.is_some();
     st().conf_mtime = mt;
-
-    st().c = Cfg::default();
+    let mut c = Cfg::default();
+    let mut legacy: Vec<String> = Vec::new();
     if let Ok(text) = fs::read_to_string(&pconf) {
         for line in text.lines() {
-            let s = line.trim_start_matches([' ', '\t']);
+            let s = line.trim();
             if s.is_empty() || s.starts_with('#') || s.starts_with(';') {
                 continue;
             }
-            let eq = match s.find('=') {
-                Some(i) => i,
-                None => continue,
-            };
-            let key = s[..eq].trim_end_matches([' ', '\t']).to_string();
-            let mut val = s[eq + 1..].trim_start_matches([' ', '\t']).to_string();
-            // 去掉行尾注释
-            if let Some(h) = val.find('#') {
-                val = val[..h].to_string();
-            }
-            let val = val.trim_matches(['\n', '\r', ' ', '\t']).to_string();
-            let v = val.as_str();
-            let c = &mut st().c;
-            match key.as_str() {
-                "enable" => c.enable = atoi_safe(v, 1),
+            let Some((k, v)) = s.split_once('=') else { continue };
+            let key = k.trim();
+            let v = v.split('#').next().unwrap_or("").trim();
+            let b = |d: i32| atoi_safe(v, d);
+            match key {
+                "enable" => c.enable = b(1),
                 "mode" => c.mode = v.to_string(),
-                "intensity" => c.intensity = atoi_safe(v, 50),
-                "auto_game" => c.auto_game = atoi_safe(v, 1),
-                "screen_off_saver" => c.screen_off_saver = atoi_safe(v, 1),
-                "thread_opt" => c.thread_opt = atoi_safe(v, 1),
-                "kill_boost" => c.kill_boost = atoi_safe(v, 1),
-                "io_tune" => c.io_tune = atoi_safe(v, 0),
-                "gpu_tune" => c.gpu_tune = atoi_safe(v, 0),
-                "launch_boost" => c.launch_boost = atoi_safe(v, 1),
-                "boost_ms" => c.boost_ms = atoi_safe(v, 4000),
-                "log_level" => c.log_level = atoi_safe(v, 1),
-                "hmbird_tune" => c.hmbird_tune = atoi_safe(v, 0),
-                "hmbird_frame_per_sec" => c.hmbird_frame = atoi_safe(v, 0),
-                "game_min_pct" => c.game_min_pct = atoi_safe(v, 42),
-                "game_bg_cpus" => c.game_bg_cpus = atoi_safe(v, 1),
-                "hmbird_reserved" => c.hmbird_reserved = atoi_safe(v, 192),
+                "intensity" => c.intensity = b(50),
+                "auto_game" => c.auto_game = b(1),
+                "screen_off_saver" => c.screen_off_saver = b(1),
+                "touch_aware" => c.touch_aware = b(1),
+                "touch_hold_ms" => c.touch_hold_ms = b(1500),
+                "launch_boost" => c.launch_boost = b(1),
+                "boost_ms" => c.boost_ms = b(3000),
+                "kill_boost" => c.kill_boost = b(0),
+                "thread_opt" => c.thread_opt = b(1),
+                "game_mode" => c.game_mode = v.to_string(),
+                "game_min_pct" => c.game_min_pct = b(42),
+                "hmbird_tune" => c.hmbird_tune = b(0),
                 "hmbird_coeff" => c.hm_coeff = v.to_string(),
                 "hmbird_high_ratio" => c.hm_high = v.to_string(),
+                "hmbird_reserved" => c.hmbird_reserved = b(192),
                 "hmbird_heavy" => c.hm_heavy = v.to_string(),
-                "game_mode" => c.game_mode = v.to_string(),
-                "charge_ctrl" => c.charge_ctrl = atoi_safe(v, 0),
-                "charge_knee_soc" => c.charge_knee_soc = atoi_safe(v, 67),
-                "charge_temp_wall" => c.charge_temp_wall = atoi_safe(v, 50),
-                "charge_resume_temp" => c.charge_resume_temp = atoi_safe(v, 45),
+                "hmbird_frame_per_sec" => c.hmbird_frame = b(0),
+                "io_tune" => c.io_tune = b(0),
+                "log_level" => c.log_level = b(1),
+                "daemon_pin" => c.daemon_pin = b(1),
+                "charge_ctrl" => c.charge_ctrl = b(0),
+                "charge_knee_soc" => c.charge_knee_soc = b(67),
+                "charge_temp_wall" => c.charge_temp_wall = b(50),
+                "charge_resume_temp" => c.charge_resume_temp = b(45),
                 "charge_curve" => c.chg_curve = v.to_string(),
-                "accel_ctrl" => c.accel_ctrl = atoi_safe(v, 0),
-                "accel_tbat" => c.accel_tbat = atoi_safe(v, 0),
-                "accel_stop_temp" => c.accel_stop_temp = atoi_safe(v, 45),
-                "accel_resume_temp" => c.accel_resume_temp = atoi_safe(v, 42),
-                "accel_gentle" => c.accel_gentle = atoi_safe(v, 0),
-                "accel_gauge" => c.accel_gauge = atoi_safe(v, 0),
-                "battery_cells" => c.battery_cells = atoi_safe(v, 0),
-                "daemon_pin" => c.daemon_pin = atoi_safe(v, 1),
+                "battery_cells" => c.battery_cells = b(0),
+                // v1.x 已移除的功能：温度伪装（安全风险）、游戏 cpuset（风驰下无效）、GPU 空操作
+                "accel_ctrl" | "accel_tbat" | "accel_stop_temp" | "accel_resume_temp" | "accel_gentle"
+                | "accel_gauge" | "game_bg_cpus" | "gpu_tune"
+                    if v != "0" =>
+                {
+                    legacy.push(key.to_string());
+                }
                 _ => {}
             }
         }
     }
-    // v1.3.0 的老配置里 accel_tbat=360，落在 warm/表外那一段，写它等于反向优化。
-    // 这里把越界的手动值统一退回自动档（用 DT 分桶表算），不让老配置继续拖后腿。
-    if st().c.accel_tbat > 340 {
-        let v = st().c.accel_tbat;
-        logv(&format!(
-            "accel: accel_tbat={} 落在 warm/表外（有效范围 150~340），已退回自动档",
-            v
-        ));
-        st().c.accel_tbat = 0;
-    }
-    // v1.4.1：v1.2.6 的默认曲线末尾多了一个 ",43:0"，按「取最后一个 <= 温度的点」
-    // 会把 43℃ 以上全部算成 0%（等于停充）。加载时清洗一遍，老配置不用手改。
-    {
-        let raw = st().c.chg_curve.clone();
-        let mut out = String::new();
-        let mut last_t = i64::MIN;
-        let mut dropped = 0;
-        for tok in raw.split(',') {
-            let mut it = tok.split(':');
-            let t = match it.next().and_then(|s| s.trim().parse::<i64>().ok()) {
-                Some(v) => v,
-                None => continue,
-            };
-            let p = match it.next().and_then(|s| s.trim().parse::<i32>().ok()) {
-                Some(v) => v,
-                None => continue,
-            };
-            if t < last_t || t > 90 || p < 20 || p > 100 {
-                dropped += 1;
-                continue;
+    clamp_cfg(&mut c);
+    // 曲线只保留升序、合法的点（v1.2.6 的 ",43:0" 尾巴会被丢弃）
+    let mut out = String::new();
+    let mut last_t = i64::MIN;
+    for tok in c.chg_curve.split(',') {
+        if let Some((a, b)) = tok.split_once(':') {
+            if let (Ok(t), Ok(p)) = (a.trim().parse::<i64>(), b.trim().parse::<i64>()) {
+                if t >= last_t && t <= 90 && (20..=100).contains(&p) {
+                    last_t = t;
+                    if !out.is_empty() {
+                        out.push(',');
+                    }
+                    out.push_str(&format!("{}:{}", t, p));
+                }
             }
-            last_t = t;
-            if !out.is_empty() {
-                out.push(',');
-            }
-            out.push_str(&format!("{}:{}", t, p));
-        }
-        if dropped > 0 && !out.is_empty() {
-            logv(&format!(
-                "charge: charge_curve 丢弃 {} 个非法点（乱序/0%/越界），有效曲线 {}",
-                dropped, out
-            ));
-            st().c.chg_curve = out;
         }
     }
-    st().log_level = st().c.log_level;
+    c.chg_curve = if out.is_empty() { Cfg::default().chg_curve } else { out };
+    st().c = c;
+    if was_loaded && st().daemon {
+        st().rt.cfg_changed = true;
+    }
+    if !legacy.is_empty() && st().daemon {
+        logmsg(&format!("cfg: 以下旧版功能已在 v2.0 移除并忽略：{}", legacy.join(",")));
+    }
     true
 }
 
-pub fn cfg_set(key: &str, val: &str) -> bool {
+/// 写一项配置（先校验），原子替换文件
+pub fn cfg_set(key: &str, val: &str) -> Result<(), &'static str> {
+    validate(key, val)?;
     let pconf = st().p.conf.clone();
-    let tmp = format!("{}/.cfg.tmp", st().p.data);
     let old = fs::read_to_string(&pconf).unwrap_or_default();
     let mut out = String::new();
     let mut done = false;
     for line in old.lines() {
-        let s = line.trim_start_matches([' ', '\t']);
-        let mut matched = false;
-        if !s.starts_with('#') && !s.starts_with(';') {
-            if let Some(eq) = s.find('=') {
-                let k = s[..eq].trim_end_matches([' ', '\t']);
-                if k == key {
-                    matched = true;
-                }
-            }
-        }
+        let s = line.trim_start();
+        let matched = !s.starts_with('#')
+            && !s.starts_with(';')
+            && s.split_once('=').map(|(k, _)| k.trim() == key).unwrap_or(false);
         if matched {
-            out.push_str(&format!("{}={}\n", key, val));
-            done = true;
+            if !done {
+                out.push_str(&format!("{}={}\n", key, val));
+                done = true;
+            }
         } else {
             out.push_str(line);
             out.push('\n');
@@ -154,157 +214,123 @@ pub fn cfg_set(key: &str, val: &str) -> bool {
     if !done {
         out.push_str(&format!("{}={}\n", key, val));
     }
-    let mut f = match fs::File::create(&tmp) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    if f.write_all(out.as_bytes()).is_err() {
-        return false;
+    if !write_atomic(&pconf, out.as_bytes(), true) {
+        return Err("write");
     }
-    drop(f);
-    if fs::rename(&tmp, &pconf).is_err() {
-        return false;
-    }
-    st().conf_mtime = (0, 0);
+    st().conf_mtime = Some((-1, -1));
     cfg_load();
-    true
+    Ok(())
 }
 
-// ------------------------------------------------------------------ apps ----
-pub fn apps_load() {
+// ------------------------------------------------------------------- apps ----
+pub const APP_MODES: [&str; 7] = ["custom", "daily", "battery", "game", "perf", "sleep", "follow"];
+
+pub fn apps_load() -> bool {
     let papps = st().p.apps.clone();
-    let mt = mtime(&papps);
-    if mt == st().apps_mtime && st().apps_mtime.0 != 0 {
-        return;
+    let mt = Some(mtime(&papps));
+    if st().apps_mtime == mt {
+        return false;
     }
+    let was_loaded = st().apps_mtime.is_some();
     st().apps_mtime = mt;
     st().apps.clear();
     let text = fs::read_to_string(&papps).unwrap_or_default();
     for line in text.lines() {
-        let line = match line.find('#') {
-            Some(i) => &line[..i],
-            None => line,
-        };
+        let line = line.split('#').next().unwrap_or("");
         let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 2 {
+        if f.len() < 2 || f[1] == "follow" || !pkg_ok(f[0]) || !APP_MODES.contains(&f[1]) {
             continue;
-        }
-        if f[1] == "follow" {
-            continue; // follow 等于没配置
         }
         if st().apps.len() >= MAX_APPS {
             break;
         }
-        let perf = f.get(2).map(|s| atoi_safe(s, 0)).unwrap_or(0);
-        let prime = f.get(3).map(|s| atoi_safe(s, 0)).unwrap_or(0);
-        let floor = f.get(4).map(|s| atoi_safe(s, 0)).unwrap_or(0);
-        let threads = f.get(5).map(|s| atoi_safe(s, 0)).unwrap_or(0);
+        let num = |i: usize, d: i32| f.get(i).map(|s| atoi_safe(s, d)).unwrap_or(d);
         st().apps.push(AppRule {
             pkg: f[0].to_string(),
             mode: f[1].to_string(),
-            perf: if perf > 0 { perf } else { 100 },
-            prime: if prime > 0 { prime } else { 100 },
-            floor,
-            threads,
+            perf: num(2, 100).clamp(20, 100),
+            prime: num(3, 100).clamp(20, 100),
+            floor: num(4, 0).clamp(0, 95),
+            threads: num(5, 1),
         });
     }
-    let n = st().apps.len();
-    logv(&format!("apps: 载入 {} 条应用策略", n));
+    if was_loaded && st().daemon {
+        st().rt.cfg_changed = true;
+    }
+    true
 }
 
 pub fn app_find(pkg: &str) -> isize {
     if pkg.is_empty() {
         return -1;
     }
-    for (i, a) in st().apps.iter().enumerate() {
-        if a.pkg == pkg {
-            return i as isize;
-        }
-    }
-    -1
+    st().apps.iter().position(|a| a.pkg == pkg).map(|i| i as isize).unwrap_or(-1)
 }
 
-// ---------------------------------------------------------------- labels ----
-pub fn labels_load() {
+// ----------------------------------------------------------------- labels ----
+pub fn labels_load() -> bool {
     let pl = st().p.labels.clone();
-    let mt = mtime(&pl);
-    if mt == st().labels_mtime && st().labels_mtime.0 != 0 {
-        return;
+    let mt = Some(mtime(&pl));
+    if st().labels_mtime == mt {
+        return false;
     }
     st().labels_mtime = mt;
     st().labels.clear();
     let text = fs::read_to_string(&pl).unwrap_or_default();
     for line in text.lines() {
-        let line = match line.find('#') {
-            Some(i) => &line[..i],
-            None => line,
-        };
+        let line = line.split('#').next().unwrap_or("");
         if st().labels.len() >= MAX_LABELS {
             break;
         }
-        let eq = match line.find('=') {
-            Some(i) => i,
-            None => continue,
-        };
-        let k = line[..eq].trim();
-        let v = line[eq + 1..].trim();
-        if k.is_empty() || v.is_empty() {
-            continue;
+        if let Some((k, v)) = line.split_once('=') {
+            let (k, v) = (k.trim(), v.trim());
+            if pkg_ok(k) && !v.is_empty() {
+                st().labels.push(Label { pkg: k.to_string(), name: v.to_string() });
+            }
         }
-        st().labels.push(Label {
-            pkg: k.to_string(),
-            name: v.to_string(),
-        });
     }
+    true
 }
 
 pub fn label_of(pkg: &str) -> Option<String> {
-    for l in st().labels.iter() {
-        if l.pkg == pkg {
-            return Some(l.name.clone());
-        }
-    }
-    None
+    st().labels.iter().find(|l| l.pkg == pkg).map(|l| l.name.clone())
 }
 
 // ------------------------------------------------------------------ games ----
-pub fn games_load() {
+pub fn games_load() -> bool {
     let pg = st().p.games.clone();
-    let mt = mtime(&pg);
-    if mt == st().games_mtime && st().games_mtime.0 != 0 {
-        return;
+    let mt = Some(mtime(&pg));
+    if st().games_mtime == mt {
+        return false;
     }
+    let was_loaded = st().games_mtime.is_some();
     st().games_mtime = mt;
     st().games.clear();
     let text = fs::read_to_string(&pg).unwrap_or_default();
     for line in text.lines() {
-        let s = line.trim();
-        if s.is_empty() || s.starts_with('#') {
-            continue;
+        let s = line.split('#').next().unwrap_or("").trim();
+        if pkg_ok(s) && st().games.len() < MAX_GAMES && !st().games.iter().any(|g| g == s) {
+            st().games.push(s.to_string());
         }
-        st().games.push(s.to_string());
     }
+    if was_loaded && st().daemon {
+        st().rt.cfg_changed = true;
+    }
+    true
 }
 
 pub fn is_game(pkg: &str) -> bool {
-    if pkg.is_empty() {
-        return false;
-    }
-    st().games.iter().any(|g| g == pkg)
+    !pkg.is_empty() && st().games.iter().any(|g| g == pkg)
 }
 
 // ------------------------------------------------------------------ rules ----
-/// 掩码：prime=CPU6-7 等
-pub fn mask_of(t: &str) -> Option<String> {
-    crate::cpu::target_mask(t)
-}
-
-pub fn rules_load() {
+pub fn rules_load() -> bool {
     let pr = st().p.rules.clone();
-    let mt = mtime(&pr);
-    if mt == st().rules_mtime && st().rules_mtime.0 != 0 {
-        return;
+    let mt = Some(mtime(&pr));
+    if st().rules_mtime == mt {
+        return false;
     }
+    let was_loaded = st().rules_mtime.is_some();
     st().rules_mtime = mt;
     st().rules.clear();
     let text = fs::read_to_string(&pr).unwrap_or_default();
@@ -312,130 +338,78 @@ pub fn rules_load() {
         if st().rules.len() >= MAX_RULES {
             break;
         }
-        let line = match line.find('#') {
-            Some(i) => &line[..i],
-            None => line,
-        };
-        let s = line.trim();
+        let s = line.split('#').next().unwrap_or("").trim();
         if s.is_empty() {
             continue;
         }
-        // 最后一个空白分隔字段是目标，中间整段都是正则（正则里可以带空格）
-        let last = match s.rfind([' ', '\t']) {
-            Some(i) => i,
-            None => continue,
-        };
+        // 第一个字段是包名或 *，最后一个字段是目标，中间整段是正则（可含空格）
+        let Some(last) = s.rfind([' ', '\t']) else { continue };
         let tgt = s[last + 1..].trim();
-        if tgt.is_empty() {
-            continue;
-        }
         let head = s[..last].trim_end();
-        let sp2 = match head.find([' ', '\t']) {
-            Some(i) => i,
-            None => continue,
-        };
-        let pkg = head[..sp2].to_string();
-        let pat = head[sp2..].trim().to_string();
-        if pat.is_empty() {
+        let Some(sp) = head.find([' ', '\t']) else { continue };
+        let pkg = head[..sp].to_string();
+        let pat = head[sp..].trim().to_string();
+        if pat.is_empty() || tgt.is_empty() || (pkg != "*" && !pkg_ok(&pkg)) {
             continue;
         }
-
-        // 目标支持 '+' 组合：核掩码 + hmbird 调度属性
-        let mask_part = tgt.split('+').next().unwrap_or("");
-        let mask = mask_of(mask_part);
-
-        // 非核掩码目标：preempt / idle 交给 hmbird 自己的调度属性
-        if mask.is_none() && (tgt == "preempt" || tgt == "idle") {
-            let re = Regex::new(&pat);
-            if !re.valid {
-                continue;
-            }
-            st().rules.push(Rule {
-                pkg,
-                pat,
-                target: tgt.to_string(),
-                re,
-                valid: true,
-            });
-            continue;
-        }
-        if mask.is_none() {
-            logmsg(&format!("rules: 跳过未知目标 '{}' 的行", tgt));
+        if !crate::hmbird::target_valid(tgt) {
+            logmsg(&format!("rules: 跳过未知目标 '{}'", tgt));
             continue;
         }
         let re = Regex::new(&pat);
         if !re.valid {
-            logmsg(&format!("rules: 正则编译失败，跳过 '{}'", pat));
+            logmsg(&format!("rules: 正则无效，跳过 '{}'", pat));
             continue;
         }
-        st().rules.push(Rule {
-            pkg,
-            pat,
-            target: tgt.to_string(),
-            re,
-            valid: true,
-        });
+        st().rules.push(Rule { pkg, pat, target: tgt.to_string(), re });
     }
+    if was_loaded && st().daemon {
+        st().rt.cfg_changed = true;
+    }
+    true
 }
 
 // ------------------------------------------------------------- build.prop ----
-/// 机型/系统信息：先扫 build.prop（快），缺的再用 getprop 补齐（准）。
-/// ColorOS 的 ro.product.marketname / ro.product.model 常在 /my_product/build.prop，
-/// 老实现只扫 /system 与 /vendor，结果 model 为空、WebUI 退回硬编码的「OnePlus 15」。
+/// 机型/系统信息：先扫 build.prop，缺的再 getprop 补齐（只在启动时做一次）
 pub fn read_buildprops() {
     fn set_prop(k: &str, v: &str) {
         let v = v.trim();
-        if v.is_empty() {
+        if v.is_empty() || v.len() > 96 {
             return;
         }
+        let s = st();
         match k {
-            "ro.product.marketname" if st().market.is_empty() => st().market = v.to_string(),
-            "ro.product.model" if st().model.is_empty() => st().model = v.to_string(),
-            "ro.product.device" if st().device.is_empty() => st().device = v.to_string(),
-            "ro.board.platform" if st().platform.is_empty() => st().platform = v.to_string(),
-            "ro.build.version.release" if st().android.is_empty() => st().android = v.to_string(),
+            "ro.product.marketname" if s.market.is_empty() => s.market = v.to_string(),
+            "ro.product.model" if s.model.is_empty() => s.model = v.to_string(),
+            "ro.product.device" if s.device.is_empty() => s.device = v.to_string(),
+            "ro.board.platform" if s.platform.is_empty() => s.platform = v.to_string(),
+            "ro.build.version.release" if s.android.is_empty() => s.android = v.to_string(),
             _ => {}
         }
     }
-
-    let files = [
+    for f in [
         "/my_product/build.prop",
         "/system/build.prop",
         "/vendor/build.prop",
         "/odm/etc/build.prop",
         "/product/build.prop",
         "/system_ext/build.prop",
-    ];
-    for f in files {
-        let text = match fs::read_to_string(f) {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
+    ] {
+        let Ok(text) = fs::read_to_string(f) else { continue };
         for line in text.lines() {
-            let s = line.trim_start_matches([' ', '\t']);
-            if s.is_empty() || s.starts_with('#') {
+            let s = line.trim();
+            if s.starts_with('#') {
                 continue;
             }
-            let eq = match s.find('=') {
-                Some(i) => i,
-                None => continue,
-            };
-            set_prop(&s[..eq], &s[eq + 1..]);
+            if let Some((k, v)) = s.split_once('=') {
+                set_prop(k.trim(), v);
+            }
         }
     }
-
-    // build.prop 里没有的（或机型把值放在别的分区）再问一次系统。
-    // 非 Android 环境（测试机/qemu）没有 getprop，跳过，免得每个命令都往 stderr 打一串错。
-    if !exists("/system/bin/getprop") && !exists("/system/bin/getprop64") {
+    if !exists("/system/bin/getprop") {
         return;
     }
-    for k in [
-        "ro.product.marketname",
-        "ro.product.model",
-        "ro.product.device",
-        "ro.board.platform",
-        "ro.build.version.release",
-    ] {
+    for k in ["ro.product.marketname", "ro.product.model", "ro.product.device", "ro.board.platform", "ro.build.version.release"] {
         let need = match k {
             "ro.product.marketname" => st().market.is_empty(),
             "ro.product.model" => st().model.is_empty(),
@@ -443,11 +417,10 @@ pub fn read_buildprops() {
             "ro.board.platform" => st().platform.is_empty(),
             _ => st().android.is_empty(),
         };
-        if !need {
-            continue;
-        }
-        if let Some(v) = popen_all(&format!("getprop {}", k), 2) {
-            set_prop(k, &v);
+        if need {
+            if let Some(v) = run_first_line(&["getprop", k], 2000) {
+                set_prop(k, &v);
+            }
         }
     }
 }

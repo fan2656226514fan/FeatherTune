@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 
 cargo build --locked --release --target aarch64-unknown-linux-gnu
-BIN=target/aarch64-unknown-linux-gnu/release/feather
+BIN="${CARGO_TARGET_DIR:-target}/aarch64-unknown-linux-gnu/release/feather"
 # Fail before touching the packaged binary if the target or linkage is wrong.
 readelf -h "$BIN" | grep -q 'Machine:.*AArch64'
 if readelf -l "$BIN" | grep -q INTERP; then

@@ -1,6 +1,6 @@
 id=feather_tune
 name=羽量调校 · FeatherTune
-version=v1.5.1-rc1
-versionCode=10101
+version=v2.0.0
+versionCode=20000
 author=FeatherTune
-description=Android 15–17（SDK 35–37）arm64 Rust 场景调度与省电调校。v1.5.1-rc1：统一守护进程监督与停止；升级保留用户配置；新安装默认不控制充电或温度。无需 system 挂载，可与元模块共存，本模块不是元模块。KernelSU/APatch WebUI 与浏览器入口；跨管理器/机型边界见项目 docs/COMPAT_1.5.1.md，尚未完成真机兼容验证。
+description=Android 15–17 arm64 场景调度与省电调校（v2.0 事件驱动重构）。日常触控感知上限、熄屏收紧、游戏交还风驰；所有修改可追溯还原，不改温控与 governor。无需 system 挂载，可与元模块共存。

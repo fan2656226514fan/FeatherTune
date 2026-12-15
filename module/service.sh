@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# One entry point for boot, CLI and WebUI. The Rust daemon owns hardware restore.
+# FeatherTune 生命周期唯一入口（开机 / CLI / WebUI）。硬件还原由 Rust 守护进程负责。
 MODDIR=$(CDPATH= cd "${0%/*}" 2>/dev/null && pwd -P) || exit 1
 DATA=${FEATHER_DATA:-/data/adb/feather}
 BIN="$MODDIR/bin"
@@ -8,7 +8,7 @@ SUPPID="$DATA/supervisor.pid"
 export FEATHER_DATA="$DATA" FEATHER_MODDIR="$MODDIR" FEATHER_WEBROOT="$MODDIR/webroot"
 mkdir -p "$DATA" 2>/dev/null || exit 1
 
-log() { echo "[$(date '+%m-%d %H:%M:%S')] supervisor: $*" >> "$DATA/feather.log"; }
+log() { echo "$(date '+%m-%d %H:%M:%S') supervisor: $*" >> "$DATA/feather.log"; }
 read_pid() {
   p=$(cat "$1" 2>/dev/null)
   case "$p" in ''|*[!0-9]*|0|1) return 1 ;; esac
@@ -19,9 +19,15 @@ pid_is() {
   kill -0 "$1" 2>/dev/null || return 1
   cmd=$(tr '\000' ' ' 2>/dev/null < "/proc/$1/cmdline")
   case "$2:$cmd" in
-    supervisor:*"$MODDIR/service.sh --supervise"*|supervisor:*"/feather_tune/service.sh --supervise"*|supervisor:*"$DATA/supervisor.sh"*) return 0 ;;
-    daemon:*"$BIN/feather run"*|daemon:*"/feather_tune/bin/feather run"*|daemon:*"/feather_tune/bin/shell/featherd-daemon.sh run"*) return 0 ;;
+    supervisor:*"$MODDIR/service.sh --supervise"*|supervisor:*"/feather_tune/service.sh --supervise"*) return 0 ;;
+    daemon:*"$BIN/feather run"*|daemon:*"/feather_tune/bin/feather run"*) return 0 ;;
   esac
+  if [ "$2" = "daemon" ]; then
+    exe=$(readlink "/proc/$1/exe" 2>/dev/null)
+    case "$exe" in
+      "$BIN/feather"|"$BIN/feather (deleted)"|*/feather_tune/bin/feather|*/feather_tune/bin/feather" (deleted)") return 0 ;;
+    esac
+  fi
   return 1
 }
 should_stop() {
@@ -38,20 +44,15 @@ wait_dead() {
 }
 stop_all() {
   : > "$STOP" || return 1
-  # Older releases saved service.sh's PID instead of the actual supervisor PID.
-  # Discover only that legacy supervisor by its exact private script path.
-  for procfile in /proc/[0-9]*/cmdline; do
-    old=${procfile%/cmdline}; old=${old##*/}
-    oldcmd=$(tr '\000' ' ' 2>/dev/null < "$procfile")
-    case "$oldcmd" in *"$DATA/supervisor.sh"*) kill "$old" 2>/dev/null ;; esac
-  done
   sup=$(read_pid "$SUPPID")
   pid_is "$sup" supervisor && kill "$sup" 2>/dev/null
   daemon=$(read_pid "$DATA/featherd-daemon.pid")
   pid_is "$daemon" daemon && kill "$daemon" 2>/dev/null
   if ! wait_dead "$daemon" daemon; then
-    log "daemon did not exit after SIGTERM; forcing stop (restore may be incomplete)"
+    log "daemon did not exit after SIGTERM; forcing stop"
     pid_is "$daemon" daemon && kill -9 "$daemon" 2>/dev/null
+    # SIGKILL 跳过了守护进程自己的还原：用还原日志补上
+    "$BIN/feather" journal-restore >/dev/null 2>&1
   fi
   if ! wait_dead "$sup" supervisor; then
     pid_is "$sup" supervisor && kill -9 "$sup" 2>/dev/null
@@ -61,12 +62,22 @@ stop_all() {
     return 1
   fi
   rm -f "$SUPPID" "$DATA/featherd-daemon.pid" "$DATA/control.sock"
-  rm -rf "$DATA/.sup.lock"
+  return 0
+}
+# 开机加速期间厂商会临时抬高频率地板/上限，等系统启动完成再接管（最多 180 秒）
+wait_boot() {
+  command -v getprop >/dev/null 2>&1 || return 0
+  i=0
+  while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] && [ "$i" -lt 90 ]; do
+    should_stop && return 1
+    sleep 2 9>&-
+    i=$((i + 1))
+  done
   return 0
 }
 supervise() {
   command -v flock >/dev/null 2>&1 || { log "flock unavailable; refusing unsafe duplicate supervision"; return 1; }
-  # Keep the lock inode stable. Child daemon closes fd 9 so it cannot retain this lock.
+  # 子进程关闭 fd 9，不会继承这把锁
   exec 9>"$DATA/.supervisor.lock" || return 1
   flock -n 9 || return 0
   should_stop && return 0
@@ -76,37 +87,46 @@ supervise() {
     trap '' TERM INT HUP
     if pid_is "$child" daemon; then
       kill "$child" 2>/dev/null
-      wait_dead "$child" daemon || { pid_is "$child" daemon && kill -9 "$child" 2>/dev/null; }
+      if ! wait_dead "$child" daemon; then
+        pid_is "$child" daemon && kill -9 "$child" 2>/dev/null
+        "$BIN/feather" journal-restore >/dev/null 2>&1
+      fi
     fi
     [ -n "$child" ] && wait "$child" 2>/dev/null
     [ "$(cat "$SUPPID" 2>/dev/null)" = "$$" ] && rm -f "$SUPPID"
   }
   trap 'exit 0' TERM INT HUP
   trap cleanup EXIT
-  # Preserve the bounded boot-time readiness check without a permanent polling loop.
+  wait_boot || return 0
   tries=0
   while [ "$tries" -lt 30 ]; do
     should_stop && return 0
-    ready=0
     for policy in "${FEATHER_SYS_ROOT:-/sys}/devices/system/cpu/cpufreq"/policy*; do
-      [ -d "$policy" ] && { ready=1; break; }
+      [ -d "$policy" ] && break 2
     done
-    [ "$ready" = 1 ] && break
     sleep 1 9>&-
     tries=$((tries + 1))
   done
   delay=2
   while ! should_stop; do
+    start_ts=$(date +%s 2>/dev/null || echo 0)
     "$BIN/feather" run 9>&- >/dev/null 2>&1 &
     child=$!
-    # Normal operation blocks in wait: Rust checks lifecycle flags in its own tick.
     wait "$child"
     rc=$?
     child=
+    if [ "$rc" != "3" ]; then
+      # 崩溃或被强杀后立即回放还原日志，避免退避等待或外部停止期间留着限频
+      "$BIN/feather" journal-restore >/dev/null 2>&1
+    fi
     should_stop && break
     if [ "$rc" = "3" ]; then
-      log "another Rust daemon owns the lock; leaving it running without a second supervisor"
+      log "another daemon owns the lock; not supervising a second one"
       break
+    fi
+    end_ts=$(date +%s 2>/dev/null || echo 0)
+    if [ "$start_ts" -gt 0 ] 2>/dev/null && [ $((end_ts - start_ts)) -ge 60 ]; then
+      delay=2
     fi
     log "daemon exited rc=$rc; retry in ${delay}s"
     remaining=$delay
@@ -114,13 +134,12 @@ supervise() {
       sleep 1 9>&-
       remaining=$((remaining - 1))
     done
-    [ "$delay" -lt 30 ] && delay=$((delay * 2))
-    [ "$delay" -gt 30 ] && delay=30
+    [ "$delay" -lt 60 ] && delay=$((delay * 2))
+    [ "$delay" -gt 60 ] && delay=60
   done
 }
 start_supervisor() {
   should_stop && return 0
-  # Preserve the manager's BusyBox ash when detaching; POSIX sh also works for CLI.
   shell=$(readlink "/proc/$$/exe" 2>/dev/null)
   case "$shell" in
     */busybox) set -- "$shell" sh "$MODDIR/service.sh" --supervise ;;
@@ -132,7 +151,6 @@ start_supervisor() {
     "$@" 8>&- </dev/null >/dev/null 2>&1 &
   fi
 }
-# Serialize explicit lifecycle requests; detached supervision closes control fd 8.
 case "${1:-boot}" in
   start|stop|restart)
     command -v flock >/dev/null 2>&1 || { log "flock unavailable"; exit 1; }

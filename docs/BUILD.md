@@ -2,39 +2,37 @@
 
 ## 环境
 
-使用 Linux/WSL、Rust、Python 3、binutils 与 aarch64-linux-gnu-gcc。当前 ARM64 target 为 aarch64-unknown-linux-gnu，使用静态链接；这不能替代 Android 真机 syscall、SELinux 和固件接口验收，限制见[验证记录](VALIDATION_1.5.1.md)。
+Linux / WSL：Rust（`aarch64-unknown-linux-gnu` target）、`aarch64-linux-gnu-gcc`、Python 3、curl、zip/unzip、`qemu-aarch64-static`，可选 Node.js（WebUI VM 测试）。零第三方 crate，可离线构建。
+
+产物是 AArch64 静态 ELF（glibc static），不是 NDK target；链接器会提示 std 中 `getaddrinfo`/`getpwuid_r` 的静态 glibc 警告——守护进程只绑定数值回环地址、不做 DNS，这两个函数在运行时不会被调用。
 
 ## 构建模块
 
 ~~~sh
-rustup target add aarch64-unknown-linux-gnu
-cargo build --locked
-bash tools/build_arm64.sh
-python3 build.py
+cargo build --locked                 # 本机检查
+bash tools/build_arm64.sh            # AArch64 静态 ELF → module/bin/feather，并写 build-info.json
+python3 build.py                     # dist/ 下生成模块 ZIP、源码 ZIP 与 SHA-256
 ~~~
 
-产物在 dist 目录：模块 ZIP、对应源码 ZIP 和模块 SHA-256 校验文件。打包器检查 AArch64 ELF、静态链接、必需文件、LF、Unix 权限及源码/二进制摘要。修改 Rust 源码后必须重新构建。
+打包器校验 AArch64 ELF、无 PT_INTERP、必需文件、LF 换行、Unix 权限，以及源码摘要与二进制摘要是否匹配（改了 Rust 源码必须重新构建）。
 
-## 完整验证
-
-需要 curl、zip/unzip、qemu-aarch64-static。Node VM 测试会查找 node/node.exe，需确认报告没有跳过该项。
+## 测试
 
 ~~~sh
-bash tools/validate_release.sh
+bash tools/validate_release.sh       # 全量：check、x86 回归、ARM64 构建、qemu 下跑真模块二进制
 ~~~
 
-完整假树测试使用 Linux 临时目录，以支持真实 UNIX socket；不要把测试数据改回 Windows 挂载路径。
-
-## 分项验证
+分项：
 
 ~~~sh
-cargo check --locked
-rustc --edition 2021 -O rust/main.rs -o /tmp/feather-test
-FEATHER_TEST_BIN=/tmp/feather-test bash tests/run_tests_wsl.sh
-python3 tests/test_policy_regressions.py
-FEATHER_TEST_BIN=/tmp/feather-test python3 tests/test_web_bridge.py
+cargo build --locked --release
+FEATHER_TEST_BIN=target/release/feather bash tests/run_tests_wsl.sh        # 端到端 61 项
+FEATHER_TEST_BIN=target/release/feather python3 tests/test_policy_regressions.py
+FEATHER_TEST_BIN=target/release/feather python3 tests/test_web_bridge.py
 python3 tests/test_packaging.py
 node --check module/webroot/app.js
 ~~~
 
-这些测试验证状态机、写入、恢复与控制协议，不证明续航或帧时间收益。当前结果见[验证记录](VALIDATION_1.5.1.md)，版本变化见[变更说明](../CHANGELOG.md)。
+端到端测试在 Linux 临时目录构造假 sysfs/procfs/cgroup 树（含 `oom_score_adj`、输入设备 FIFO），覆盖 inotify、触控事件、温控读回语义、漂移、崩溃回放等路径。临时目录必须在 Linux 文件系统上（Windows 挂载目录不支持 AF_UNIX / FIFO）。
+
+这些测试验证状态机、写入与还原、控制协议与安全边界，不能证明续航或帧时间收益；真机验收方法见 [RESEARCH_2026-12-04.md §6](RESEARCH_2026-12-04.md)。
