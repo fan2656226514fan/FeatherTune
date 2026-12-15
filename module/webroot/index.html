@@ -95,11 +95,30 @@
     <div class="section-title">充电</div>
     <div class="group card">
       <div class="row">
-        <div class="row-main"><span class="row-title">充电限流</span><span class="row-sub">只降不升，默认关闭；节点与生效条件依固件而定</span></div>
+        <div class="row-main"><span class="row-title">多协议恒压与温控闭环</span><span class="row-sub">UFCS/PPS 恒压加速 + 速度型 PI 闭环控温（SVOOC 与旁路充电自动交还原厂，≥50℃ 强制归还）</span></div>
+        <label class="switch"><input type="checkbox" data-key="cvchg_enable"><i></i></label>
+      </div>
+      <div class="row">
+        <div class="row-main"><span class="row-title">内核可逆钩子协同</span><span class="row-sub" id="cvKmodSub">cvchg.ko 阶梯/WARM/PDO 辅助（默认全关，仅接管期激活）</span></div>
+        <label class="switch"><input type="checkbox" data-key="cvchg_kmod_enable"><i></i></label>
+      </div>
+      <div class="row">
+        <div class="row-main"><span class="row-title">闭环目标温度</span><span class="row-sub">速度型 PI 外环稳态目标（35.0–49.0℃）</span></div>
+        <span class="val" id="cvThVal">45.0℃</span>
+      </div>
+      <div style="padding:0 16px 12px">
+        <input type="range" id="cvThermal" min="350" max="490" step="5" value="450">
+      </div>
+      <div class="row">
+        <div class="row-main"><span class="row-title">闭环控充状态</span><span class="row-sub" id="cvSub">—</span></div>
+        <span class="val" id="cvState">—</span>
+      </div>
+      <div class="row">
+        <div class="row-main"><span class="row-title">充电限流（兼容模式）</span><span class="row-sub">只降不升，默认关闭；多协议闭环接管时自动让渡</span></div>
         <label class="switch"><input type="checkbox" data-key="charge_ctrl"><i></i></label>
       </div>
       <div class="row">
-        <div class="row-main"><span class="row-title">当前充电策略</span><span class="row-sub" id="chgSub">—</span></div>
+        <div class="row-main"><span class="row-title">当前限流策略</span><span class="row-sub" id="chgSub">—</span></div>
         <span class="val" id="chgState">—</span>
       </div>
       <div class="row">
@@ -289,8 +308,8 @@
 
     <div class="section-title">关于</div>
     <div class="card about">
-      <p><b>羽量调校 FeatherTune v2.0.0</b></p>
-      <p class="hint">面向 SM8850 的场景化功耗调校。Rust 守护进程事件驱动（inotify + 触控事件），日常触控时放开、空闲时只裁掉低能效高频段；游戏交还风驰。所有修改记入还原日志，不改温控与调速器。</p>
+      <p><b>羽量调校 FeatherTune v2.1.0</b></p>
+      <p class="hint">面向 SM8850 的场景化功耗调校与多协议闭环控充。Rust 守护进程事件驱动（inotify + 触控事件），日常触控时放开、空闲时只裁掉低能效高频段；游戏交还风驰；可选 UFCS/PPS 恒压加速与速度型 PI 温控闭环（协同可逆 cvchg.ko）。所有修改记入还原日志，停用/高温/拔线均原子还原。</p>
       <p class="hint">兼容 Android 15–17 · KernelSU / Magisk / APatch · 元模块环境<br>WebUI 双通道：内核接口 / <code>http://127.0.0.1:7891/</code></p>
     </div>
   </section>

@@ -82,6 +82,16 @@ def validate(arc: str, data: bytes):
             raise SystemExit("! invalid ELF program header table")
         if any(struct.unpack_from("<I", data, phoff + i * phsize)[0] == 3 for i in range(phcount)):
             raise SystemExit("! dynamic ELF interpreter is not supported")
+    if arc.endswith(".ko"):
+        if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<HH", data, 16) != (1, 183):
+            raise SystemExit(f"! {arc} must be a little-endian ELF64 AArch64 relocatable kernel module")
+        import subprocess
+        proj = os.path.dirname(os.path.abspath(__file__))
+        ko_file = os.path.join(ROOT, arc)
+        symvers = os.path.join(proj, "kmod", "op15_6.12.symvers")
+        res = subprocess.run([sys.executable, os.path.join(proj, "tools", "verify_ko.py"), ko_file, symvers], capture_output=True, text=True)
+        if res.returncode != 0:
+            raise SystemExit(f"! {arc} failed 5-gate ABI/kCFI verification:\n{res.stdout}\n{res.stderr}")
     if arc == "module.prop":
         text = data.decode("utf-8", "replace")
         for k in ("id=", "version=", "versionCode="):
@@ -119,7 +129,7 @@ def main():
             zi = zipfile.ZipInfo(arc, date_time=now)
             zi.compress_type = zipfile.ZIP_DEFLATED
             zi.create_system = 3  # Unix：只有这个值，下面的 mode 才会被解压器采用
-            mode = 0o755 if (arc.endswith(".sh") or arc.startswith("bin/")) else 0o644
+            mode = 0o755 if (arc.endswith(".sh") or (arc.startswith("bin/") and not arc.endswith(".ko"))) else 0o644
             zi.external_attr = (stat.S_IFREG | mode) << 16
             z.writestr(zi, data)
             total += len(data)
@@ -155,13 +165,13 @@ def main():
     project = Path(ROOT).parent
     source_out = Path(OUT_DIR) / f"FeatherTune_{v}_source.zip"
     selected = [project / n for n in ("Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "CHANGELOG.md", "build.py")]
-    selected.extend(project / n for n in ("tools/build_info.py", "tools/build_arm64.sh", "tools/validate_release.sh", "tests/run_tests_wsl.sh", "tests/mkfake.sh", "tests/test_policy_regressions.py", "tests/test_web_bridge.py", "tests/test_packaging.py"))
-    for directory in ("rust", "docs", ".cargo", "module"):
+    selected.extend(project / n for n in ("tools/build_info.py", "tools/build_arm64.sh", "tools/build_ko.sh", "tools/verify_ko.py", "tools/validate_release.sh", "tests/run_tests_wsl.sh", "tests/mkfake.sh", "tests/test_policy_regressions.py", "tests/test_cvchg_regressions.py", "tests/test_web_bridge.py", "tests/test_packaging.py"))
+    for directory in ("rust", "kmod", "docs", ".cargo", "module"):
         selected.extend(p for p in (project / directory).rglob("*") if p.is_file())
     with zipfile.ZipFile(source_out, "w", zipfile.ZIP_DEFLATED) as z:
         for path in sorted(set(selected)):
             rel = path.relative_to(project).as_posix()
-            if rel == "module/bin/feather" or "__pycache__" in path.parts or rel.endswith(".pyc") or rel == "tools/push_via_api.py":
+            if rel in ("module/bin/feather", "module/bin/cvchg.ko") or "__pycache__" in path.parts or rel.endswith(".pyc") or rel == "tools/push_via_api.py":
                 continue
             z.write(path, rel)
     print(f"  corresponding source: {source_out}")

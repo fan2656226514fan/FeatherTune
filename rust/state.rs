@@ -10,8 +10,8 @@
 use std::fs::File;
 use std::time::Instant;
 
-pub const APP_VER: &str = "v2.0.0";
-pub const APP_VC: i32 = 20000;
+pub const APP_VER: &str = "v2.1.0";
+pub const APP_VC: i32 = 20100;
 pub const MAX_POL: usize = 8;
 pub const MAX_RULES: usize = 64;
 pub const MAX_SEEN: usize = 4096;
@@ -125,6 +125,28 @@ pub struct Cfg {
     pub charge_resume_temp: i32,
     pub chg_curve: String,
     pub battery_cells: i32,
+    // 多协议恒压充电加速与速度型 PI 温控闭环（默认关闭，仅 UFCS/PPS 接管，SVOOC 交还原厂）
+    pub cvchg_enable: i32,
+    pub cvchg_thermal_target: i32,
+    pub cvchg_max_temp: i32,
+    pub cvchg_resume_temp: i32,
+    pub cvchg_setpoint: i32,
+    pub cvchg_pps_setpoint: i32,
+    pub cvchg_cap_max: i32,
+    pub cvchg_pps_cap_max: i32,
+    pub cvchg_derate_floor: i32,
+    pub cvchg_kmod_enable: i32,
+    pub cvchg_ladder_hook: i32,
+    pub cvchg_full_hook: i32,
+    pub cvchg_warm_hook: i32,
+    pub cvchg_pdo_hook: i32,
+    pub cvchg_timer_reset: i32,
+    pub cvchg_ufcs_enable: i32,
+    pub cvchg_vooc_enable: i32,
+    pub cvchg_pps_enable: i32,
+    pub cvchg_bypass_buck: i32,
+    pub cvchg_shell_inject: i32,
+    pub cvchg_shell_val: i32,
 }
 
 impl Default for Cfg {
@@ -158,6 +180,27 @@ impl Default for Cfg {
             charge_resume_temp: 45,
             chg_curve: "36:100,38:88,40:78,42:66,44:55,50:50".into(),
             battery_cells: 0,
+            cvchg_enable: 0,
+            cvchg_thermal_target: 450,
+            cvchg_max_temp: 500,
+            cvchg_resume_temp: 480,
+            cvchg_setpoint: 0,
+            cvchg_pps_setpoint: 0,
+            cvchg_cap_max: 0,
+            cvchg_pps_cap_max: 5000,
+            cvchg_derate_floor: 910,
+            cvchg_kmod_enable: 1,
+            cvchg_ladder_hook: 1,
+            cvchg_full_hook: 0,
+            cvchg_warm_hook: 1,
+            cvchg_pdo_hook: 1,
+            cvchg_timer_reset: 1,
+            cvchg_ufcs_enable: 1,
+            cvchg_vooc_enable: 1,
+            cvchg_pps_enable: 1,
+            cvchg_bypass_buck: 0,
+            cvchg_shell_inject: 0,
+            cvchg_shell_val: 360,
         }
     }
 }
@@ -351,6 +394,7 @@ pub struct State {
     pub input: InputState,
     pub ev: EventState,
     pub chg: ChargeState,
+    pub cv: crate::cvchg::CvChgState,
 
     pub apps: Vec<AppRule>,
     pub labels: Vec<Label>,
@@ -400,6 +444,7 @@ impl State {
             input: InputState::default(),
             ev: EventState { ino_fd: -1, wd_data: -1, wd_mod: -1, wd_bright: -1, ..Default::default() },
             chg: ChargeState { last_pct: -1, ..Default::default() },
+            cv: crate::cvchg::CvChgState { last_written_ma: -1, gauge_last_ibat: -1, ..Default::default() },
             apps: Vec::new(),
             labels: Vec::new(),
             games: Vec::new(),

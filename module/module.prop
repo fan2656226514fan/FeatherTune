@@ -1,6 +1,6 @@
 id=feather_tune
 name=羽量调校 · FeatherTune
-version=v2.0.0
-versionCode=20000
+version=v2.1.0
+versionCode=20100
 author=FeatherTune
-description=Android 15–17 arm64 场景调度与省电调校（v2.0 事件驱动重构）。日常触控感知上限、熄屏收紧、游戏交还风驰；所有修改可追溯还原，不改温控与 governor。无需 system 挂载，可与元模块共存。
+description=Android 15–17 arm64 场景调度与多协议恒压控充（v2.1）。日常触控感知上限、熄屏收紧、游戏交还风驰；新增一加 15/13 UFCS/PPS 恒压加速与速度型 PI 温控闭环（可选 cvchg.ko 可逆内核辅助），所有修改可追溯还原。无需 system 挂载，可与元模块共存。

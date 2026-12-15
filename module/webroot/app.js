@@ -342,12 +342,54 @@ function render() {
     auto_game: state.cfg_auto_game, thread_opt: state.cfg_thread_opt,
     screen_off_saver: state.cfg_screen_off, kill_boost: state.cfg_kill_boost,
     launch_boost: state.cfg_launch_boost, io_tune: state.cfg_io,
-    touch_aware: state.cfg_touch_aware, charge_ctrl: state.cfg_charge_ctrl
+    touch_aware: state.cfg_touch_aware, charge_ctrl: state.cfg_charge_ctrl,
+    cvchg_enable: state.cfg_cvchg_enable, cvchg_kmod_enable: state.cfg_cvchg_kmod_enable
   };
   $$('.switch input').forEach((el) => {
     const k = el.dataset.key;
     if (k in map && map[k] !== undefined) el.checked = map[k] === '1';
   });
+
+  // 多协议恒压与闭环温控状态
+  const cvEl = $('#cvState');
+  if (cvEl) {
+    const CV_PHASE_CN = {
+      off: '已关闭', unplugged: '未插线', idle: '待命', engaged: '闭环接管',
+      cv_only: '恒压段', bypass: '旁路让渡', high_temp: '高温交还',
+      failsafe: '过压锁存', done_full: '满充交还', drop_latched: '掉压熔断',
+      unsupported: '不支持'
+    };
+    const ph = state.cvchg_phase || (state.cfg_cvchg_enable === '1' ? 'idle' : 'off');
+    const en = state.cfg_cvchg_enable === '1';
+    cvEl.textContent = CV_PHASE_CN[ph] || ph;
+    cvEl.classList.toggle('on', ph === 'engaged' || ph === 'cv_only');
+    const thTgt = parseInt(state.cfg_cvchg_thermal_target || '450', 10);
+    const cvSlider = $('#cvThermal');
+    if (cvSlider && document.activeElement !== cvSlider) cvSlider.value = thTgt;
+    if ($('#cvThVal')) $('#cvThVal').textContent = (thTgt / 10).toFixed(1) + '℃';
+    const kmodOn = state.cvchg_kmod === '1';
+    if ($('#cvKmodSub')) {
+      $('#cvKmodSub').textContent = kmodOn
+        ? `cvchg.ko 已就绪 · 钩子 ${state.cvchg_hooks || '0000'} (阶/满/温/PDO)`
+        : 'cvchg.ko 未加载（启用后将按需加载或退纯用户态）';
+    }
+    const subParts = [];
+    if (!en) {
+      subParts.push('默认关闭，不干预厂商充电');
+    } else {
+      if (state.cvchg_proto) subParts.push(state.cvchg_proto);
+      const tgt = parseInt(state.cvchg_target_ma || '0', 10);
+      const ceil = parseInt(state.cvchg_ceiling_ma || '0', 10);
+      const sp = parseInt(state.cvchg_setpoint_mv || '0', 10);
+      const fs = parseInt(state.cvchg_failsafe_mv || '0', 10);
+      const pred = parseInt(state.cvchg_th_pred || '0', 10);
+      if (tgt > 0) subParts.push(`目标 ${tgt}mA`);
+      if (ceil > 0) subParts.push(`温控上限 ${ceil}mA`);
+      if (sp > 0) subParts.push(`CV ${sp}mV / FS ${fs}mV`);
+      if (pred > 0) subParts.push(`预测 ${(pred / 10).toFixed(1)}℃`);
+    }
+    if ($('#cvSub')) $('#cvSub').textContent = subParts.join(' · ') || '—';
+  }
 
   // 充电状态：暂停 / 限流百分比 / 未接管
   const chgEl = $('#chgState');
@@ -501,6 +543,18 @@ intEl.addEventListener('change', async () => {
   toast('省电强度 ' + intEl.value);
   setTimeout(refresh, 500);
 });
+
+const cvThEl = $('#cvThermal');
+if (cvThEl) {
+  cvThEl.addEventListener('input', () => {
+    if ($('#cvThVal')) $('#cvThVal').textContent = (parseInt(cvThEl.value, 10) / 10).toFixed(1) + '℃';
+  });
+  cvThEl.addEventListener('change', async () => {
+    if (!await mutate(`set cvchg_thermal_target ${cvThEl.value}`)) { await refresh(); return; }
+    toast('温控目标 ' + (parseInt(cvThEl.value, 10) / 10).toFixed(1) + '℃');
+    setTimeout(refresh, 500);
+  });
+}
 
 /* ----------------------------------------------------------------- 标签页 */
 function showTab(name) {

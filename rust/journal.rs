@@ -86,7 +86,7 @@ pub fn replay_leftover() -> usize {
     let n = entries.len();
     let mut failed = 0usize;
     for e in entries.iter().rev() {
-        if !wrp(&e.path, &e.orig) && exists(&e.path) {
+        if !wrp(&e.path, &e.orig) && !crate::cvchg::write_node_chmod(&e.path, &e.orig, false) && exists(&e.path) {
             failed += 1;
             logmsg(&format!("journal: 回放还原失败 {} <- {}", e.path, e.orig));
         }
@@ -145,7 +145,7 @@ pub fn restore_where<F: Fn(&str) -> bool>(pred: F) -> usize {
     }
     st().journal = keep;
     for e in done.iter().rev() {
-        if !wrp(&e.path, &e.orig) && exists(&e.path) {
+        if !wrp(&e.path, &e.orig) && !crate::cvchg::write_node_chmod(&e.path, &e.orig, false) && exists(&e.path) {
             logmsg(&format!("journal: 还原失败 {} <- {}", e.path, e.orig));
         }
     }

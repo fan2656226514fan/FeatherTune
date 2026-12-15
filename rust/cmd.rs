@@ -104,11 +104,25 @@ pub fn core_status() -> String {
     kv("cfg_game_mode", c.game_mode.clone());
     kv("cfg_log_level", c.log_level.to_string());
     kv("version", APP_VER.to_string());
+    o.push_str(&crate::cvchg::status_lines());
     o
 }
 
 fn volatile(line: &str) -> bool {
-    ["chg_mv=", "chg_ma=", "chg_w=", "temp=", "uptime=", "updated=", "interactive="].iter().any(|k| line.starts_with(k))
+    [
+        "chg_mv=",
+        "chg_ma=",
+        "chg_w=",
+        "temp=",
+        "uptime=",
+        "updated=",
+        "interactive=",
+        "cvchg_target_ma=",
+        "cvchg_ceiling_ma=",
+        "cvchg_th_pred=",
+    ]
+    .iter()
+    .any(|k| line.starts_with(k))
 }
 
 /// 只有内容（去掉易变字段）变化，或距上次写入超过 60 秒时才落盘
@@ -248,6 +262,7 @@ fn cmd_doctor() -> String {
     o.push_str(&format!("battery={}% {} temp={} cells={}\n", battery_cap(), battery_status(), battery_temp(), battery_cells()));
     charge_init();
     o.push_str(&format!("charge ctrl={} node={} kind={} suspend_node={}\n", st().c.charge_ctrl, if st().chg.cur.valid { st().chg.cur.path.clone() } else { "-".into() }, chg_kind_name(st().chg.cur.kind), if st().chg.suspend.valid { st().chg.suspend.path.clone() } else { "-".into() }));
+    o.push_str(&crate::cvchg::doctor_lines());
     let pid = rdnum(&st().p.pid);
     o.push_str(&format!("daemon pid={} alive={}\n", pid.max(0), b(pid_alive(pid))));
     o
@@ -381,7 +396,7 @@ fn cmd_charge() -> String {
         String::new()
     };
     let c = &st().chg;
-    format!(
+    let mut o = format!(
         "enabled={} active={} suspended={} gear={} last_pct={}\nnode={} kind={} orig={}\nsuspend_node={}\nsoc={} temp={} status={} knee={} wall={} resume={} curve={}\npower={:.1}W cells={} vbat={}mV ibat={:+}mA adapter={:.1}W peak={:.1}W on={:.1}W off={:.1}W\n",
         st().c.charge_ctrl,
         b(c.active),
@@ -407,7 +422,9 @@ fn cmd_charge() -> String {
         c.peak_w10 as f64 / 10.0,
         c.peak_on_w10 as f64 / 10.0,
         c.peak_off_w10 as f64 / 10.0
-    )
+    );
+    o.push_str(&crate::cvchg::doctor_lines());
+    o
 }
 
 fn cmd_power() -> String {
@@ -464,7 +481,10 @@ fn apply_now() -> String {
         return "ok=saved daemon=down\n".into();
     }
     st().rt.cfg_changed = true;
-    policy::evaluate(Instant::now(), true);
+    crate::cvchg::on_config_changed();
+    let now = Instant::now();
+    policy::evaluate(now, true);
+    crate::cvchg::cvchg_tick(now);
     state_write(true);
     format!("applied={} perf={} prime={}\n", st().rt.cur, freq::cap_khz(st().idx_perf), freq::cap_khz(st().idx_prime))
 }

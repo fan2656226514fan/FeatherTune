@@ -45,6 +45,27 @@ const KEYS: &[(&str, Kind)] = &[
     ("charge_resume_temp", Kind::Int(30, 50)),
     ("charge_curve", Kind::Curve),
     ("battery_cells", Kind::Int(0, 4)),
+    ("cvchg_enable", Kind::Bool),
+    ("cvchg_thermal_target", Kind::Int(350, 490)),
+    ("cvchg_max_temp", Kind::Int(400, 500)),
+    ("cvchg_resume_temp", Kind::Int(350, 490)),
+    ("cvchg_setpoint", Kind::Int(0, 4580)),
+    ("cvchg_pps_setpoint", Kind::Int(0, 4580)),
+    ("cvchg_cap_max", Kind::Int(0, 13700)),
+    ("cvchg_pps_cap_max", Kind::Int(500, 5000)),
+    ("cvchg_derate_floor", Kind::Int(300, 2000)),
+    ("cvchg_kmod_enable", Kind::Bool),
+    ("cvchg_ladder_hook", Kind::Bool),
+    ("cvchg_full_hook", Kind::Bool),
+    ("cvchg_warm_hook", Kind::Bool),
+    ("cvchg_pdo_hook", Kind::Bool),
+    ("cvchg_timer_reset", Kind::Bool),
+    ("cvchg_ufcs_enable", Kind::Bool),
+    ("cvchg_vooc_enable", Kind::Bool),
+    ("cvchg_pps_enable", Kind::Bool),
+    ("cvchg_bypass_buck", Kind::Bool),
+    ("cvchg_shell_inject", Kind::Bool),
+    ("cvchg_shell_val", Kind::Int(350, 450)),
 ];
 
 fn int_ok(v: &str, lo: i64, hi: i64) -> bool {
@@ -92,6 +113,36 @@ fn clamp_cfg(c: &mut Cfg) {
     c.charge_temp_wall = c.charge_temp_wall.clamp(35, 55);
     c.charge_resume_temp = c.charge_resume_temp.clamp(30, 50);
     c.battery_cells = c.battery_cells.clamp(0, 4);
+    c.cvchg_enable = if c.cvchg_enable != 0 { 1 } else { 0 };
+    c.cvchg_thermal_target = c.cvchg_thermal_target.clamp(350, 490);
+    c.cvchg_max_temp = c.cvchg_max_temp.clamp(400, 500);
+    c.cvchg_resume_temp = c.cvchg_resume_temp.clamp(350, (c.cvchg_max_temp - 10).max(350));
+    if c.cvchg_setpoint != 0 {
+        c.cvchg_setpoint = c.cvchg_setpoint.clamp(4300, 4580);
+    }
+    if c.cvchg_pps_setpoint != 0 {
+        c.cvchg_pps_setpoint = c.cvchg_pps_setpoint.clamp(4200, 4580);
+    }
+    if c.cvchg_cap_max != 0 {
+        c.cvchg_cap_max = c.cvchg_cap_max.clamp(500, 13700);
+    }
+    c.cvchg_pps_cap_max = c.cvchg_pps_cap_max.clamp(500, 5000);
+    c.cvchg_derate_floor = c.cvchg_derate_floor.clamp(300, 2000);
+    c.cvchg_kmod_enable = if c.cvchg_kmod_enable != 0 { 1 } else { 0 };
+    c.cvchg_ladder_hook = if c.cvchg_ladder_hook != 0 { 1 } else { 0 };
+    c.cvchg_full_hook = if c.cvchg_full_hook != 0 { 1 } else { 0 };
+    c.cvchg_warm_hook = if c.cvchg_warm_hook != 0 { 1 } else { 0 };
+    c.cvchg_pdo_hook = if c.cvchg_pdo_hook != 0 { 1 } else { 0 };
+    c.cvchg_timer_reset = if c.cvchg_timer_reset != 0 { 1 } else { 0 };
+    c.cvchg_ufcs_enable = if c.cvchg_ufcs_enable != 0 { 1 } else { 0 };
+    c.cvchg_vooc_enable = if c.cvchg_vooc_enable != 0 { 1 } else { 0 };
+    c.cvchg_pps_enable = if c.cvchg_pps_enable != 0 { 1 } else { 0 };
+    if c.cvchg_ufcs_enable == 0 && c.cvchg_vooc_enable == 0 && c.cvchg_pps_enable == 0 {
+        c.cvchg_pps_enable = 1;
+    }
+    c.cvchg_bypass_buck = if c.cvchg_bypass_buck != 0 { 1 } else { 0 };
+    c.cvchg_shell_inject = if c.cvchg_shell_inject != 0 { 1 } else { 0 };
+    c.cvchg_shell_val = c.cvchg_shell_val.clamp(350, 450);
     if !["auto", "daily", "battery", "game", "perf", "sleep"].contains(&c.mode.as_str()) {
         c.mode = "auto".into();
     }
@@ -150,6 +201,27 @@ pub fn cfg_load() -> bool {
                 "charge_resume_temp" => c.charge_resume_temp = b(45),
                 "charge_curve" => c.chg_curve = v.to_string(),
                 "battery_cells" => c.battery_cells = b(0),
+                "cvchg_enable" => c.cvchg_enable = b(0),
+                "cvchg_thermal_target" => c.cvchg_thermal_target = b(450),
+                "cvchg_max_temp" => c.cvchg_max_temp = b(500),
+                "cvchg_resume_temp" => c.cvchg_resume_temp = b(480),
+                "cvchg_setpoint" => c.cvchg_setpoint = b(0),
+                "cvchg_pps_setpoint" => c.cvchg_pps_setpoint = b(0),
+                "cvchg_cap_max" => c.cvchg_cap_max = b(0),
+                "cvchg_pps_cap_max" => c.cvchg_pps_cap_max = b(5000),
+                "cvchg_derate_floor" => c.cvchg_derate_floor = b(910),
+                "cvchg_kmod_enable" => c.cvchg_kmod_enable = b(1),
+                "cvchg_ladder_hook" => c.cvchg_ladder_hook = b(1),
+                "cvchg_full_hook" => c.cvchg_full_hook = b(0),
+                "cvchg_warm_hook" => c.cvchg_warm_hook = b(1),
+                "cvchg_pdo_hook" => c.cvchg_pdo_hook = b(1),
+                "cvchg_timer_reset" => c.cvchg_timer_reset = b(1),
+                "cvchg_ufcs_enable" => c.cvchg_ufcs_enable = b(1),
+                "cvchg_vooc_enable" => c.cvchg_vooc_enable = b(1),
+                "cvchg_pps_enable" => c.cvchg_pps_enable = b(1),
+                "cvchg_bypass_buck" => c.cvchg_bypass_buck = b(0),
+                "cvchg_shell_inject" => c.cvchg_shell_inject = b(0),
+                "cvchg_shell_val" => c.cvchg_shell_val = b(360),
                 // v1.x 已移除的功能：温度伪装（安全风险）、游戏 cpuset（风驰下无效）、GPU 空操作
                 "accel_ctrl" | "accel_tbat" | "accel_stop_temp" | "accel_resume_temp" | "accel_gentle"
                 | "accel_gauge" | "game_bg_cpus" | "gpu_tune"

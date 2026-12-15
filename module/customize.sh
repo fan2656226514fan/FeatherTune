@@ -9,7 +9,7 @@ if ! command -v abort >/dev/null 2>&1; then
   return 1
 fi
 [ -n "${MODPATH:-}" ] || abort "MODPATH 为空，安装环境异常"
-ui_print "- 羽量调校 FeatherTune v2.0.0"
+ui_print "- 羽量调校 FeatherTune v2.1.0"
 ABI=$(getprop ro.product.cpu.abi 2>/dev/null)
 SDK=$(getprop ro.build.version.sdk 2>/dev/null)
 [ "$ABI" = "arm64-v8a" ] || abort "仅支持 arm64-v8a；当前 ABI: ${ABI:-unknown}"
@@ -31,6 +31,7 @@ ui_print "- 无需 system 挂载；可与元模块共存"
 
 [ -f "$MODPATH/bin/feather" ] || abort "安装包缺少守护进程 bin/feather"
 chmod 0755 "$MODPATH/bin/feather" "$MODPATH"/*.sh "$MODPATH"/bin/*.sh 2>/dev/null || abort "无法设置可执行权限"
+[ -f "$MODPATH/bin/cvchg.ko" ] && chmod 0644 "$MODPATH/bin/cvchg.ko" 2>/dev/null
 V=$(FEATHER_DATA="$MODPATH/.version-check" FEATHER_MODDIR="$MODPATH" "$MODPATH/bin/feather" version 2>/dev/null)
 RC=$?
 rm -rf "$MODPATH/.version-check" 2>/dev/null

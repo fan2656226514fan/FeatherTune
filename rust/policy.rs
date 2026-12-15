@@ -211,6 +211,7 @@ pub fn restore_all() {
     hmbird::restore();
     freq::release_all();
     tune::io_tune(false);
+    crate::cvchg::cvchg_restore_all();
     charge::charge_restore();
     let left = crate::journal::restore_all();
     if left > 0 {

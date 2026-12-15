@@ -2,6 +2,24 @@
 
 版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，设计依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)，审计见 [AUDIT_v2.0.md](docs/AUDIT_v2.0.md)。
 
+## v2.1.0 · 2026-12-15
+
+新增移植自 `op13-cvchg` 并针对一加 15（SM8850 / 7300mAh 硅碳 2S 电芯 / ColorOS 17 / GKI 6.12）深度适配的多协议恒压充电加速与速度型 PI 温控闭环系统（默认关闭 `cvchg_enable=0`）。
+
+### 多协议恒压控充与温控闭环
+- 新增 `rust/cvchg.rs`：单线程事件循环原生集成，支持 `UFCS (15)` / `PPS (8)` 恒压 PID 控制 + 临界阻尼速度型 PI 温控外环（30s 滑动窗口、$I^2 R$ 电流缩放、非对称死区、余数累加防低频截断、Anti-Windup）、非阻塞按需 `TIMER_RESET`、`BUS_DROP` 3.5s 防抖与衰减恢复、50mA UFCS 对齐去重与电量计新鲜度追踪。
+- 设备树自适应电芯标定：自动读取 `oplus_spec,vbatt-ov-thr-mv` / `fv-mv` / `ufcs_full_normal_hw_vbat` / `curr_max_ma`；在一加 15（HW OV `4600mV` / FV `4530mV`）上自动收敛至 UFCS `4530mV`、PPS `4520mV`、`FAILSAFE 4550mV`、`ladder_vbat 4545mV`，杜绝照搬一加 13 `4560/4575mV` 导致过压。
+- 严格安全与让渡边界：默认关闭；`SVOOC (14)`、`PD (6)` 与 ColorOS 旁路充电（`common/plc status=3/4`）全量交还原厂；`>=50.0℃` 强制释放全部强控与钩子（降至 `<=48.0℃` 恢复）；`FAILSAFE` 过压先释放全部电流/电压强控再锁存 `CHG_DISABLE=1`；还原日志支持 `0444` procfs 节点临时权限回放，强杀（`SIGKILL`）后 `journal-restore` 亦可完整清理。
+- WebUI「概览 → 充电」卡片新增多协议恒压闭环开关、内核可逆钩子开关、闭环目标温度条（35.0–49.0℃）与实时协议/阶段/目标电流/温控天花板/预测温度展示。
+
+### ColorOS 17（Linux 6.12 GKI）可逆内核辅助模块 `cvchg.ko`
+- 新增 `kmod/cvchg.c`（独立 GPL-2.0）、`kmod/op15_6.12.symvers`、`tools/build_ko.sh`、`tools/verify_ko.py`：零硬编码适配 ColorOS 17 `oplus_chg_v2.ko` 4 处变更（`desc+0x40`/`desc_off=0x448`、`set_current_temp_normal_range` 拆分温区 + `normal_high_pre_temp=-22`、`allow_check` 精确匹配避开 `over_high_temp`、Clang 19 `cmp #1; b.eq`/`tbnz #0`），同时向下兼容 ColorOS 15/16。
+- 通过 7 项离线门禁（`vermagic`、`this_module=0x640/+0x188/+0x5f8`、`struct kprobe=0x80`、Dynamic SCS `.init.eh_frame`、11/11 双份 MODVERSIONS CRC、20/20 严格 kCFI 哈希、20/20 PAC/BTI 序言），并在真机一加 15 ColorOS 17（`6.12.69-android16-6`）完成纯内存 `insmod`/`rmmod` 验证（7/7 kprobe 全命中、零告警、卸载全归零）。
+
+### 审计与回归
+- 独立代码审计发现并全部修复 5 项 P0、7 项 P1、7 项 P2（详述见 [docs/CVCHG_OP15.md](docs/CVCHG_OP15.md)）。
+- 新增 11 项控充专项回归（`tests/test_cvchg_regressions.py`），x86_64 与 AArch64（`qemu-aarch64-static`）全量验证通过。
+
 ## v2.0.0 · 2026-12-15（候选版）
 
 全面重构守护进程与调度策略。尚未完成一加 15 真机功耗/帧时间验收。

@@ -6,7 +6,7 @@
 
 Zero-dependency Rust Daemon · Event-Driven (`poll` + `inotify` + `evdev`) · Fail-Closed Restore Journal · MIUIX WebUI
 
-[![Version](https://img.shields.io/badge/version-v2.0.0_candidate-2563eb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v2.1.0-2563eb.svg)](CHANGELOG.md)
 [![Language](https://img.shields.io/badge/Rust-0_external_crates-dea584.svg)](Cargo.toml)
 [![Target](https://img.shields.io/badge/target-AArch64_static--pie-10b981.svg)](tools/build_arm64.sh)
 [![Android](https://img.shields.io/badge/Android-15--17_(SDK_35--37)-3ddc84.svg)](docs/USAGE.md)
@@ -17,7 +17,7 @@ Zero-dependency Rust Daemon · Event-Driven (`poll` + `inotify` + `evdev`) · Fa
 </div>
 
 > [!NOTE]
-> **当前版本：v2.0.0（候选版）**。已完成架构与策略全面重构、两轮代码审计与隐患修复，并通过 x86_64 与 AArch64（`qemu-aarch64-static`）全量自动化回归（端到端 61 项 + 策略专项 14 项 + WebUI/HTTP 桥 10 项 + 打包校验 7 项）。**尚未完成实体一加 15 真机 ABBA 功耗/帧时间实测（`device_tested: false`）**，在拿到真机对照数据前不承诺具体省电百分比或帧率数值。
+> **当前版本：v2.1.0**。在 v2.0 事件驱动调度重构基础上，新增移植自 [`op13-cvchg`](https://github.com/aapplle/op13-cvchg) 并针对一加 15（ColorOS 17 / Linux `6.12.69-android16-6` / 7300mAh 硅碳 2S 电芯）深度标定的**多协议恒压充电与速度型 PI 温控闭环**及可逆内核辅助模块 `cvchg.ko`（默认关闭）。已完成全量安全审计、x86_64 与 AArch64 (`qemu-aarch64-static`) 自动化回归，以及一加 15 ColorOS 17 真机纯内存 `cvchg.ko` 7/7 kprobe 加载/卸载与只读 DT 标定校验（尚未完成高功率满充与游戏 ABBA 长周期实测）。
 
 ---
 
@@ -109,7 +109,7 @@ flowchart LR
 ### 刻意不做的事
 - **不改调速器（governor）与温控（thermal）**：绝不关闭或抬高温控墙，绝不卸载内核模块。
 - **不写 WALT 全局阈值**：不盲改 `sched_upmigrate` / `sched_downmigrate` / `hispeed_*`，不快照瞬态 `sched_boost`。
-- **不做伪造电池温度的「充电加速」**：保留的 `charge_ctrl`（默认 `0` 关闭）只降流或过温暂停，绝不欺骗温保。
+- **不做伪造电池温度的「充电加速」**：旧版电池温度欺骗已移除；v2.1 新增的 `cvchg`（默认 `0` 关闭）通过 `oplus-votable` 恒压 PID + 速度型 PI 温控闭环控流，保留 `>=50.0℃` 交还原厂与 51℃ 原厂过温强杀，支持 `SVOOC` / `PD` / ColorOS 旁路充电自动让渡，并按设备树电芯 OV 自动推导安全电压红线（详述见 [docs/CVCHG_OP15.md](docs/CVCHG_OP15.md)）。
 - **不做 SCX 下无效的多核绑核**：`hmbird_II` 源码确认多核亲和会被扩回全核；日常与默认游戏档不强制绑核。
 
 ---
@@ -122,7 +122,7 @@ flowchart LR
 - **硬件拓扑**：运行时自动探测 cpufreq policy、频点表、核心容量与屏幕刷新率，不硬编码机型
 
 ### 安装步骤
-1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v2.0.0.zip`，在 ROOT 管理器中刷入并重启。
+1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v2.1.0.zip`，在 ROOT 管理器中刷入并重启。
    - 若从 v1.x 升级，安装器会自动备份旧配置至 `/data/adb/feather/config.ini.v1.bak` 并完成无感迁移，同时追加新版游戏名单（不删用户自定义项）。
 2. **打开 WebUI**：
    - **KernelSU / SukiSU / APatch**：直接在模块列表点击「WebUI」。
@@ -148,7 +148,7 @@ su -c "sh $CTL restore"           # 立刻停手并还原全部节点修改
 ### 目录结构
 ```text
 FeatherTune/
-├── rust/                # 16 个模块化 Rust 源码（零外部 crate）
+├── rust/                # 17 个模块化 Rust 源码（零外部 crate）
 │   ├── main.rs          # 单线程 poll 事件循环与 CLI 入口
 │   ├── policy.rs        # 场景状态机、迟滞与交互窗口
 │   ├── freq.rs          # cpufreq 上限/地板与 freq_qos 语义处理
@@ -157,11 +157,13 @@ FeatherTune/
 │   ├── input.rs         # 只读 evdev 触摸屏与电源键监听
 │   ├── hmbird.rs        # 风驰 hmbird_II 探测与实验钩子
 │   ├── tune.rs          # cgroup uclamp.max / 静态 boost / I/O
-│   ├── journal.rs       # boot_id 绑定的 fail-closed 还原日志
-│   ├── charge.rs        # 电池遥测与可选降流保护（默认关闭）
+│   ├── journal.rs       # boot_id 绑定的 fail-closed 还原日志（支持 0444 procfs）
+│   ├── cvchg.rs         # UFCS/PPS 恒压 PID + 速度型 PI 温控闭环（DT 自动标定）
+│   ├── charge.rs        # 电池遥测与兼容降流保护（默认关闭）
 │   ├── net.rs           # 0600 UNIX socket + 令牌认证回环 HTTP
 │   ├── icon.rs          # 参数数组 + 异步子进程 APK 图标提取
 │   └── cfg.rs / cmd.rs / topo.rs / state.rs / util.rs
+├── kmod/                # 独立 GPL-2.0 可逆内核辅助模块 cvchg.c 与 6.12 符号 CRC 表
 ├── module/              # 可刷入模块文件（service/customize/uninstall/action/webroot/etc）
 ├── tests/               # 假 Android 树 + 端到端 / 策略回归 / WebUI 桥 / 打包测试
 ├── tools/               # ARM64 交叉编译、build-info 校验与全量发布验证脚本
@@ -186,6 +188,7 @@ python3 build.py
 
 | 文档 | 内容 |
 | --- | --- |
+| [docs/CVCHG_OP15.md](docs/CVCHG_OP15.md) | 一加 15 ColorOS 17 多协议恒压与闭环温控移植、`cvchg.ko` 6.12 适配与真机验证 |
 | [docs/REFACTOR_v2.md](docs/REFACTOR_v2.md) | v2.0 重构设计依据：内核源码硬事实、参考项目取舍与刻意不做的边界 |
 | [docs/AUDIT_v2.0.md](docs/AUDIT_v2.0.md) | 两轮代码审计完整报告（1 高危 / 10 中危 / 10 低危修复与保留边界） |
 | [docs/VALIDATION_2.0.md](docs/VALIDATION_2.0.md) | x86_64 与 AArch64（`qemu-aarch64-static`）回归记录、产物哈希与未真机验证声明 |
@@ -199,6 +202,7 @@ python3 build.py
 ## 参考与致谢
 
 - 内核与厂商模块：[OnePlusOSS/android_kernel_oneplus_sm8850](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850/tree/oneplus/sm8850_b_16.0.0_oneplus_15) · [android_kernel_modules_and_devicetree_oneplus_sm8850](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850)
+- 充电与闭环温控参考：[aapplle/op13-cvchg](https://github.com/aapplle/op13-cvchg)（`kmod/cvchg.c` 保持独立 `GPL-2.0` 协议并保留原作者版权归属）
 - 开源调度参考：[uperf](https://github.com/yc9559/uperf) · [fas-rs](https://github.com/shadow3aaa/fas-rs) · [MW_CpuTurboScheduler](https://github.com/MoWei-2077/MW_CpuTurboScheduler) · [Encore Tweaks](https://github.com/Rem01Gaming/encore) · [Magisk_AsoulOpt](https://github.com/nakixii/Magisk_AsoulOpt) · [KTweak](https://github.com/tytydraco/KTweak)
 
 ## 许可协议

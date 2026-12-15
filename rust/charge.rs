@@ -311,9 +311,9 @@ fn suspend(on: bool) {
     }
 }
 
-/// 每个 tick 调用；停用或不充电时立即交还
+/// 每个 tick 调用；停用或不充电或由 cvchg 闭环接管时立即交还
 pub fn charge_tick(charging: bool, screen: bool) {
-    if st().c.enable == 0 || st().c.charge_ctrl == 0 || !charging {
+    if st().c.enable == 0 || st().c.charge_ctrl == 0 || !charging || crate::cvchg::is_engaged() {
         if st().chg.active || st().chg.suspended {
             charge_restore();
         }

@@ -13,6 +13,7 @@
 mod cfg;
 mod charge;
 mod cmd;
+mod cvchg;
 mod events;
 mod fg;
 mod freq;
@@ -163,10 +164,11 @@ fn run_daemon() -> i32 {
         let timer_due = policy::timers(now);
         // ---- 计算本轮最多睡多久 ----
         let mut wake = next_tick;
-        for d in [hyst_due, fg_due, timer_due, input::next_unmute(now), st().rt.screen_recheck.iter().min().copied()].into_iter().flatten() {
+        for d in [hyst_due, fg_due, timer_due, cvchg::next_wake(now), input::next_unmute(now), st().rt.screen_recheck.iter().min().copied()].into_iter().flatten() {
             wake = wake.min(d);
         }
-        let timeout = wake.saturating_duration_since(now).as_millis().min(60_000) as i32;
+        let dur = wake.saturating_duration_since(now);
+        let timeout = if dur.is_zero() { 0 } else { dur.as_millis().clamp(1, 60_000) as i32 };
 
         let mut fds: Vec<PollFd> = Vec::with_capacity(8);
         let mut kinds: Vec<(u8, usize)> = Vec::with_capacity(8);
@@ -232,6 +234,7 @@ fn run_daemon() -> i32 {
                             break;
                         }
                         if fl.cfg && reload_cfg() {
+                            cvchg::on_config_changed();
                             hyst_due = policy::evaluate(now, false);
                         }
                         if fl.fg || fl.screen {
@@ -277,6 +280,9 @@ fn run_daemon() -> i32 {
             hyst_due = None;
             eval = true;
         }
+        if cvchg::next_wake(now).map(|t| now >= t).unwrap_or(false) {
+            cvchg::cvchg_tick(now);
+        }
         if now >= next_tick {
             tick += 1;
             let interval = Duration::from_secs(if st().rt.screen { 1 } else { 2 });
@@ -285,12 +291,14 @@ fn run_daemon() -> i32 {
                 logmsg("daemon: 检测到停止标记，还原并退出");
                 break;
             }
-            reload_cfg();
+            if reload_cfg() {
+                cvchg::on_config_changed();
+            }
             if tick % 10 == 1 {
                 refresh_battery();
             }
             eval = true;
-            housekeeping(tick, &mut hsock);
+            housekeeping(tick, now, &mut hsock);
         }
         if eval {
             hyst_due = policy::evaluate(now, false);
@@ -309,7 +317,11 @@ fn run_daemon() -> i32 {
     0
 }
 
-fn housekeeping(tick: u64, hsock: &mut Option<std::net::TcpListener>) {
+fn housekeeping(tick: u64, now: Instant, hsock: &mut Option<std::net::TcpListener>) {
+    // 若 cvchg 尚未进入精细定时（未插线/空闲/刚开启），在周期 tick 驱动探测；已进入精细定时则按 next_wake 驱动
+    if cvchg::next_wake(now).map(|t| now >= t).unwrap_or(true) {
+        cvchg::cvchg_tick(now);
+    }
     let charging_now = if st().c.charge_ctrl != 0 || st().chg.active || st().chg.suspended {
         let s = charge::battery_status();
         st().rt.last_status = s.clone();

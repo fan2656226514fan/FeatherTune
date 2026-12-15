@@ -1,0 +1,2564 @@
+// ============================================================================
+//  cvchg.rs —— 多协议恒压充电加速与临界阻尼速度型 PI 温控闭环（OnePlus 15 / 13）
+//
+//  移植并重构自 aapplle/op13-cvchg，适配一加 15（SM8850 / 7300mAh 硅碳 2S 电芯 /
+//  ColorOS 17 / Linux 6.12 GKI），严格遵循 FeatherTune 的安全与可还原原则：
+//    1) 默认关闭（cvchg_enable=0），未开启或拔线时零写节点、零额外唤醒；
+//    2) 仅接管 UFCS(15) 与 PPS(8)，SVOOC(14) 与 PD(6) 始终旁路交还原厂；
+//    3) 从设备树动态读取电芯 OV/FV 标称值（一加 15: vbatt-ov=4600mV / fv=4530mV），
+//       自动推导恒压点与 FAILSAFE 安全上限，拒绝照搬一加 13 4560/4575mV 导致过压；
+//    4) 速度型 PI 温控闭环（30s 滑窗、I²R 电流缩放、非对称死区、Anti-Windup），
+//       >=50.0℃ 立即释放全部强控与内核钩子并交还原厂，降至 <=48.0℃ 才恢复；
+//    5) 识别 ColorOS 旁路充电（common/plc status=3/4）并主动让渡；
+//    6) 协同可选内核辅助模块 cvchg.ko（4 处运行期可逆 kprobe，默认全关），
+//       所有触碰节点记入还原日志，停用/拔线/高温/异常/崩溃均原子还原。
+// ============================================================================
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::time::{Duration, Instant};
+
+use crate::charge::usb_online;
+use crate::journal;
+use crate::state::st;
+use crate::util::*;
+
+/// 模块主动控制的 9 个 votable（与 op13-cvchg 一致）
+const VOT_NODES: [&str; 9] = [
+    "UFCS_CURR",
+    "PPS_CURR",
+    "COOL_DOWN",
+    "FV_MAX",
+    "GAUGE_UPDATE",
+    "UFCS_DISABLE",
+    "VOOC_DISABLE",
+    "PPS_DISABLE",
+    "CHG_DISABLE",
+];
+
+/// 防御性交接清理：永不主动写高，仅在全部释放时清零防止遗留限流
+const STOCK_HANDOVER_NODES: [&str; 3] = ["VOOC_CURR", "WIRED_FCC", "WIRED_ICL"];
+
+const INTEGRAL_CLAMP: i64 = 200;
+const KP: i64 = 2;
+const KI: i64 = 1;
+const KD: i64 = 6;
+const RAMP_COARSE_MA: i64 = 500;
+const RAMP_COARSE_BELOW_PCT: i64 = 85;
+const MAX_STEP_EMERG_PCT: i64 = 8;
+const FAILSAFE_HOLD_TICKS: i32 = 3;
+const FAILSAFE_RECOVER_MV: i64 = 4200;
+const TERM_SOC: i64 = 100;
+const TERM_CURR: i64 = 1100;
+const TERM_COUNT: i32 = 3;
+const MAX_REENGAGE: i32 = 3;
+const GAUGE_RATE: i64 = 1000;
+const SOC_CV_ONLY: i64 = 85;
+const TIMER_RESET_INTERVAL_S: i64 = 180;
+const TIMER_RESET_SOC: i64 = 80;
+const TIMER_RESET_MAX: i32 = 8;
+const TIMER_RESET_PULSE_MS: u64 = 2000;
+const TIMER_RESET_VBAT_MARGIN: i64 = 50;
+
+// ------------------------------------------------------------ 运行期状态 ----
+#[derive(Clone, Debug, Default)]
+pub struct DtSpecs {
+    pub probed: bool,
+    pub vbatt_ov_mv: i64,     // oplus_spec,vbatt-ov-thr-mv (OP15=4600, OP13=4630)
+    pub fv_mv: i64,           // oplus_spec,fv-mv normal (OP15=4530)
+    pub ufcs_sw_mv: i64,      // oplus,ufcs_full_normal_sw_vbat (OP15=4570, OP13=4600)
+    pub ufcs_hw_mv: i64,      // oplus,ufcs_full_normal_hw_vbat (OP15=4580, OP13=4610)
+    pub ufcs_third_sw_mv: i64,// oplus,ufcs_full_normal_sw_vbat_third (OP15=4530)
+    pub pps_sw_mv: i64,       // oplus,pps_full_normal_sw_vbat (OP15=4530)
+    pub ufcs_curr_max: i64,   // oplus,ufcs_charge/oplus,curr_max_ma (OP15=10900)
+    pub pps_curr_max: i64,    // oplus,pps_charge/oplus,curr_max_ma (OP15=5000)
+    pub hw_failsafe_cap: i64, // 推导出的硬件安全红线上限 (OP15=4555, OP13=4585)
+    pub auto_setpoint: i64,   // 推导出的默认 UFCS 恒压点 (OP15=4530, OP13=4560)
+    pub auto_pps_sp: i64,     // 推导出的默认 PPS 恒压点 (OP15=4520, OP13=4550)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimerResetPhase {
+    #[default]
+    Idle,
+    PulseOff,
+    WaitRenego,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Sample {
+    pub vbat_mv: i64,
+    pub ibat_ma: i64, // 充电为正，静默/放电为 0
+    pub discharging: bool,
+    pub soc: i64,
+    pub temp01: i64, // 0.1℃
+    pub online: bool,
+    pub chgtype: i64, // 8=PPS, 14=SVOOC, 15=UFCS
+    pub vbus_mv: i64,
+    pub adapter_power_mw: i64,
+    pub cpa_power_mw: i64,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct EffThresholds {
+    setpoint: i64,
+    warn: i64,
+    stop: i64,
+    volt_max: i64,
+    hard_red: i64,
+    failsafe: i64,
+    instant_fs: i64,
+    fv_target: i64,
+    vbat_cv_only: i64,
+    ladder_mv: i64,
+}
+
+#[derive(Default)]
+pub struct CvChgState {
+    pub dt: DtSpecs,
+    pub nodes_checked: bool,
+    pub nodes_ok: bool,
+    pub head_cols: HashMap<String, usize>,
+    pub shell_back_tz: String,
+
+    pub phase: String,
+    pub engaged: bool,
+    pub active_proto: i64,
+    pub last_chgtype: i64,
+    pub cap_current: i64,
+    pub cap_valid: bool,
+    pub cap_logged: i64,
+    pub target_current: i64,
+    pub last_written_ma: i64,
+    pub ceiling: i64,
+
+    // 速度型 PI 温控闭环
+    pub thermal_init: bool,
+    pub ith_cur: i64,
+    pub th_rem_ma_ms: i64,
+    pub th_pred: i64,
+    pub th_hist: Vec<(u64, i64)>, // (ms, temp01)
+    pub th_hist_last_ms: u64,
+    pub thermal_last_ms: u64,
+    pub thermal_drop_ms: u64,
+
+    // 电压 PID & 恒压锁存
+    pub pid_integral: i64,
+    pub pid_last_error: i64,
+    pub pid_last_ms: u64,
+    pub freeze_raise: bool,
+    pub warn_tick: i32,
+    pub cv_only: bool,
+    pub cv_unlock_hits: i32,
+
+    // 电量计新鲜度追踪
+    pub gauge_last_vbat: i64,
+    pub gauge_last_ibat: i64,
+    pub gauge_change_ms: u64,
+    pub gauge_dv_mv: i64,
+    pub gauge_dt_ms: u64,
+    pub gauge_fresh: bool,
+    pub gauge_seen_fresh: bool,
+    pub gauge_stale: bool,
+    pub gauge_slow_mode: bool,
+    pub gauge_rearm_ms: u64,
+    pub gauge_engage_ms: u64,
+
+    // 安全锁存与状态机
+    pub failsafe_hits: i32,
+    pub failsafe_latched: bool,
+    pub failsafe_since_ms: u64,
+    pub failsafe_last_hit_ms: u64,
+    pub high_temp_hold: bool,
+    pub high_temp_logged: bool,
+    pub plc_hold: bool,
+    pub plc_clear_hits: i32,
+    pub plc_timeout_hits: i32,
+    pub plc_status: String,
+    pub done_full: bool,
+    pub term_hits: i32,
+    pub dropped_to_5v: bool,
+    pub drop_count: i32,
+    pub drop_limit_logged: bool,
+    pub last_drop_ms: u64,
+    pub drop_soc_ref: i64,
+    pub drop_temp_ref: i64,
+    pub drop_lo_since_ms: u64,
+    pub saw_high_v: bool,
+    pub fetch_fail: i32,
+    pub write_fail: bool,
+
+    // 非阻塞 Timer Reset
+    pub tr_phase: TimerResetPhase,
+    pub tr_until_ms: u64,
+    pub last_timer_reset_ms: u64,
+    pub timer_reset_count: i32,
+    pub adapter_peak_ibat: i64,
+    pub throttle_hits: i32,
+    pub renegotiate_until_ms: u64,
+    pub vooc_temp_disabled: bool,
+
+    // 内核辅助模块 & 壳温注入 & 周期自检
+    pub kmod_tried: bool,
+    pub kmod_loaded: bool,
+    pub full_hook_on: bool,
+    pub ladder_hook_on: bool,
+    pub warm_hook_on: bool,
+    pub pdo_hook_on: bool,
+    pub ladder_dead: bool,
+    pub ladder_mv_last: i64,
+    pub shell_inject_on: bool,
+    pub shell_inject_val_last: i64,
+    pub health_check_ms: u64,
+    pub force_check_ms: u64,
+
+    // 协议开关变更检测
+    pub proto_synced: bool,
+    pub last_ufcs_en: i32,
+    pub last_vooc_en: i32,
+    pub last_pps_en: i32,
+    pub last_bypass_buck: i32,
+
+    // 采样缓存 & 下次调度时间
+    pub last_sample: Sample,
+    pub last_eff: EffThresholds,
+    pub epoch_base: Option<Instant>,
+    pub next_due: Option<Instant>,
+}
+
+// ------------------------------------------------------------ 路径与底层 IO ----
+fn vot_root() -> String {
+    format!("{}/oplus-votable", st().p.proc_)
+}
+
+fn oplus_batt_dir() -> String {
+    let p = format!("{}/class/oplus_chg/battery", st().p.sys);
+    if is_dir(&p) {
+        p
+    } else {
+        format!("{}/devices/virtual/oplus_chg/battery", st().p.sys)
+    }
+}
+
+fn oplus_common_dir() -> String {
+    let p = format!("{}/class/oplus_chg/common", st().p.sys);
+    if is_dir(&p) {
+        p
+    } else {
+        format!("{}/devices/virtual/oplus_chg/common", st().p.sys)
+    }
+}
+
+fn kmod_param_dir() -> String {
+    format!("{}/module/cvchg/parameters", st().p.sys)
+}
+
+fn ht_hold_path() -> String {
+    format!("{}/.cvchg_ht_hold", st().p.data)
+}
+
+fn now_ms(now: Instant) -> u64 {
+    let base = *st().cv.epoch_base.get_or_insert(now);
+    now.saturating_duration_since(base).as_millis() as u64 + 1
+}
+
+/// 带临时 chmod 回退的安全节点写入（优先直接 wrp，仅失败且原权限无写位时才临时 chmod 0644 并还原），
+/// 写完可选回读校验。
+pub fn write_node_chmod(path: &str, val: &str, verify: bool) -> bool {
+    let mut ok = wrp(path, val);
+    if !ok {
+        let orig_mode = match fs::metadata(path) {
+            Ok(md) => md.permissions().mode(),
+            Err(_) => return false,
+        };
+        if (orig_mode & 0o200) == 0 {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+            ok = wrp(path, val);
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(orig_mode & 0o7777));
+        }
+    }
+    if !ok {
+        return false;
+    }
+    if !verify {
+        return true;
+    }
+    match rdline(path) {
+        Some(got) => {
+            let norm = match got.as_str() {
+                "Y" | "y" => "1",
+                "N" | "n" => "0",
+                other => other,
+            };
+            norm == val
+        }
+        None => true, // 只写节点（如 emul_temp）不可读
+    }
+}
+
+/// 激活一个 votable 强控：先记 force_val 再记 force_active 到 journal，
+/// 确保 journal 逆序回放时先撤 force_active=0 再清 force_val=0。
+fn vot_force(name: &str, val: i64) -> bool {
+    let root = vot_root();
+    let p_val = format!("{}/{}/force_val", root, name);
+    let p_act = format!("{}/{}/force_active", root, name);
+    if !exists(&p_val) || !exists(&p_act) {
+        return false;
+    }
+    if !journal::record(&p_val, "0") || !journal::record(&p_act, "0") {
+        return false;
+    }
+    let vs = val.to_string();
+    write_node_chmod(&p_val, &vs, true) && write_node_chmod(&p_act, "1", true)
+}
+
+fn vot_clear(name: &str) -> bool {
+    let root = vot_root();
+    let p_val = format!("{}/{}/force_val", root, name);
+    let p_act = format!("{}/{}/force_active", root, name);
+    if !exists(&p_val) && !exists(&p_act) {
+        return true;
+    }
+    let mut ok = true;
+    if exists(&p_act) {
+        let cur = rdline(&p_act).unwrap_or_default();
+        if cur != "0" && !write_node_chmod(&p_act, "0", true) {
+            ok = false;
+        }
+    }
+    if exists(&p_val) {
+        let cur = rdline(&p_val).unwrap_or_default();
+        if cur != "0" && !write_node_chmod(&p_val, "0", true) {
+            ok = false;
+        }
+    }
+    if ok {
+        journal::restore_where(|p| p == p_act || p == p_val);
+    }
+    ok
+}
+
+fn set_disable_node(name: &str, disable: bool) -> bool {
+    if disable {
+        let root = vot_root();
+        let p_act = format!("{}/{}/force_active", root, name);
+        let p_val = format!("{}/{}/force_val", root, name);
+        if rdline(&p_act).as_deref() == Some("1") && rdline(&p_val).as_deref() == Some("1") {
+            return true;
+        }
+        vot_force(name, 1)
+    } else {
+        vot_clear(name)
+    }
+}
+
+fn cv_param_set(param: &str, val: &str) -> bool {
+    let p = format!("{}/{}", kmod_param_dir(), param);
+    if !exists(&p) {
+        return false;
+    }
+    if val != "0" {
+        let default_restore = if param == "ladder_vbat" { "4545" } else { "0" };
+        if !journal::record(&p, default_restore) {
+            return false;
+        }
+    }
+    let ok = write_node_chmod(&p, val, true);
+    if ok && val == "0" {
+        journal::restore_where(|x| x == p);
+    }
+    ok
+}
+
+fn cv_param_bool(param: &str) -> Option<bool> {
+    let p = format!("{}/{}", kmod_param_dir(), param);
+    rdline(&p).map(|v| matches!(v.as_str(), "1" | "Y" | "y"))
+}
+
+fn clear_kernel_hooks() {
+    for param in ["full_hook", "ladder_hook", "warm_hook", "pdo_hook"] {
+        let p = format!("{}/{}", kmod_param_dir(), param);
+        if exists(&p) {
+            let _ = write_node_chmod(&p, "0", false);
+            journal::restore_where(|x| x == p);
+        }
+    }
+    let lv = format!("{}/ladder_vbat", kmod_param_dir());
+    if exists(&lv) {
+        let _ = write_node_chmod(&lv, "4545", false);
+        journal::restore_where(|x| x == lv);
+    }
+    let cv = &mut st().cv;
+    cv.full_hook_on = false;
+    cv.ladder_hook_on = false;
+    cv.warm_hook_on = false;
+    cv.pdo_hook_on = false;
+    cv.ladder_mv_last = 0;
+}
+
+// ------------------------------------------------------------ shell_back 壳温注入 ----
+fn find_shell_back_tz() -> Option<String> {
+    if !st().cv.shell_back_tz.is_empty() && exists(&format!("{}/emul_temp", st().cv.shell_back_tz)) {
+        return Some(st().cv.shell_back_tz.clone());
+    }
+    let troot = format!("{}/class/thermal", st().p.sys);
+    for e in fs::read_dir(&troot).ok()?.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !name.starts_with("thermal_zone") {
+            continue;
+        }
+        let tz = format!("{}/{}", troot, name);
+        if rdline(&format!("{}/type", tz)).as_deref() == Some("shell_back")
+            && exists(&format!("{}/emul_temp", tz))
+        {
+            st().cv.shell_back_tz = tz.clone();
+            return Some(tz);
+        }
+    }
+    None
+}
+
+fn shell_inject_set(val01: i64) -> bool {
+    if !(350..=450).contains(&val01) {
+        return false;
+    }
+    let Some(tz) = find_shell_back_tz() else { return false };
+    let emul = format!("{}/emul_temp", tz);
+    if !journal::record(&emul, "0") {
+        return false;
+    }
+    let mc = (val01 * 100).to_string();
+    if !write_node_chmod(&emul, &mc, false) {
+        return false;
+    }
+    rdline(&format!("{}/temp", tz)).as_deref() == Some(mc.as_str())
+}
+
+fn shell_inject_clear() {
+    if let Some(tz) = find_shell_back_tz() {
+        let emul = format!("{}/emul_temp", tz);
+        let _ = write_node_chmod(&emul, "0", false);
+        journal::restore_where(|x| x == emul);
+    }
+    st().cv.shell_inject_on = false;
+    st().cv.shell_inject_val_last = 0;
+}
+
+// ------------------------------------------------------------ DT 硬件安全标定 ----
+fn dt_u32_array(rel: &str) -> Vec<i64> {
+    let p = format!("{}/firmware/devicetree/base/{}", st().p.sys, rel);
+    let Ok(bytes) = fs::read(&p) else { return Vec::new() };
+    bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as i64)
+        .collect()
+}
+
+fn dt_first(rel: &str) -> Option<i64> {
+    dt_u32_array(rel).into_iter().next().filter(|&v| v > 0)
+}
+
+pub fn probe_dt_specs() {
+    if st().cv.dt.probed {
+        return;
+    }
+    let mut d = DtSpecs { probed: true, ..Default::default() };
+    d.vbatt_ov_mv = dt_first("soc/oplus,comm/oplus_spec,vbatt-ov-thr-mv").unwrap_or(0);
+    // oplus_spec,fv-mv 为各温区数组，取所有值中合理满充段最大值（OP15=[4520,4530,4500,4130] -> 4530）
+    let fvs = dt_u32_array("soc/oplus,comm/oplus_spec,fv-mv");
+    d.fv_mv = fvs.into_iter().filter(|&v| (4200..=4650).contains(&v)).max().unwrap_or(0);
+    d.ufcs_sw_mv = dt_first("soc/oplus,ufcs_charge/oplus,ufcs_full_normal_sw_vbat").unwrap_or(0);
+    d.ufcs_hw_mv = dt_first("soc/oplus,ufcs_charge/oplus,ufcs_full_normal_hw_vbat").unwrap_or(0);
+    d.ufcs_third_sw_mv = dt_first("soc/oplus,ufcs_charge/oplus,ufcs_full_normal_sw_vbat_third").unwrap_or(0);
+    d.pps_sw_mv = dt_first("soc/oplus,pps_charge/oplus,pps_full_normal_sw_vbat").unwrap_or(0);
+    d.ufcs_curr_max = dt_first("soc/oplus,ufcs_charge/oplus,curr_max_ma").unwrap_or(0);
+    d.pps_curr_max = dt_first("soc/oplus,pps_charge/oplus,curr_max_ma").unwrap_or(0);
+
+    // 推导硬件绝对安全上限（至少低于电芯 HW OV 45mV，且低于 UFCS HW 满充 20mV）
+    let mut fs_cap = 4555i64; // 保守默认（一加 15 硅碳电芯安全基准）
+    if d.vbatt_ov_mv >= 4400 {
+        fs_cap = (d.vbatt_ov_mv - 45).clamp(4400, 4590);
+    } else {
+        // DT 缺失时用 power_supply/battery/voltage_max 兜底，防止误用于 4.45V 旧电芯
+        let vmax_uv = rdnum(&format!("{}/class/power_supply/battery/voltage_max", st().p.sys));
+        if vmax_uv > 3_800_000 {
+            let cells = crate::charge::battery_cells().max(1) as i64;
+            let cell_mv = if vmax_uv > 6_000_000 { (vmax_uv / 1000) / cells } else { vmax_uv / 1000 };
+            if (4100..=4600).contains(&cell_mv) {
+                fs_cap = (cell_mv + 20).clamp(4300, 4555);
+            }
+        }
+    }
+    if d.ufcs_hw_mv >= 4400 {
+        fs_cap = fs_cap.min(d.ufcs_hw_mv - 20);
+    }
+    d.hw_failsafe_cap = fs_cap.clamp(4300, 4590);
+
+    // 自动恒压点：优先取 DT 标称（三方 SW / FV），严守 <= hw_failsafe_cap - 25
+    let nominal = if d.ufcs_third_sw_mv >= 4300 {
+        d.ufcs_third_sw_mv
+    } else if d.fv_mv >= 4300 {
+        d.fv_mv
+    } else if d.ufcs_sw_mv >= 4300 {
+        d.ufcs_sw_mv - 40
+    } else {
+        4530
+    };
+    d.auto_setpoint = nominal.min(d.hw_failsafe_cap - 25).clamp(4300, 4565);
+
+    let pps_nom = if d.pps_sw_mv >= 4200 { d.pps_sw_mv } else { d.auto_setpoint - 10 };
+    d.auto_pps_sp = pps_nom.min(d.auto_setpoint - 10).clamp(4200, 4555);
+
+    if d.ufcs_curr_max <= 0 {
+        d.ufcs_curr_max = 10900;
+    }
+    if d.pps_curr_max <= 0 {
+        d.pps_curr_max = 5000;
+    }
+
+    logmsg(&format!(
+        "cvchg: DT 标定 ov={}mV fv={}mV ufcs_hw={}mV -> auto_sp={}mV pps_sp={}mV fs_cap={}mV ufcs_max={}mA",
+        d.vbatt_ov_mv, d.fv_mv, d.ufcs_hw_mv, d.auto_setpoint, d.auto_pps_sp, d.hw_failsafe_cap, d.ufcs_curr_max
+    ));
+    st().cv.dt = d;
+}
+
+fn check_nodes() -> bool {
+    if st().cv.nodes_checked {
+        return st().cv.nodes_ok;
+    }
+    st().cv.nodes_checked = true;
+    let root = vot_root();
+    let bdir = oplus_batt_dir();
+    let ok = exists(&format!("{}/battery_log_head", bdir))
+        && exists(&format!("{}/battery_log_content", bdir))
+        && VOT_NODES.iter().all(|v| {
+            exists(&format!("{}/{}/force_active", root, v))
+                && exists(&format!("{}/{}/force_val", root, v))
+        });
+    st().cv.nodes_ok = ok;
+    if !ok {
+        logmsg("cvchg: 缺少 oplus-votable 或 battery_log 节点，当前固件不支持闭环控充");
+    }
+    ok
+}
+
+fn kmod_available() -> bool {
+    exists(&format!("{}/full_hook", kmod_param_dir()))
+        || exists(&format!("{}/ladder_hook", kmod_param_dir()))
+        || exists(&format!("{}/warm_hook", kmod_param_dir()))
+        || exists(&format!("{}/pdo_hook", kmod_param_dir()))
+}
+
+fn ensure_kmod_loaded() {
+    if st().c.cvchg_kmod_enable == 0 {
+        return;
+    }
+    if kmod_available() {
+        st().cv.kmod_loaded = true;
+        return;
+    }
+    if st().cv.kmod_tried {
+        return;
+    }
+    st().cv.kmod_tried = true;
+    let ko = format!("{}/bin/cvchg.ko", st().p.moddir);
+    if !exists(&ko) {
+        logv("cvchg: 未找到 bin/cvchg.ko，运行于纯用户态模式");
+        return;
+    }
+    // 使用 fork+execvp 直接调用 insmod，不经 shell
+    let _ = run_first_line(&["insmod", &ko], 5000);
+    if kmod_available() {
+        st().cv.kmod_loaded = true;
+        logmsg("cvchg: 已加载内核辅助模块 cvchg.ko（4 处可逆钩子默认全关）");
+    } else {
+        logmsg("cvchg: cvchg.ko 未能加载（内核版本不匹配或受限），自动回退纯用户态模式");
+    }
+}
+
+// ------------------------------------------------------------ 遥测与功率上限 ----
+fn load_head_cols() -> bool {
+    if !st().cv.head_cols.is_empty() {
+        return true;
+    }
+    let p = format!("{}/battery_log_head", oplus_batt_dir());
+    let Some(text) = read_all(&p) else { return false };
+    let mut map = HashMap::new();
+    for (i, raw) in text.split(',').enumerate() {
+        let k = raw.trim();
+        if !k.is_empty() {
+            map.insert(k.to_string(), i);
+        }
+    }
+    if !map.contains_key("vbat_mv") || !map.contains_key("batt_temp") {
+        return false;
+    }
+    st().cv.head_cols = map;
+    true
+}
+
+fn fetch_sample() -> Option<Sample> {
+    if !load_head_cols() {
+        return None;
+    }
+    let p = format!("{}/battery_log_content", oplus_batt_dir());
+    let content = rdline(&p)?;
+    let fields: Vec<&str> = content.split(',').collect();
+    let get = |name: &str| -> Option<i64> {
+        let &idx = st().cv.head_cols.get(name)?;
+        fields.get(idx)?.trim().parse::<i64>().ok()
+    };
+
+    let vbat_mv = get("vbat_mv")?;
+    let ibat_raw = get("ibat_ma")?;
+    let soc = get("ui_soc")?;
+    let temp01 = get("batt_temp")?;
+    let online_n = get("wired_online")?;
+    let chgtype = get("charge_type")?;
+    let vbus_mv = get("wired_vbus_mv")?;
+
+    if vbat_mv <= 0 || !(-200..=800).contains(&temp01) || !(0..=100).contains(&soc) || (online_n != 0 && online_n != 1) {
+        return None;
+    }
+    let (ibat_ma, discharging) = if ibat_raw < 0 {
+        (-ibat_raw, false)
+    } else if ibat_raw > 50 {
+        (0, true)
+    } else {
+        (0, false)
+    };
+    let cdir = oplus_common_dir();
+    let adapter_power_mw = rdnum(&format!("{}/adapter_power", cdir)).max(0);
+    let cpa_power_mw = rdnum(&format!("{}/cpa_power", cdir)).max(0);
+
+    Some(Sample {
+        vbat_mv,
+        ibat_ma,
+        discharging,
+        soc,
+        temp01,
+        online: online_n == 1,
+        chgtype,
+        vbus_mv,
+        adapter_power_mw,
+        cpa_power_mw,
+    })
+}
+
+fn read_adapter_imax() -> i64 {
+    let p = format!("{}/UFCS_CURR/status", vot_root());
+    let Some(text) = read_all(&p) else { return 0 };
+    for line in text.lines() {
+        if line.contains("ADAPTER_IMAX_VOTER") && !line.contains("en=0") {
+            if let Some((_, tail)) = line.rsplit_once("v=") {
+                return parse_leading_num(tail).max(0);
+            }
+        }
+    }
+    0
+}
+
+fn cap_from_power(mw: i64) -> i64 {
+    if mw <= 0 {
+        return 0;
+    }
+    match (mw + 500) / 1000 {
+        18 => 1636,
+        20 => 1818,
+        25 => 2272,
+        30 => 2727,
+        33 => 3000,
+        40 => 3636,
+        44 => 4000,
+        45 => 4090,
+        50 => 4545,
+        55 => 5000,
+        65 => 5909,
+        67 => 6090,
+        75 => 6818,
+        80 => 7300,
+        88 => 8000,
+        100 => 9100,
+        120 => 10909,
+        150 => 13636,
+        _ => mw / 11,
+    }
+}
+
+fn compute_cap(s: &Sample) -> Option<i64> {
+    if s.adapter_power_mw <= 0 || s.cpa_power_mw <= 0 {
+        return None;
+    }
+    let dt_ufcs_max = st().cv.dt.ufcs_curr_max.clamp(500, 13700);
+    let cfg_cap_max = if st().c.cvchg_cap_max > 0 {
+        (st().c.cvchg_cap_max as i64).clamp(500, dt_ufcs_max)
+    } else {
+        dt_ufcs_max
+    };
+    let cfg_pps_max = (st().c.cvchg_pps_cap_max as i64).clamp(500, st().cv.dt.pps_curr_max.clamp(500, 5000));
+    let proto_max = match s.chgtype {
+        8 => cfg_cap_max.min(cfg_pps_max),
+        15 => cfg_cap_max.min(13700),
+        _ => return None,
+    };
+    let mw = s.adapter_power_mw.min(s.cpa_power_mw);
+    let mut cap = cap_from_power(mw).min(proto_max);
+    if s.chgtype == 15 {
+        let aimax = read_adapter_imax();
+        if mw <= 100_000 {
+            if aimax > 0 {
+                cap = cap.min(aimax);
+            }
+        } else if aimax > 9100 {
+            cap = cap.min(aimax);
+        }
+        cap = cap.min(13700);
+    }
+    (cap > 0).then_some(cap)
+}
+
+fn compute_eff_thresholds(chgtype: i64) -> EffThresholds {
+    let dt = &st().cv.dt;
+    let c = &st().c;
+    let fs_cap = dt.hw_failsafe_cap.clamp(4400, 4590);
+    let base_sp = if c.cvchg_setpoint > 0 {
+        (c.cvchg_setpoint as i64).clamp(4300, fs_cap - 15)
+    } else {
+        dt.auto_setpoint
+    };
+    let ladder_usable = c.cvchg_kmod_enable != 0 && c.cvchg_ladder_hook != 0 && kmod_available() && !st().cv.ladder_dead;
+    let mut pps_sp = if c.cvchg_pps_setpoint > 0 {
+        (c.cvchg_pps_setpoint as i64).clamp(4200, base_sp)
+    } else {
+        dt.auto_pps_sp.min(base_sp)
+    };
+    // 阶梯钩子未启用或不可用时，PPS 恒压点自动压至 <=4480mV，避开原厂 4500mV curve exit
+    if !ladder_usable && pps_sp > 4480 {
+        pps_sp = 4480;
+    }
+
+    let (setpoint, warn, stop, volt_max, hard_red) = if chgtype == 8 {
+        let w = (pps_sp - 55).max(4200);
+        let stp = (pps_sp - 20).max(w + 1);
+        (pps_sp, w, stp, (pps_sp + 5).min(fs_cap - 10), (pps_sp + 10).min(fs_cap - 5))
+    } else {
+        let stp = (base_sp - 30).max(4201);
+        let w = (stp - 30).max(4200);
+        (base_sp, w, stp, (base_sp + 5).min(fs_cap - 10), (base_sp + 10).min(fs_cap - 5))
+    };
+
+    let failsafe = (hard_red + 10).min(fs_cap).max(hard_red + 5);
+    let ov_guard = if dt.vbatt_ov_mv >= 4400 { dt.vbatt_ov_mv - 20 } else { 4580 };
+    let instant_fs = (failsafe + 25).min(ov_guard);
+    let fv_target = (base_sp + 5).min(fs_cap - 10).max(base_sp);
+    let ladder_mv = (setpoint + 15).min(failsafe - 5).clamp(4400, 4590);
+
+    EffThresholds {
+        setpoint,
+        warn,
+        stop,
+        volt_max,
+        hard_red,
+        failsafe,
+        instant_fs,
+        fv_target,
+        vbat_cv_only: setpoint,
+        ladder_mv,
+    }
+}
+
+fn high_v_mv(chgtype: i64) -> i64 {
+    match chgtype {
+        8 => 5500,
+        15 => 6500,
+        _ => 5000,
+    }
+}
+
+fn v_high_ok(s: &Sample) -> bool {
+    s.vbus_mv > high_v_mv(s.chgtype)
+}
+
+// ------------------------------------------------------------ 旁路充电 PLC 检测 ----
+fn read_plc_status() -> Option<String> {
+    let p = format!("{}/plc", oplus_common_dir());
+    if let Some(raw) = rdline(&p) {
+        let v = raw.strip_prefix("status=").unwrap_or(&raw).trim();
+        if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+fn plc_bypass_active() -> (bool, String) {
+    if let Some(code) = read_plc_status() {
+        let active = code == "3" || code == "4";
+        return (active, code);
+    }
+    let p = format!("{}/WIRED_CHARGING_DISABLE/status", vot_root());
+    if let Some(txt) = read_all(&p) {
+        for line in txt.lines() {
+            if line.contains("PLC_VOTER") && line.contains("en=1") {
+                return (true, "voter".into());
+            }
+        }
+    }
+    (false, String::new())
+}
+
+// ------------------------------------------------------------ 协议开关 & 强控 ----
+fn effective_proto_switches() -> (bool, bool, bool) {
+    let ufcs = st().c.cvchg_ufcs_enable != 0;
+    let vooc = st().c.cvchg_vooc_enable != 0;
+    let mut pps = st().c.cvchg_pps_enable != 0;
+    if !ufcs && !vooc && !pps {
+        // fail-closed：绝不允许三协议全关
+        pps = true;
+    }
+    (ufcs, vooc, pps)
+}
+
+fn apply_protocol_switches() {
+    let (ufcs, vooc, pps) = effective_proto_switches();
+    let _ = set_disable_node("UFCS_DISABLE", !ufcs);
+    if !st().cv.vooc_temp_disabled {
+        let _ = set_disable_node("VOOC_DISABLE", !vooc);
+    }
+    let _ = set_disable_node("PPS_DISABLE", !pps);
+    if exists(&format!("{}/PLC_FORCE_BUCK/force_active", vot_root())) {
+        let _ = set_disable_node("PLC_FORCE_BUCK", st().c.cvchg_bypass_buck != 0);
+    }
+    st().cv.proto_synced = true;
+    st().cv.last_ufcs_en = st().c.cvchg_ufcs_enable;
+    st().cv.last_vooc_en = st().c.cvchg_vooc_enable;
+    st().cv.last_pps_en = st().c.cvchg_pps_enable;
+    st().cv.last_bypass_buck = st().c.cvchg_bypass_buck;
+}
+
+fn restore_vooc_temp_disable() {
+    if st().cv.vooc_temp_disabled {
+        st().cv.vooc_temp_disabled = false;
+        if !st().cv.high_temp_hold {
+            apply_protocol_switches();
+        } else {
+            let _ = set_disable_node("VOOC_DISABLE", false);
+        }
+    }
+}
+
+fn mmi_path() -> String {
+    format!("{}/mmi_charging_enable", oplus_batt_dir())
+}
+
+fn mmi_restore() -> bool {
+    let p = mmi_path();
+    if !exists(&p) {
+        return true;
+    }
+    if rdline(&p).as_deref() == Some("1") {
+        journal::restore_where(|x| x == p);
+        return true;
+    }
+    let ok = write_node_chmod(&p, "1", true);
+    if ok {
+        journal::restore_where(|x| x == p);
+    }
+    ok
+}
+
+fn apply_forces(eff: &EffThresholds) -> bool {
+    let ok = vot_force("COOL_DOWN", 0)
+        && vot_force("FV_MAX", eff.fv_target)
+        && vot_force("GAUGE_UPDATE", GAUGE_RATE);
+    if !st().cv.high_temp_hold {
+        apply_protocol_switches();
+    }
+    ok
+}
+
+fn write_current(val_ma_in: i64, chgtype: i64, force_wr: bool) -> bool {
+    let mut val_ma = val_ma_in.max(0);
+    let cap = st().cv.cap_current;
+    if cap > 0 && val_ma > cap {
+        val_ma = cap;
+    }
+    // UFCS 硬件按 50mA 步进：向下对齐到 50mA 并去重，消除同档冗余写对 ADSP 竞态的反复触发
+    if chgtype == 15 && val_ma > 0 {
+        let mut min_u = if st().cv.cv_only { 300 } else { 500 };
+        if cap > 0 && min_u > cap {
+            min_u = cap;
+        }
+        val_ma = (val_ma / 50) * 50;
+        if val_ma < min_u {
+            val_ma = min_u;
+        }
+        if !force_wr && val_ma == st().cv.last_written_ma {
+            let fa = rdline(&format!("{}/UFCS_CURR/force_active", vot_root()));
+            if fa.as_deref() == Some("1") {
+                return true;
+            }
+        }
+    }
+    let node = match chgtype {
+        8 => "PPS_CURR",
+        15 => "UFCS_CURR",
+        _ => return false,
+    };
+    if !vot_force(node, val_ma) {
+        logmsg(&format!("cvchg: 写 {}={} 失败", node, val_ma));
+        st().cv.write_fail = true;
+        return false;
+    }
+    st().cv.last_written_ma = val_ma;
+    true
+}
+
+fn rearm_active_forces(now: u64, chgtype: i64, eff: &EffThresholds) {
+    if !st().cv.engaged || st().cv.failsafe_latched || st().cv.high_temp_hold {
+        return;
+    }
+    if st().cv.force_check_ms != 0 && now.saturating_sub(st().cv.force_check_ms) < 5000 {
+        return;
+    }
+    st().cv.force_check_ms = now;
+    let cnode = match chgtype {
+        8 => "PPS_CURR",
+        15 => "UFCS_CURR",
+        _ => return,
+    };
+    let root = vot_root();
+    let ok = rdline(&format!("{}/{}/force_active", root, cnode)).as_deref() == Some("1")
+        && rdline(&format!("{}/COOL_DOWN/force_active", root)).as_deref() == Some("1")
+        && rdline(&format!("{}/FV_MAX/force_active", root)).as_deref() == Some("1");
+    if !ok {
+        logmsg(&format!("cvchg: 检测到外部清零 {} 强控，重新补票 target={}mA", cnode, st().cv.target_current));
+        let _ = apply_forces(eff);
+        st().cv.last_written_ma = -1;
+        let tgt = st().cv.target_current;
+        let _ = write_current(tgt, chgtype, true);
+    }
+}
+
+// ------------------------------------------------------------ 内核钩子同步 ----
+fn check_ladder_health() {
+    let p = format!("{}/puc_stat", kmod_param_dir());
+    let Some(line) = rdline(&p) else { return };
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() < 4 {
+        return;
+    }
+    let kp_ok = parts[2] == "1";
+    let poisoned = parts[3] == "1";
+    if kp_ok && !poisoned {
+        st().cv.ladder_dead = false;
+        return;
+    }
+    if st().cv.ladder_hook_on {
+        logmsg(&format!("cvchg: puc_stat 异常 [{}] -> 关闭 ladder_hook", line));
+        let _ = cv_param_set("ladder_hook", "0");
+        st().cv.ladder_hook_on = false;
+        st().cv.ladder_dead = true;
+    }
+}
+
+fn sync_kernel_hooks(s: &Sample, eff: &EffThresholds) {
+    let kmod_en = st().c.cvchg_kmod_enable != 0;
+    let max_t = st().c.cvchg_max_temp as i64;
+    let proto_managed = s.chgtype == 8 || s.chgtype == 15;
+    let allow = kmod_en
+        && st().cv.engaged
+        && !st().cv.high_temp_hold
+        && !st().cv.plc_hold
+        && !st().cv.failsafe_latched
+        && s.temp01 < max_t
+        && proto_managed;
+    // 严格限定仅在受控协议（UFCS/PPS）且未触发掉压熔断时才允许 warm_hook；
+    // 避免 PD(6)/5V 或 drop_latched 交还原厂后原厂 44℃ 温控被失效。
+    let warm_allow = s.online
+        && proto_managed
+        && st().cv.drop_count < MAX_REENGAGE
+        && (st().cv.engaged || st().cv.cap_valid)
+        && !st().cv.high_temp_hold
+        && !st().cv.plc_hold
+        && !st().cv.failsafe_latched
+        && !st().cv.done_full
+        && s.temp01 < max_t;
+
+    // 1. full_hook
+    if let Some(cur) = cv_param_bool("full_hook") {
+        let want = allow && st().c.cvchg_full_hook != 0;
+        if want {
+            if (!st().cv.full_hook_on || !cur) && cv_param_set("full_hook", "1") {
+                st().cv.full_hook_on = true;
+                logmsg(&format!("cvchg: full_hook=1 type={}", s.chgtype));
+            }
+        } else if st().cv.full_hook_on || cur {
+            let _ = cv_param_set("full_hook", "0");
+            st().cv.full_hook_on = false;
+        }
+    } else {
+        st().cv.full_hook_on = false;
+    }
+
+    // 2. ladder_hook & ladder_vbat
+    if let Some(cur) = cv_param_bool("ladder_hook") {
+        let want = allow
+            && st().c.cvchg_ladder_hook != 0
+            && eff.setpoint >= 4500
+            && !st().cv.ladder_dead;
+        if want {
+            if eff.ladder_mv != st().cv.ladder_mv_last {
+                // 下调 ladder_vbat 时先关钩子原子还原旧表，再以新值重开，确保下调立即生效
+                if st().cv.ladder_hook_on && eff.ladder_mv < st().cv.ladder_mv_last {
+                    let _ = cv_param_set("ladder_hook", "0");
+                    st().cv.ladder_hook_on = false;
+                }
+                if cv_param_set("ladder_vbat", &eff.ladder_mv.to_string()) {
+                    st().cv.ladder_mv_last = eff.ladder_mv;
+                }
+            }
+            if (!st().cv.ladder_hook_on || !cur)
+                && cv_param_set("ladder_vbat", &eff.ladder_mv.to_string())
+                && cv_param_set("ladder_hook", "1")
+            {
+                st().cv.ladder_mv_last = eff.ladder_mv;
+                st().cv.ladder_hook_on = true;
+                logmsg(&format!("cvchg: ladder_hook=1 ladder_vbat={}mV sp={}mV", eff.ladder_mv, eff.setpoint));
+                check_ladder_health();
+            }
+        } else if st().cv.ladder_hook_on || cur {
+            let _ = cv_param_set("ladder_hook", "0");
+            st().cv.ladder_hook_on = false;
+        }
+    } else {
+        st().cv.ladder_hook_on = false;
+    }
+
+    // 3. warm_hook（44.0℃ -> 50.0℃，保留 51.0℃+ 原厂过温强杀）
+    if let Some(cur) = cv_param_bool("warm_hook") {
+        let want = kmod_en && warm_allow && st().c.cvchg_warm_hook != 0;
+        if want {
+            if (!st().cv.warm_hook_on || !cur) && cv_param_set("warm_hook", "1") {
+                st().cv.warm_hook_on = true;
+                logmsg(&format!("cvchg: warm_hook=1 temp={:.1}℃", s.temp01 as f64 / 10.0));
+            }
+        } else if st().cv.warm_hook_on || cur {
+            let _ = cv_param_set("warm_hook", "0");
+            st().cv.warm_hook_on = false;
+        }
+    } else {
+        st().cv.warm_hook_on = false;
+    }
+
+    // 4. pdo_hook（仅 UFCS 接管期自愈 ADSP ufcs_power_ready 超时）
+    if let Some(cur) = cv_param_bool("pdo_hook") {
+        let want = allow && s.chgtype == 15 && st().c.cvchg_pdo_hook != 0;
+        if want {
+            if (!st().cv.pdo_hook_on || !cur) && cv_param_set("pdo_hook", "1") {
+                st().cv.pdo_hook_on = true;
+                logmsg("cvchg: pdo_hook=1 (UFCS ADSP ufcs_power_ready 自愈)");
+            }
+        } else if st().cv.pdo_hook_on || cur {
+            let _ = cv_param_set("pdo_hook", "0");
+            st().cv.pdo_hook_on = false;
+        }
+    } else {
+        st().cv.pdo_hook_on = false;
+    }
+
+    // 5. 可选 shell_back 壳温注入（默认关闭，严格限于 ENGAGED 受控期、非高温/非 failsafe）
+    let want_shell = st().cv.engaged
+        && proto_managed
+        && !st().cv.high_temp_hold
+        && !st().cv.plc_hold
+        && !st().cv.failsafe_latched
+        && !st().cv.done_full
+        && s.temp01 < max_t
+        && st().c.cvchg_shell_inject != 0;
+    let want_val = (st().c.cvchg_shell_val as i64).clamp(350, 450);
+    if want_shell {
+        if (!st().cv.shell_inject_on || st().cv.shell_inject_val_last != want_val)
+            && shell_inject_set(want_val)
+        {
+            st().cv.shell_inject_on = true;
+            st().cv.shell_inject_val_last = want_val;
+            logmsg(&format!("cvchg: shell_back 壳温注入={:.1}℃", want_val as f64 / 10.0));
+        }
+    } else if st().cv.shell_inject_on {
+        shell_inject_clear();
+    }
+}
+
+// ------------------------------------------------------------ 释放与全部还原 ----
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReleaseMode {
+    Full,
+    KeepThermal,
+    KeepChgDisable,
+}
+
+fn release_session(mode: ReleaseMode) {
+    clear_kernel_hooks();
+    shell_inject_clear();
+    restore_vooc_temp_disable();
+
+    for v in VOT_NODES.iter().chain(STOCK_HANDOVER_NODES.iter()) {
+        if mode == ReleaseMode::KeepChgDisable && *v == "CHG_DISABLE" {
+            continue;
+        }
+        let _ = vot_clear(v);
+    }
+    if mode == ReleaseMode::Full {
+        let _ = vot_clear("PLC_FORCE_BUCK");
+    }
+    let _ = mmi_restore();
+
+    let cv = &mut st().cv;
+    cv.engaged = false;
+    cv.active_proto = 0;
+    cv.last_chgtype = 0;
+    cv.cv_only = false;
+    cv.cv_unlock_hits = 0;
+    cv.term_hits = 0;
+    cv.drop_lo_since_ms = 0;
+    cv.freeze_raise = false;
+    cv.pid_integral = 0;
+    cv.pid_last_error = 0;
+    cv.failsafe_hits = 0;
+    cv.failsafe_since_ms = 0;
+    cv.failsafe_last_hit_ms = 0;
+    if mode != ReleaseMode::KeepChgDisable {
+        cv.failsafe_latched = false;
+    }
+    cv.write_fail = false;
+    cv.gauge_last_vbat = 0;
+    cv.gauge_last_ibat = -1;
+    cv.gauge_change_ms = 0;
+    cv.gauge_dv_mv = 0;
+    cv.gauge_dt_ms = 1000;
+    cv.gauge_fresh = false;
+    cv.gauge_seen_fresh = false;
+    cv.gauge_stale = false;
+    cv.gauge_slow_mode = false;
+    cv.gauge_rearm_ms = 0;
+    cv.gauge_engage_ms = 0;
+    cv.saw_high_v = false;
+    cv.adapter_peak_ibat = 0;
+    cv.throttle_hits = 0;
+    cv.renegotiate_until_ms = 0;
+    cv.tr_phase = TimerResetPhase::Idle;
+    cv.tr_until_ms = 0;
+    cv.last_written_ma = -1;
+    cv.force_check_ms = 0;
+    cv.th_hist.clear();
+    cv.th_hist_last_ms = 0;
+    cv.th_pred = 0;
+
+    if mode == ReleaseMode::KeepThermal {
+        cv.dropped_to_5v = true;
+    } else {
+        cv.thermal_init = false;
+        cv.dropped_to_5v = false;
+        cv.target_current = 0;
+        cv.thermal_drop_ms = 0;
+        cv.ceiling = 0;
+        cv.ith_cur = 0;
+        cv.th_rem_ma_ms = 0;
+    }
+}
+
+fn has_any_active_artifact() -> bool {
+    let cv = &st().cv;
+    cv.engaged
+        || cv.proto_synced
+        || cv.full_hook_on
+        || cv.ladder_hook_on
+        || cv.warm_hook_on
+        || cv.pdo_hook_on
+        || cv.shell_inject_on
+        || cv.failsafe_latched
+        || cv.high_temp_hold
+        || cv.plc_hold
+        || cv.done_full
+        || cv.dropped_to_5v
+        || cv.drop_count > 0
+        || cv.tr_phase != TimerResetPhase::Idle
+}
+
+/// 供守护进程停止、enable=0、restore 命令或 cvchg_enable=0 调用：彻底归还一切节点与钩子
+pub fn cvchg_restore_all() {
+    if has_any_active_artifact() {
+        logmsg("cvchg: 释放全部强控 votable 与内核钩子，交还原厂策略");
+    }
+    release_session(ReleaseMode::Full);
+    st().cv.proto_synced = false;
+    st().cv.high_temp_hold = false;
+    st().cv.high_temp_logged = false;
+    st().cv.plc_hold = false;
+    st().cv.done_full = false;
+    st().cv.drop_count = 0;
+    st().cv.drop_limit_logged = false;
+    st().cv.phase = "off".into();
+    st().cv.next_due = None;
+}
+
+// ------------------------------------------------------------ 速度型 PI 温控闭环 ----
+fn thermal_reset_window(temp01: i64, now: u64) {
+    let cv = &mut st().cv;
+    cv.thermal_last_ms = now;
+    cv.th_rem_ma_ms = 0;
+    cv.th_hist.clear();
+    cv.th_hist.push((now, temp01));
+    cv.th_hist_last_ms = now;
+    cv.th_pred = temp01;
+}
+
+/// 临界阻尼速度型 PI 温控外环：dI/dt = -(Kp*dT/dt + Ki*(T - T*))*scale(I)
+fn thermal_step(s: &Sample, cap: i64, floor: i64, target: i64, now: u64) -> (i64, i64) {
+    let temp01 = s.temp01;
+    let cv_only = st().cv.cv_only;
+    let discharging = s.discharging;
+    let high_v = v_high_ok(s);
+    let ibat_ma = s.ibat_ma;
+    if cap <= 0 {
+        st().cv.th_pred = temp01;
+        return (0, temp01);
+    }
+    if cap < floor {
+        st().cv.th_pred = temp01;
+        return (cap, temp01);
+    }
+    if !st().cv.thermal_init {
+        st().cv.ith_cur = cap;
+        thermal_reset_window(temp01, now);
+        st().cv.thermal_init = true;
+    } else if st().cv.th_hist.is_empty() {
+        thermal_reset_window(temp01, now);
+    }
+
+    if now.saturating_sub(st().cv.th_hist_last_ms) >= 5000 {
+        st().cv.th_hist.push((now, temp01));
+        st().cv.th_hist_last_ms = now;
+    }
+    st().cv.th_hist.retain(|(ts, _)| now.saturating_sub(*ts) <= 30_000);
+    if st().cv.th_hist.is_empty() {
+        st().cv.th_hist.push((now, temp01));
+    }
+    let (ref_ts, ref_t) = st().cv.th_hist[0];
+    let span_ms = now.saturating_sub(ref_ts);
+    let mut slope60 = if span_ms >= 15_000 {
+        let denom = span_ms.max(20_000) as i64;
+        (temp01 - ref_t) * 60_000 / denom
+    } else {
+        0
+    };
+    slope60 = slope60.clamp(-30, 40);
+
+    // 单向正向外推 [0, +0.8℃]
+    let pred_add = (slope60 * 25 / 60).clamp(0, 8);
+    let pred = temp01 + pred_add;
+    st().cv.th_pred = pred;
+
+    let dt_ms = now.saturating_sub(st().cv.thermal_last_ms).min(5000) as i64;
+    st().cv.thermal_last_ms = now;
+    if dt_ms > 0 {
+        let err = temp01 - target;
+        let ith = st().cv.ith_cur;
+        let rate_ma_s = if err >= -8 || ith < cap {
+            // 非对称死区 [-0.4℃, +0.1℃]
+            let eff_err = if err >= 2 {
+                err - 1
+            } else if err <= -5 {
+                err + 4
+            } else {
+                0
+            };
+            let slope_term = if slope60 > 0 {
+                if err < -6 {
+                    0
+                } else if err < -2 {
+                    5 * slope60 / 2
+                } else {
+                    5 * slope60
+                }
+            } else {
+                10 * slope60
+            };
+            let scale10 = (ith * 10 / 5000).clamp(5, 18);
+            let mut raw_rate = -(slope_term + 2 * eff_err) * scale10 / 10;
+            // 严苛升流门控 + Anti-Windup
+            if raw_rate > 0
+                && (err > -3
+                    || span_ms < 15_000
+                    || slope60 > 0
+                    || cv_only
+                    || discharging
+                    || !high_v
+                    || ibat_ma < ith - 600)
+            {
+                raw_rate = 0;
+            }
+            // 重度超温兜底：超目标 >=1.5℃ 且未降温时保底 -80 mA/s
+            if err >= 15 && slope60 >= 0 && raw_rate > -80 {
+                raw_rate = -80;
+            }
+            raw_rate.clamp(-120, 22)
+        } else {
+            0
+        };
+        let delta = if rate_ma_s == 0 {
+            st().cv.th_rem_ma_ms = 0;
+            0
+        } else {
+            let accum = st().cv.th_rem_ma_ms + rate_ma_s * dt_ms;
+            st().cv.th_rem_ma_ms = accum % 1000;
+            accum / 1000
+        };
+        if delta < 0 {
+            st().cv.thermal_drop_ms = now;
+        }
+        let next_ith = (ith + delta).clamp(floor, cap);
+        if next_ith == floor || next_ith == cap {
+            st().cv.th_rem_ma_ms = 0;
+        }
+        st().cv.ith_cur = next_ith;
+    } else {
+        st().cv.ith_cur = st().cv.ith_cur.clamp(floor, cap);
+    }
+    (st().cv.ith_cur, pred)
+}
+
+// ------------------------------------------------------------ 电量计新鲜度 & CV_ONLY ----
+fn update_gauge_freshness(s: &Sample, now: u64) {
+    let cv = &mut st().cv;
+    if cv.gauge_change_ms == 0 {
+        cv.gauge_last_vbat = s.vbat_mv;
+        cv.gauge_last_ibat = s.ibat_ma;
+        cv.gauge_change_ms = now;
+        cv.gauge_dv_mv = 0;
+        cv.gauge_dt_ms = 1000;
+        cv.gauge_fresh = false;
+        cv.gauge_seen_fresh = false;
+        cv.gauge_stale = false;
+        cv.gauge_slow_mode = false;
+        return;
+    }
+    if s.vbat_mv != cv.gauge_last_vbat || s.ibat_ma != cv.gauge_last_ibat {
+        let dt = now.saturating_sub(cv.gauge_change_ms).clamp(100, 60_000);
+        cv.gauge_dv_mv = s.vbat_mv - cv.gauge_last_vbat;
+        cv.gauge_dt_ms = dt;
+        cv.gauge_last_vbat = s.vbat_mv;
+        cv.gauge_last_ibat = s.ibat_ma;
+        cv.gauge_change_ms = now;
+        cv.gauge_fresh = true;
+        cv.gauge_seen_fresh = true;
+        cv.gauge_stale = false;
+        if cv.gauge_engage_ms == 0 || now.saturating_sub(cv.gauge_engage_ms) >= 6000 {
+            if dt >= 3500 {
+                cv.gauge_slow_mode = true;
+            } else if dt <= 2200 {
+                cv.gauge_slow_mode = false;
+            }
+        }
+    } else {
+        cv.gauge_fresh = false;
+        cv.gauge_stale = now.saturating_sub(cv.gauge_change_ms) >= 2500;
+    }
+
+    let need_rearm = st().cv.engaged
+        && !st().cv.failsafe_latched
+        && s.online
+        && (s.chgtype == 8 || s.chgtype == 15)
+        && st().cv.gauge_slow_mode
+        && (st().cv.gauge_engage_ms == 0 || now.saturating_sub(st().cv.gauge_engage_ms) >= 6000)
+        && (st().cv.gauge_rearm_ms == 0 || now.saturating_sub(st().cv.gauge_rearm_ms) >= 15_000);
+    if need_rearm {
+        let _ = vot_clear("GAUGE_UPDATE");
+        if !vot_force("GAUGE_UPDATE", GAUGE_RATE) {
+            st().cv.write_fail = true;
+        }
+        st().cv.gauge_rearm_ms = now;
+        logv(&format!("cvchg: GAUGE_REARM dt={}ms -> GAUGE_UPDATE={}", st().cv.gauge_dt_ms, GAUGE_RATE));
+    }
+}
+
+fn update_cv_only(s: &Sample, eff: &EffThresholds) {
+    if st().cv.cv_only {
+        if s.soc < SOC_CV_ONLY && s.vbat_mv < eff.setpoint - 30 {
+            st().cv.cv_unlock_hits += 1;
+            if st().cv.cv_unlock_hits >= 10 {
+                st().cv.cv_only = false;
+                st().cv.cv_unlock_hits = 0;
+                logmsg(&format!("cvchg: CV_UNLATCH soc={} vbat={}mV -> 恢复升流", s.soc, s.vbat_mv));
+            }
+        } else {
+            st().cv.cv_unlock_hits = 0;
+        }
+        return;
+    }
+    if s.soc >= SOC_CV_ONLY || s.vbat_mv >= eff.vbat_cv_only {
+        st().cv.cv_only = true;
+        if st().cv.engaged {
+            if !s.discharging && s.ibat_ma > 0 && st().cv.target_current > s.ibat_ma {
+                st().cv.target_current = s.ibat_ma;
+            }
+            if st().cv.target_current > st().cv.cap_current {
+                st().cv.target_current = st().cv.cap_current;
+            }
+            if st().cv.target_current < 300 && s.vbat_mv < eff.setpoint {
+                st().cv.target_current = 300;
+            }
+            let tgt = st().cv.target_current;
+            let _ = write_current(tgt, s.chgtype, false);
+            logmsg(&format!("cvchg: CV_ONLY soc={} vbat={}mV target={}mA", s.soc, s.vbat_mv, tgt));
+        }
+    }
+}
+
+fn set_initial_target(s: &Sample, eff: &EffThresholds, now: u64) {
+    let floor = st().c.cvchg_derate_floor as i64;
+    let target = st().c.cvchg_thermal_target as i64;
+    let (ceil_init, _) = thermal_step(s, st().cv.cap_current, floor, target, now);
+    st().cv.ceiling = ceil_init;
+    let mut tc = if s.vbus_mv >= high_v_mv(s.chgtype) && !s.discharging && s.ibat_ma > 0 {
+        s.ibat_ma
+    } else {
+        0
+    };
+    if !st().cv.cv_only {
+        if s.chgtype == 8 {
+            if s.vbat_mv >= 4300 || s.soc >= 75 {
+                let pps_init = (s.ibat_ma + 500).clamp(1200, 2000);
+                tc = tc.max(pps_init);
+            } else {
+                tc = tc.max(1500);
+            }
+        } else {
+            tc = tc.max(2000);
+        }
+    } else if tc < 300 && s.vbat_mv < eff.setpoint {
+        tc = 300;
+    }
+    st().cv.target_current = tc.min(st().cv.cap_current).min(ceil_init).max(0);
+}
+
+// ------------------------------------------------------------ 电压 PID 与 PPS 包络 ----
+fn pid_step(s: &Sample, eff: &EffThresholds, dt_ms_in: u64, pps_env: i64) -> bool {
+    let dt_ms = dt_ms_in.max(1) as i64;
+    let error = eff.setpoint - s.vbat_mv;
+    let cv = &mut st().cv;
+
+    let pps_db = s.chgtype == 8
+        && !s.discharging
+        && cv.gauge_seen_fresh
+        && s.vbat_mv < eff.stop
+        && cv.target_current < s.ibat_ma + 220
+        && (!cv.gauge_slow_mode || s.vbat_mv < eff.warn);
+
+    if error > 0 && !cv.freeze_raise && (!cv.gauge_stale || pps_db) {
+        cv.pid_integral += error * dt_ms / 1000;
+    } else if error < 0 {
+        if cv.pid_integral > 0 {
+            cv.pid_integral /= 4;
+        }
+        let mut step = error * dt_ms / 1000;
+        if step == 0 {
+            step = -1;
+        }
+        cv.pid_integral += step;
+    } else if error == 0 {
+        cv.pid_integral = cv.pid_integral * 3 / 4;
+    }
+    cv.pid_integral = cv.pid_integral.clamp(-INTEGRAL_CLAMP, INTEGRAL_CLAMP);
+
+    let mut deriv_dt = dt_ms;
+    if cv.gauge_fresh && (cv.gauge_dt_ms as i64) > deriv_dt {
+        deriv_dt = (cv.gauge_dt_ms as i64).min(10_000);
+    }
+    let deriv = (error - cv.pid_last_error) * 10_000 / deriv_dt;
+    cv.pid_last_error = error;
+    let p = KP * error + KI * cv.pid_integral + KD * deriv;
+
+    let mut adjust: i64 = if p > 0 { 1 } else if p < 0 { -1 } else { 0 };
+    if s.vbat_mv > eff.setpoint && adjust > 0 {
+        adjust = 0;
+    }
+    if s.vbat_mv < eff.setpoint
+        && adjust < 0
+        && (s.vbat_mv < eff.stop
+            || !cv.gauge_fresh
+            || cv.gauge_dv_mv < 8
+            || s.vbat_mv + cv.gauge_dv_mv < eff.setpoint)
+    {
+        adjust = 0;
+    }
+    if adjust > 0 {
+        if s.vbat_mv >= eff.stop {
+            adjust = 0;
+        }
+        if s.vbat_mv >= eff.warn && !cv.freeze_raise {
+            cv.warn_tick = (cv.warn_tick + 1) % 2;
+            if cv.warn_tick == 1 {
+                adjust = 0;
+            }
+        }
+        if (cv.gauge_stale && !pps_db) || cv.freeze_raise || cv.cv_only {
+            adjust = 0;
+        }
+    }
+
+    if cv.cv_only && cv.target_current < 300 && s.vbat_mv < eff.setpoint && adjust == 0 {
+        let mut tc = 300i64.min(cv.ceiling).min(cv.cap_current);
+        if pps_env > 0 {
+            tc = tc.min(pps_env);
+        }
+        cv.target_current = tc.max(0);
+        return cv.target_current != cv.last_written_ma;
+    }
+    if adjust != 0 {
+        let mut coarse_step = RAMP_COARSE_MA;
+        let mut coarse_ok = false;
+        if adjust > 0
+            && coarse_step > 0
+            && cv.gauge_seen_fresh
+            && !cv.gauge_stale
+            && cv.cap_current > 0
+            && cv.target_current < cv.cap_current * RAMP_COARSE_BELOW_PCT / 100
+        {
+            if s.chgtype == 8 {
+                if cv.gauge_slow_mode {
+                    if cv.gauge_fresh && s.vbat_mv < eff.warn {
+                        coarse_step = coarse_step.min(150);
+                        coarse_ok = true;
+                    }
+                } else if s.vbat_mv < eff.setpoint - 220 && s.soc < 75 {
+                    coarse_step = coarse_step.min(300);
+                    coarse_ok = true;
+                } else if s.vbat_mv < eff.warn {
+                    coarse_step = coarse_step.min(200);
+                    coarse_ok = true;
+                }
+            } else if s.vbat_mv < eff.setpoint - 120 {
+                coarse_ok = true;
+            }
+        }
+        let mut next = if coarse_ok {
+            cv.target_current + coarse_step
+        } else {
+            cv.target_current * (100 + adjust) / 100
+        };
+        if adjust > 0 && next <= cv.target_current {
+            next = cv.target_current + 1;
+        }
+        if adjust < 0 && next >= cv.target_current && cv.target_current > 0 {
+            next = cv.target_current - 1;
+        }
+        if !cv.cv_only && next < 500 {
+            next = 500;
+        } else if cv.cv_only && next < 300 && s.vbat_mv < eff.setpoint {
+            next = 300;
+        }
+        next = next.min(cv.ceiling).min(cv.cap_current);
+        if pps_env > 0 {
+            next = next.min(pps_env);
+        }
+        cv.target_current = next.max(0);
+        return cv.target_current != cv.last_written_ma;
+    }
+    if pps_env > 0 && cv.target_current > pps_env {
+        cv.target_current = pps_env.min(cv.ceiling).min(cv.cap_current).max(0);
+        return cv.target_current != cv.last_written_ma;
+    }
+    if cv.last_written_ma < 0 {
+        let mut tc = cv.target_current.min(cv.ceiling).min(cv.cap_current);
+        if pps_env > 0 {
+            tc = tc.min(pps_env);
+        }
+        cv.target_current = tc.max(0);
+        return true;
+    }
+    false
+}
+
+fn compute_pps_envelope(s: &Sample, eff: &EffThresholds) -> i64 {
+    if s.chgtype != 8 || s.discharging || !v_high_ok(s) {
+        return 0;
+    }
+    let cv = &st().cv;
+    if s.vbat_mv >= eff.stop
+        && s.ibat_ma >= 300
+        && cv.gauge_fresh
+        && cv.gauge_dv_mv >= 10
+        && s.vbat_mv + cv.gauge_dv_mv >= eff.setpoint
+    {
+        return (s.ibat_ma - 250).max(500);
+    }
+    if cv.gauge_slow_mode && s.vbat_mv >= eff.warn {
+        return if s.ibat_ma >= 300 { s.ibat_ma + 100 } else { 0 };
+    }
+    if s.vbat_mv >= eff.stop {
+        return if s.ibat_ma >= 300 { (s.ibat_ma + 100).max(500) } else { 0 };
+    }
+    if s.vbat_mv >= eff.warn {
+        return if s.ibat_ma >= 300 { s.ibat_ma + 250 } else { 0 };
+    }
+    let env = s.ibat_ma + if cv.gauge_slow_mode { 300 } else { 500 };
+    if s.vbat_mv >= 4300 || s.soc >= 75 {
+        env.max(1200)
+    } else {
+        env.max(1500)
+    }
+}
+
+// ------------------------------------------------------------ 非阻塞 Timer Reset ----
+fn start_timer_reset(reason: &str, s: &Sample, now_inst: Instant, now: u64) {
+    logmsg(&format!(
+        "cvchg: TIMER_RESET #{} ({}) soc={} temp={:.1}℃ vbat={}mV ibat={}mA peak={}mA",
+        st().cv.timer_reset_count + 1,
+        reason,
+        s.soc,
+        s.temp01 as f64 / 10.0,
+        s.vbat_mv,
+        s.ibat_ma,
+        st().cv.adapter_peak_ibat
+    ));
+    let _ = vot_clear("UFCS_CURR");
+    st().cv.last_written_ma = -1;
+    if st().c.cvchg_vooc_enable != 0 {
+        st().cv.vooc_temp_disabled = true;
+        let _ = set_disable_node("VOOC_DISABLE", true);
+    }
+    let mmi = mmi_path();
+    if !journal::record(&mmi, "1") || !write_node_chmod(&mmi, "0", true) {
+        logmsg("cvchg: TIMER_RESET mmi=0 写入失败，立即恢复");
+        let _ = mmi_restore();
+        restore_vooc_temp_disable();
+        st().cv.last_timer_reset_ms = now;
+        thermal_reset_window(s.temp01, now);
+        return;
+    }
+    st().cv.tr_phase = TimerResetPhase::PulseOff;
+    st().cv.tr_until_ms = now + TIMER_RESET_PULSE_MS;
+    st().cv.next_due = Some(now_inst + Duration::from_millis(TIMER_RESET_PULSE_MS));
+}
+
+fn step_timer_reset(s: &Sample, now_inst: Instant, now: u64) -> bool {
+    match st().cv.tr_phase {
+        TimerResetPhase::Idle => false,
+        TimerResetPhase::PulseOff => {
+            if now < st().cv.tr_until_ms {
+                let left = (st().cv.tr_until_ms - now).min(1000);
+                st().cv.next_due = Some(now_inst + Duration::from_millis(left.max(100)));
+                return true;
+            }
+            if !mmi_restore() && !mmi_restore() {
+                logmsg("cvchg: TIMER_RESET 恢复 mmi=1 失败 -> write_fail");
+                restore_vooc_temp_disable();
+                st().cv.tr_phase = TimerResetPhase::Idle;
+                st().cv.write_fail = true;
+                return true;
+            }
+            st().cv.timer_reset_count += 1;
+            st().cv.saw_high_v = false;
+            st().cv.tr_phase = TimerResetPhase::WaitRenego;
+            st().cv.tr_until_ms = now + 12_000;
+            st().cv.next_due = Some(now_inst + Duration::from_secs(1));
+            true
+        }
+        TimerResetPhase::WaitRenego => {
+            let mut done = false;
+            let mut renego_ok = false;
+            if usb_online() == Some(false) || s.chgtype == 14 {
+                done = true;
+            } else if s.online && (s.chgtype == 8 || s.chgtype == 15) && v_high_ok(s) {
+                renego_ok = true;
+                st().cv.saw_high_v = true;
+                done = true;
+            } else if now >= st().cv.tr_until_ms {
+                done = true;
+            }
+            if !done {
+                st().cv.next_due = Some(now_inst + Duration::from_secs(1));
+                return true;
+            }
+            restore_vooc_temp_disable();
+            st().cv.tr_phase = TimerResetPhase::Idle;
+            st().cv.tr_until_ms = 0;
+            st().cv.last_timer_reset_ms = now;
+            st().cv.adapter_peak_ibat = 0;
+            st().cv.throttle_hits = 0;
+            st().cv.renegotiate_until_ms = if !renego_ok && s.online && s.chgtype != 14 {
+                now + 8000
+            } else {
+                0
+            };
+            thermal_reset_window(s.temp01, now);
+            st().cv.pid_last_ms = now;
+            logmsg(&format!("cvchg: TIMER_RESET 完成 renego={} vbus={}mV type={}", renego_ok as i32, s.vbus_mv, s.chgtype));
+            false
+        }
+    }
+}
+
+// ------------------------------------------------------------ 主控制入口 ----
+pub fn is_engaged() -> bool {
+    st().cv.engaged
+}
+
+pub fn next_wake(now: Instant) -> Option<Instant> {
+    if st().c.enable == 0 || st().c.cvchg_enable == 0 {
+        return None;
+    }
+    st().cv.next_due.map(|d| d.max(now))
+}
+
+pub fn on_config_changed() {
+    if st().c.enable == 0 || st().c.cvchg_enable == 0 {
+        cvchg_restore_all();
+        return;
+    }
+    if st().cv.nodes_ok && !st().cv.high_temp_hold {
+        if st().c.cvchg_ufcs_enable != st().cv.last_ufcs_en
+            || st().c.cvchg_vooc_enable != st().cv.last_vooc_en
+            || st().c.cvchg_pps_enable != st().cv.last_pps_en
+            || st().c.cvchg_bypass_buck != st().cv.last_bypass_buck
+        {
+            apply_protocol_switches();
+        }
+        if st().cv.engaged {
+            let eff = compute_eff_thresholds(st().cv.active_proto);
+            let _ = vot_force("FV_MAX", eff.fv_target);
+        }
+    }
+}
+
+fn update_phase_label() {
+    let cv = &mut st().cv;
+    cv.phase = if st().c.enable == 0 || st().c.cvchg_enable == 0 {
+        "off".into()
+    } else if cv.failsafe_latched {
+        "failsafe".into()
+    } else if cv.high_temp_hold {
+        "high_temp".into()
+    } else if cv.plc_hold {
+        "bypass".into()
+    } else if cv.done_full {
+        "done_full".into()
+    } else if cv.engaged {
+        if cv.cv_only { "cv_only".into() } else { "engaged".into() }
+    } else if cv.drop_count >= MAX_REENGAGE {
+        "drop_latched".into()
+    } else {
+        "idle".into()
+    };
+}
+
+pub fn cvchg_tick(now_inst: Instant) {
+    if st().c.enable == 0 || st().c.cvchg_enable == 0 {
+        if has_any_active_artifact() {
+            cvchg_restore_all();
+        } else {
+            st().cv.phase = "off".into();
+            st().cv.next_due = None;
+        }
+        return;
+    }
+
+    // 未插线时彻底清理全部遗留状态（含壳温注入/warm_hook/协议禁用票/drop_count）并静默等待
+    if usb_online() == Some(false) {
+        if has_any_active_artifact() {
+            logmsg("cvchg: 检测到拔线，释放全部强控与钩子");
+            release_session(ReleaseMode::Full);
+            st().cv.proto_synced = false;
+            st().cv.plc_hold = false;
+            st().cv.done_full = false;
+            st().cv.drop_count = 0;
+            st().cv.drop_limit_logged = false;
+        }
+        st().cv.phase = "unplugged".into();
+        st().cv.next_due = None;
+        return;
+    }
+
+    probe_dt_specs();
+    if !check_nodes() {
+        st().cv.phase = "unsupported".into();
+        st().cv.next_due = None;
+        return;
+    }
+    ensure_kmod_loaded();
+
+    let now = now_ms(now_inst);
+    let Some(s) = fetch_sample() else {
+        st().cv.fetch_fail += 1;
+        if st().cv.fetch_fail >= 3 {
+            let usb_on = usb_online() != Some(false);
+            if st().cv.failsafe_latched && usb_on {
+                logmsg("cvchg: 遥测连续 3 次失败（FAILSAFE 锁存保留 CHG_DISABLE）");
+                release_session(ReleaseMode::KeepChgDisable);
+            } else {
+                logmsg("cvchg: 遥测连续 3 次失败，安全释放全部强控");
+                release_session(ReleaseMode::Full);
+            }
+            st().cv.fetch_fail = 0;
+        }
+        update_phase_label();
+        st().cv.next_due = Some(now_inst + Duration::from_secs(2));
+        return;
+    };
+    st().cv.fetch_fail = 0;
+    st().cv.last_sample = s.clone();
+
+    if st().cv.write_fail {
+        let usb_on = usb_online() != Some(false);
+        if st().cv.failsafe_latched && usb_on {
+            release_session(ReleaseMode::KeepChgDisable);
+        } else {
+            release_session(ReleaseMode::Full);
+        }
+        update_phase_label();
+        st().cv.next_due = Some(now_inst + Duration::from_secs(3));
+        return;
+    }
+
+    // 首次接入同步协议开关（非高温锁存期）
+    let max_t = st().c.cvchg_max_temp as i64;
+    let res_t = (st().c.cvchg_resume_temp as i64).min(max_t - 10);
+    if !st().cv.proto_synced && !st().cv.high_temp_hold {
+        let ht_file = exists(&ht_hold_path());
+        if s.temp01 >= max_t || (ht_file && s.temp01 > res_t) {
+            st().cv.high_temp_hold = true;
+            st().cv.high_temp_logged = true;
+            let _ = fs::write(ht_hold_path(), b"1\n");
+            release_session(ReleaseMode::Full);
+            logmsg(&format!("cvchg: 启动高温保护 {:.1}℃ >= {:.1}℃ -> 交还原厂", s.temp01 as f64 / 10.0, max_t as f64 / 10.0));
+        } else {
+            if ht_file {
+                let _ = fs::remove_file(ht_hold_path());
+            }
+            apply_protocol_switches();
+        }
+    }
+
+    if let Some(cap) = compute_cap(&s) {
+        st().cv.cap_current = cap;
+        st().cv.cap_valid = true;
+        if cap != st().cv.cap_logged {
+            logmsg(&format!("cvchg: 功率上限 proto={} power={}mW -> {}mA", s.chgtype, s.adapter_power_mw.min(s.cpa_power_mw), cap));
+            st().cv.cap_logged = cap;
+        }
+    } else {
+        st().cv.cap_current = 0;
+        st().cv.cap_valid = false;
+    }
+
+    let eff = compute_eff_thresholds(s.chgtype);
+    st().cv.last_eff = eff;
+    update_gauge_freshness(&s, now);
+
+    // 60s 周期核查内核钩子健康
+    if now.saturating_sub(st().cv.health_check_ms) >= 60_000 {
+        st().cv.health_check_ms = now;
+        check_ladder_health();
+    }
+
+    // 1. 协议掉线 / 拔线处理
+    if !s.online {
+        if usb_online() == Some(false) {
+            if has_any_active_artifact() {
+                logmsg("cvchg: 检测到拔线，释放全部强控与钩子");
+                release_session(ReleaseMode::Full);
+                st().cv.proto_synced = false;
+                st().cv.plc_hold = false;
+                st().cv.done_full = false;
+                st().cv.drop_count = 0;
+                st().cv.drop_limit_logged = false;
+            }
+            st().cv.phase = "unplugged".into();
+            st().cv.next_due = None;
+            return;
+        }
+        if st().cv.failsafe_latched {
+            sync_kernel_hooks(&s, &eff);
+            let _ = vot_force("CHG_DISABLE", 1);
+            update_phase_label();
+            st().cv.next_due = Some(now_inst + Duration::from_secs(1));
+            return;
+        }
+        let (plc_on, plc_code) = plc_bypass_active();
+        if plc_on {
+            st().cv.plc_status = plc_code;
+            st().cv.plc_clear_hits = 0;
+            st().cv.plc_timeout_hits = 0;
+            if !st().cv.plc_hold || st().cv.engaged {
+                logmsg("cvchg: 检测到系统旁路充电（PLC），释放全部强控让渡原厂");
+                release_session(ReleaseMode::Full);
+                if !st().cv.high_temp_hold {
+                    apply_protocol_switches();
+                }
+                st().cv.plc_hold = true;
+            } else {
+                sync_kernel_hooks(&s, &eff);
+            }
+            update_phase_label();
+            st().cv.next_due = Some(now_inst + Duration::from_secs(2));
+            return;
+        }
+        if st().cv.engaged && st().cv.tr_phase == TimerResetPhase::Idle {
+            release_session(ReleaseMode::Full);
+            logmsg(&format!("cvchg: PROTO_LOST type={} vbat={}mV -> 等待重协商", s.chgtype, s.vbat_mv));
+        } else {
+            sync_kernel_hooks(&s, &eff);
+        }
+        if step_timer_reset(&s, now_inst, now) {
+            update_phase_label();
+            return;
+        }
+        update_phase_label();
+        st().cv.next_due = Some(now_inst + Duration::from_secs(2));
+        return;
+    }
+
+    // 2. 最高优先级安全线：FAILSAFE 锁存 / 实时电芯过压 / 高温交还
+    if st().cv.failsafe_latched {
+        sync_kernel_hooks(&s, &eff);
+        if s.vbat_mv < FAILSAFE_RECOVER_MV {
+            if vot_clear("CHG_DISABLE") {
+                logmsg(&format!("cvchg: FAILSAFE 解除 vbat={}mV < {}mV", s.vbat_mv, FAILSAFE_RECOVER_MV));
+                st().cv.failsafe_latched = false;
+                st().cv.failsafe_hits = 0;
+                st().cv.failsafe_since_ms = 0;
+                st().cv.failsafe_last_hit_ms = 0;
+                release_session(ReleaseMode::Full);
+                if !st().cv.high_temp_hold {
+                    apply_protocol_switches();
+                }
+                st().cv.pid_last_ms = now;
+            } else {
+                st().cv.write_fail = true;
+            }
+            update_phase_label();
+            st().cv.next_due = Some(now_inst + Duration::from_secs(2));
+            return;
+        }
+        let _ = vot_force("CHG_DISABLE", 1);
+        update_phase_label();
+        st().cv.next_due = Some(now_inst + Duration::from_secs(1));
+        return;
+    }
+
+    if st().cv.engaged && s.vbat_mv >= eff.failsafe {
+        let mut fs_tgt = if s.chgtype == 8 {
+            if st().cv.failsafe_hits == 0 || st().cv.gauge_fresh {
+                if !s.discharging && s.ibat_ma > 0 { s.ibat_ma - 600 } else { st().c.cvchg_derate_floor as i64 }
+            } else {
+                st().cv.target_current
+            }
+        } else {
+            let mut t = st().c.cvchg_derate_floor as i64;
+            if !s.discharging && s.ibat_ma > 600 {
+                t = t.min(s.ibat_ma - 600);
+            }
+            t
+        };
+        fs_tgt = fs_tgt.max(300);
+        if st().cv.target_current > fs_tgt {
+            st().cv.target_current = fs_tgt;
+        }
+        if st().cv.cap_current > 0 {
+            st().cv.target_current = st().cv.target_current.min(st().cv.cap_current);
+        }
+        if s.chgtype == 8 || s.chgtype == 15 {
+            let tgt = st().cv.target_current;
+            let _ = write_current(tgt, s.chgtype, false);
+        }
+        st().cv.pid_integral = 0;
+        st().cv.freeze_raise = true;
+        st().cv.cv_only = true;
+
+        let mut counted = false;
+        if s.vbat_mv >= eff.instant_fs {
+            st().cv.failsafe_hits = FAILSAFE_HOLD_TICKS;
+            if st().cv.failsafe_since_ms == 0 {
+                st().cv.failsafe_since_ms = now;
+            }
+            st().cv.failsafe_last_hit_ms = now;
+            counted = true;
+        } else if st().cv.failsafe_hits == 0 {
+            st().cv.failsafe_hits = 1;
+            st().cv.failsafe_since_ms = now;
+            st().cv.failsafe_last_hit_ms = now;
+            counted = true;
+        } else {
+            let step_ms = now.saturating_sub(st().cv.failsafe_last_hit_ms);
+            let elapsed_ms = now.saturating_sub(st().cv.failsafe_since_ms);
+            if (st().cv.gauge_fresh && step_ms >= 500) || (step_ms >= GAUGE_RATE as u64 && elapsed_ms >= 1500) {
+                st().cv.failsafe_hits += 1;
+                st().cv.failsafe_last_hit_ms = now;
+                counted = true;
+            }
+        }
+        if counted {
+            logmsg(&format!(
+                "cvchg: FAILSAFE vbat={}mV >= {}mV hits={}/{} target={}mA",
+                s.vbat_mv, eff.failsafe, st().cv.failsafe_hits, FAILSAFE_HOLD_TICKS, st().cv.target_current
+            ));
+        }
+        if st().cv.failsafe_hits >= FAILSAFE_HOLD_TICKS && !st().cv.failsafe_latched {
+            st().cv.failsafe_latched = true;
+            // 锁存过压保护时立即释放 UFCS_CURR/PPS_CURR/FV_MAX/COOL_DOWN 与全部钩子，仅保留 CHG_DISABLE=1
+            release_session(ReleaseMode::KeepChgDisable);
+            if !vot_force("CHG_DISABLE", 1) {
+                st().cv.write_fail = true;
+            }
+            logmsg("cvchg: FAILSAFE 锁存 -> 释放全部电流/电压强控并置 CHG_DISABLE=1，直至电芯回落 <4200mV");
+        }
+        update_phase_label();
+        st().cv.next_due = Some(now_inst + Duration::from_millis(500));
+        return;
+    } else {
+        st().cv.failsafe_hits = 0;
+        st().cv.failsafe_since_ms = 0;
+        st().cv.failsafe_last_hit_ms = 0;
+    }
+
+    // 高温保护：>=max_temp(50.0℃) 彻底释放交还原厂，降至 <=resume_temp(48.0℃) 才恢复
+    if s.temp01 >= max_t {
+        if st().cv.engaged || !st().cv.high_temp_logged || !exists(&ht_hold_path()) {
+            logmsg(&format!(
+                "cvchg: 高温交还原厂 temp={:.1}℃ >= {:.1}℃（需降至 <={:.1}℃ 恢复）",
+                s.temp01 as f64 / 10.0,
+                max_t as f64 / 10.0,
+                res_t as f64 / 10.0
+            ));
+            release_session(ReleaseMode::Full);
+            let _ = fs::write(ht_hold_path(), b"1\n");
+            st().cv.high_temp_logged = true;
+        } else {
+            clear_kernel_hooks();
+            shell_inject_clear();
+        }
+        st().cv.high_temp_hold = true;
+        update_phase_label();
+        st().cv.next_due = Some(now_inst + Duration::from_secs(5));
+        return;
+    } else if st().cv.high_temp_hold {
+        if s.temp01 <= res_t {
+            let _ = fs::remove_file(ht_hold_path());
+            st().cv.high_temp_hold = false;
+            st().cv.high_temp_logged = false;
+            apply_protocol_switches();
+            logmsg(&format!("cvchg: 高温保护解除 temp={:.1}℃ <= {:.1}℃", s.temp01 as f64 / 10.0, res_t as f64 / 10.0));
+        } else {
+            if st().cv.engaged {
+                release_session(ReleaseMode::Full);
+            } else {
+                clear_kernel_hooks();
+                shell_inject_clear();
+            }
+            update_phase_label();
+            st().cv.next_due = Some(now_inst + Duration::from_secs(5));
+            return;
+        }
+    }
+
+    // 3. 系统旁路充电（ColorOS PLC）让渡
+    let (plc_on, plc_code) = plc_bypass_active();
+    st().cv.plc_status = plc_code.clone();
+    if plc_on {
+        st().cv.plc_clear_hits = 0;
+        st().cv.plc_timeout_hits = 0;
+        if !st().cv.plc_hold || st().cv.engaged {
+            logmsg(&format!("cvchg: PLC 旁路充电生效 status={} -> 交还原厂", plc_code));
+            release_session(ReleaseMode::Full);
+            apply_protocol_switches();
+            st().cv.plc_hold = true;
+        } else {
+            sync_kernel_hooks(&s, &eff);
+        }
+        update_phase_label();
+        st().cv.next_due = Some(now_inst + Duration::from_secs(2));
+        return;
+    } else if st().cv.plc_hold {
+        if plc_code == "5" {
+            st().cv.plc_clear_hits = 0;
+            st().cv.plc_timeout_hits += 1;
+            if st().cv.plc_timeout_hits < 4 {
+                sync_kernel_hooks(&s, &eff);
+                update_phase_label();
+                st().cv.next_due = Some(now_inst + Duration::from_secs(2));
+                return;
+            }
+            st().cv.plc_hold = false;
+            st().cv.plc_timeout_hits = 0;
+            logmsg("cvchg: PLC 旁路超时结束，恢复控充");
+        } else {
+            st().cv.plc_timeout_hits = 0;
+            st().cv.plc_clear_hits += 1;
+            if st().cv.plc_clear_hits < 2 {
+                sync_kernel_hooks(&s, &eff);
+                update_phase_label();
+                st().cv.next_due = Some(now_inst + Duration::from_secs(2));
+                return;
+            }
+            st().cv.plc_hold = false;
+            st().cv.plc_clear_hits = 0;
+            logmsg(&format!("cvchg: PLC 旁路退出 status={} -> 恢复控充", plc_code));
+        }
+    }
+
+    // 4. 非阻塞 Timer Reset 状态推进
+    if step_timer_reset(&s, now_inst, now) {
+        sync_kernel_hooks(&s, &eff);
+        update_phase_label();
+        return;
+    }
+
+    // 5. 同步内核可逆钩子
+    sync_kernel_hooks(&s, &eff);
+
+    // 6. 充满终止态滞回
+    if st().cv.done_full {
+        if s.soc < TERM_SOC - 5 {
+            st().cv.done_full = false;
+            st().cv.term_hits = 0;
+            logmsg(&format!("cvchg: 电量回落至 {}% -> 解除满充驻留", s.soc));
+        } else {
+            update_phase_label();
+            st().cv.next_due = Some(now_inst + Duration::from_secs(5));
+            return;
+        }
+    }
+
+    // 重协商窗口门控（SVOOC 立即清零放行释放）
+    if st().cv.engaged && st().cv.renegotiate_until_ms != 0 {
+        if now >= st().cv.renegotiate_until_ms || s.chgtype == 14 {
+            st().cv.renegotiate_until_ms = 0;
+        } else if !((s.chgtype == 8 || s.chgtype == 15) && st().cv.cap_valid) {
+            update_phase_label();
+            st().cv.next_due = Some(now_inst + Duration::from_secs(1));
+            return;
+        }
+    }
+
+    // 协议切换时清旧协议电流票
+    if st().cv.last_chgtype == 0 {
+        st().cv.last_chgtype = s.chgtype;
+    } else if s.chgtype != st().cv.last_chgtype {
+        match st().cv.last_chgtype {
+            8 => {
+                let _ = vot_clear("PPS_CURR");
+            }
+            15 => {
+                let _ = vot_clear("UFCS_CURR");
+            }
+            _ => {}
+        }
+        logmsg(&format!("cvchg: 协议切换 {} -> {}", st().cv.last_chgtype, s.chgtype));
+        st().cv.last_chgtype = s.chgtype;
+        st().cv.drop_lo_since_ms = 0;
+        st().cv.last_written_ma = -1;
+        if st().cv.engaged {
+            st().cv.active_proto = s.chgtype;
+            if (s.chgtype == 8 || s.chgtype == 15) && st().cv.cap_valid {
+                st().cv.target_current = st().cv.target_current.min(st().cv.cap_current);
+                let tgt = st().cv.target_current;
+                let _ = write_current(tgt, s.chgtype, true);
+            }
+        }
+    }
+
+    // drop_count 冷却/前进/5min 衰减恢复
+    if st().cv.drop_count > 0 {
+        if st().cv.drop_temp_ref - s.temp01 >= 30 || s.soc - st().cv.drop_soc_ref >= 10 {
+            logmsg("cvchg: BUS_DROP 计数清零（降温或 SOC 前进）");
+            st().cv.drop_count = 0;
+            st().cv.drop_limit_logged = false;
+            st().cv.drop_soc_ref = s.soc;
+            st().cv.drop_temp_ref = s.temp01;
+            st().cv.last_drop_ms = now;
+        } else if now.saturating_sub(st().cv.last_drop_ms) >= 300_000 {
+            st().cv.drop_count -= 1;
+            st().cv.drop_limit_logged = false;
+            st().cv.last_drop_ms = now;
+            logmsg(&format!("cvchg: BUS_DROP 计数衰减 -> {}", st().cv.drop_count));
+        }
+    } else {
+        st().cv.drop_soc_ref = s.soc;
+        st().cv.drop_temp_ref = s.temp01;
+    }
+
+    // 7. 仅接管 PPS(8) / UFCS(15)；SVOOC(14) / PD(6) 等原厂旁路
+    if s.chgtype != 8 && s.chgtype != 15 {
+        if st().cv.engaged {
+            logmsg(&format!("cvchg: 协议 type={} 非 UFCS/PPS -> 交还原厂", s.chgtype));
+            release_session(ReleaseMode::Full);
+            apply_protocol_switches();
+        }
+        update_phase_label();
+        st().cv.next_due = Some(now_inst + Duration::from_secs(5));
+        return;
+    }
+    if !st().cv.cap_valid {
+        if st().cv.engaged {
+            release_session(ReleaseMode::Full);
+            apply_protocol_switches();
+        }
+        update_phase_label();
+        st().cv.next_due = Some(now_inst + Duration::from_secs(1));
+        return;
+    }
+
+    // 8. 首次接管（ENGAGE）
+    if !st().cv.engaged {
+        if !v_high_ok(&s) {
+            update_phase_label();
+            st().cv.next_due = Some(now_inst + Duration::from_secs(2));
+            return;
+        }
+        if st().cv.drop_count >= MAX_REENGAGE {
+            if !st().cv.drop_limit_logged {
+                logmsg(&format!("cvchg: drop_count={} 达上限，暂停接管等待降温/冷却", st().cv.drop_count));
+                st().cv.drop_limit_logged = true;
+            }
+            update_phase_label();
+            st().cv.next_due = Some(now_inst + Duration::from_secs(5));
+            return;
+        }
+        if !apply_forces(&eff) {
+            st().cv.write_fail = true;
+            update_phase_label();
+            st().cv.next_due = Some(now_inst + Duration::from_secs(2));
+            return;
+        }
+        update_cv_only(&s, &eff);
+        set_initial_target(&s, &eff, now);
+        st().cv.pid_integral = 0;
+        st().cv.pid_last_error = eff.setpoint - s.vbat_mv;
+        st().cv.pid_last_ms = now;
+        st().cv.last_written_ma = -1;
+        let tgt = st().cv.target_current;
+        if !write_current(tgt, s.chgtype, true) {
+            update_phase_label();
+            st().cv.next_due = Some(now_inst + Duration::from_secs(1));
+            return;
+        }
+        st().cv.engaged = true;
+        st().cv.active_proto = s.chgtype;
+        st().cv.term_hits = 0;
+        st().cv.saw_high_v = true;
+        st().cv.freeze_raise = false;
+        st().cv.drop_lo_since_ms = 0;
+        st().cv.ladder_dead = false;
+        st().cv.adapter_peak_ibat = 0;
+        st().cv.throttle_hits = 0;
+        st().cv.last_timer_reset_ms = now;
+        st().cv.gauge_engage_ms = now;
+        st().cv.gauge_rearm_ms = 0;
+        st().cv.gauge_fresh = false;
+        st().cv.gauge_seen_fresh = false;
+        st().cv.gauge_stale = false;
+        st().cv.gauge_slow_mode = false;
+        if st().cv.dropped_to_5v {
+            st().cv.dropped_to_5v = false;
+            thermal_reset_window(s.temp01, now);
+            logmsg(&format!(
+                "cvchg: RE-ENGAGE drop={} type={} soc={} vbat={}mV ith={}mA target={}mA",
+                st().cv.drop_count, s.chgtype, s.soc, s.vbat_mv, st().cv.ith_cur, tgt
+            ));
+        } else {
+            logmsg(&format!(
+                "cvchg: ENGAGE type={} soc={} vbat={}mV ibat={}mA cap={}mA sp={}mV target={}mA",
+                s.chgtype, s.soc, s.vbat_mv, s.ibat_ma, st().cv.cap_current, eff.setpoint, tgt
+            ));
+        }
+        sync_kernel_hooks(&s, &eff);
+    }
+
+    update_cv_only(&s, &eff);
+    rearm_active_forces(now, s.chgtype, &eff);
+
+    if s.chgtype == 15 && !s.discharging && v_high_ok(&s) && s.ibat_ma > st().cv.adapter_peak_ibat {
+        st().cv.adapter_peak_ibat = s.ibat_ma;
+    }
+
+    // 9. 按需 UFCS Timer Reset（适配器真实降档 3 拍 或 180 分钟防超时）
+    if st().c.cvchg_timer_reset != 0
+        && !st().cv.cv_only
+        && !s.discharging
+        && s.chgtype == 15
+        && v_high_ok(&s)
+        && s.vbat_mv < eff.setpoint - TIMER_RESET_VBAT_MARGIN
+        && s.soc < TIMER_RESET_SOC
+        && st().cv.timer_reset_count < TIMER_RESET_MAX
+        && s.temp01 < max_t - 20
+        && (st().cv.thermal_drop_ms == 0 || now.saturating_sub(st().cv.thermal_drop_ms) >= 30_000)
+    {
+        let elapsed = now.saturating_sub(st().cv.last_timer_reset_ms);
+        let min_ms = ((TIMER_RESET_INTERVAL_S * 850) as u64).max(30_000);
+        if elapsed >= 10_800_000 {
+            start_timer_reset("timeout180m", &s, now_inst, now);
+            update_phase_label();
+            return;
+        } else if elapsed >= min_ms
+            && st().cv.target_current >= 5800
+            && st().cv.ceiling >= 5800
+            && s.ibat_ma >= 2000
+            && st().cv.target_current - s.ibat_ma >= 1200
+            && st().cv.adapter_peak_ibat >= st().cv.target_current - 800
+            && st().cv.adapter_peak_ibat - s.ibat_ma >= 1000
+        {
+            st().cv.throttle_hits += 1;
+            if st().cv.throttle_hits >= 3 {
+                start_timer_reset("adapter_throttle", &s, now_inst, now);
+                update_phase_label();
+                return;
+            }
+        } else {
+            st().cv.throttle_hits = 0;
+        }
+    } else {
+        st().cv.throttle_hits = 0;
+    }
+
+    if v_high_ok(&s) {
+        st().cv.saw_high_v = true;
+    }
+
+    // 10. 速度型 PI 温控闭环步进
+    let floor = st().c.cvchg_derate_floor as i64;
+    let th_target = st().c.cvchg_thermal_target as i64;
+    let (ceil, _) = thermal_step(&s, st().cv.cap_current, floor, th_target, now);
+    st().cv.ceiling = ceil;
+
+    // 11. HARD_RED 硬红线降流
+    if s.vbat_mv >= eff.hard_red {
+        let mut base = st().cv.target_current;
+        if !s.discharging && s.ibat_ma > 0 && base > s.ibat_ma {
+            base = s.ibat_ma;
+        }
+        let mut next = base * (100 - MAX_STEP_EMERG_PCT) / 100;
+        if s.chgtype == 8 && !s.discharging && s.ibat_ma > 550 {
+            next = next.min(s.ibat_ma - 250);
+        } else if s.chgtype == 15 && st().cv.last_written_ma >= 350 {
+            next = next.min(st().cv.last_written_ma - 50);
+        }
+        if next >= st().cv.target_current && st().cv.target_current > 0 {
+            next = st().cv.target_current - 1;
+        }
+        st().cv.target_current = next.min(ceil).min(st().cv.cap_current).max(300);
+        let tgt = st().cv.target_current;
+        let _ = write_current(tgt, s.chgtype, false);
+        st().cv.pid_integral = 0;
+        st().cv.freeze_raise = true;
+        logmsg(&format!("cvchg: HARD_RED vbat={}mV >= {}mV -> target={}mA", s.vbat_mv, eff.hard_red, tgt));
+        update_phase_label();
+        st().cv.next_due = Some(now_inst + Duration::from_millis(500));
+        return;
+    }
+    if st().cv.freeze_raise && s.vbat_mv < eff.warn {
+        st().cv.freeze_raise = false;
+    }
+
+    // 12. BUS_DROP 3.5s 时间防抖检测
+    let mut drop_now = false;
+    if st().cv.renegotiate_until_ms == 0 || now >= st().cv.renegotiate_until_ms {
+        st().cv.renegotiate_until_ms = 0;
+        let check_drop = (!st().cv.cv_only && st().cv.target_current > 1200)
+            || (st().cv.cv_only && st().cv.target_current > 2000);
+        let low_bus = check_drop
+            && if s.chgtype == 8 {
+                s.vbus_mv < 5500
+            } else {
+                s.vbus_mv < 6000 && st().cv.saw_high_v
+            };
+        if low_bus {
+            if st().cv.drop_lo_since_ms == 0 {
+                st().cv.drop_lo_since_ms = now;
+            } else if now.saturating_sub(st().cv.drop_lo_since_ms) >= 3500 {
+                drop_now = true;
+            }
+        } else {
+            st().cv.drop_lo_since_ms = 0;
+        }
+    } else {
+        st().cv.drop_lo_since_ms = 0;
+    }
+    if drop_now && !st().cv.dropped_to_5v {
+        st().cv.drop_lo_since_ms = 0;
+        st().cv.drop_count += 1;
+        st().cv.last_drop_ms = now;
+        st().cv.drop_soc_ref = s.soc;
+        st().cv.drop_temp_ref = s.temp01;
+        logmsg(&format!(
+            "cvchg: BUS_DROP high->5V type={} vbus={}mV count={} -> 暂退并保留温控积分",
+            s.chgtype, s.vbus_mv, st().cv.drop_count
+        ));
+        release_session(ReleaseMode::KeepThermal);
+        apply_protocol_switches();
+        update_phase_label();
+        st().cv.next_due = Some(now_inst + Duration::from_secs(2));
+        return;
+    }
+
+    // 13. 满充终止
+    if s.soc >= TERM_SOC && !s.discharging && s.ibat_ma <= TERM_CURR {
+        st().cv.term_hits += 1;
+        if st().cv.term_hits >= TERM_COUNT {
+            logmsg(&format!("cvchg: 充满终止 soc={}% ibat={}mA -> 交还原厂", s.soc, s.ibat_ma));
+            st().cv.done_full = true;
+            release_session(ReleaseMode::Full);
+            apply_protocol_switches();
+            update_phase_label();
+            st().cv.next_due = Some(now_inst + Duration::from_secs(5));
+            return;
+        }
+    } else {
+        st().cv.term_hits = 0;
+    }
+
+    // 14. 应用温控天花板
+    if st().cv.target_current > ceil {
+        st().cv.target_current = ceil;
+        let tgt = st().cv.target_current;
+        let _ = write_current(tgt, s.chgtype, false);
+        logv(&format!(
+            "cvchg: THERMAL t={:.1}℃ pred={:.1}℃ tgt={:.1}℃ ceil={}mA",
+            s.temp01 as f64 / 10.0,
+            st().cv.th_pred as f64 / 10.0,
+            th_target as f64 / 10.0,
+            ceil
+        ));
+    }
+
+    // 15. EMERG 过压应急降流
+    let dt_ms = now.saturating_sub(st().cv.pid_last_ms).max(1);
+    st().cv.pid_last_ms = now;
+    if s.vbat_mv > eff.volt_max {
+        let exceed = s.vbat_mv - eff.volt_max;
+        let step_pct = (1 + exceed / 3).clamp(1, 8);
+        let mut base = st().cv.target_current;
+        if !s.discharging && s.ibat_ma > 0 && base > s.ibat_ma {
+            base = s.ibat_ma;
+        }
+        let mut next = base * (100 - step_pct) / 100;
+        if s.chgtype == 8 && !s.discharging && s.ibat_ma > 550 && exceed >= 3 {
+            next = next.min(s.ibat_ma - 250);
+        } else if s.chgtype == 15 && st().cv.last_written_ma >= 350 {
+            next = next.min(st().cv.last_written_ma - 50);
+        }
+        if next >= st().cv.target_current && st().cv.target_current > 0 {
+            next = st().cv.target_current - 1;
+        }
+        st().cv.target_current = next.max(300);
+        st().cv.pid_integral = 0;
+        st().cv.freeze_raise = true;
+        let tgt = st().cv.target_current;
+        let _ = write_current(tgt, s.chgtype, false);
+        logmsg(&format!("cvchg: EMERG vbat={}mV vmax={}mV -> target={}mA", s.vbat_mv, eff.volt_max, tgt));
+        update_phase_label();
+        st().cv.next_due = Some(now_inst + Duration::from_millis(500));
+        return;
+    }
+
+    // 16. PPS 包络 + CV PID 精细步进
+    let pps_env = compute_pps_envelope(&s, &eff);
+    if pid_step(&s, &eff, dt_ms, pps_env) {
+        let tgt = st().cv.target_current;
+        let _ = write_current(tgt, s.chgtype, false);
+    }
+
+    update_phase_label();
+    let delay_ms = if s.vbat_mv >= eff.stop {
+        200
+    } else if s.vbat_mv >= eff.warn {
+        500
+    } else {
+        1000
+    };
+    st().cv.next_due = Some(now_inst + Duration::from_millis(delay_ms));
+}
+
+// ------------------------------------------------------------ 状态与诊断 ----
+pub fn proto_name(chgtype: i64) -> &'static str {
+    match chgtype {
+        15 => "UFCS",
+        8 => "PPS",
+        14 => "SVOOC",
+        6 => "PD",
+        _ => "5V/Other",
+    }
+}
+
+pub fn status_lines() -> String {
+    let cv = &st().cv;
+    let c = &st().c;
+    let phase = if cv.phase.is_empty() {
+        if c.cvchg_enable != 0 { "idle" } else { "off" }
+    } else {
+        cv.phase.as_str()
+    };
+    let kmod = kmod_available();
+    format!(
+        "cfg_cvchg_enable={}\ncfg_cvchg_thermal_target={}\ncfg_cvchg_kmod_enable={}\ncvchg_phase={}\ncvchg_engaged={}\ncvchg_proto={}\ncvchg_target_ma={}\ncvchg_ceiling_ma={}\ncvchg_cap_ma={}\ncvchg_setpoint_mv={}\ncvchg_failsafe_mv={}\ncvchg_th_pred={}\ncvchg_kmod={}\ncvchg_hooks={}{}{}{}\ncvchg_plc={}\ncvchg_drops={}\n",
+        c.cvchg_enable,
+        c.cvchg_thermal_target,
+        c.cvchg_kmod_enable,
+        phase,
+        cv.engaged as i32,
+        proto_name(cv.last_sample.chgtype),
+        cv.target_current,
+        cv.ceiling,
+        cv.cap_current,
+        if cv.last_eff.setpoint > 0 { cv.last_eff.setpoint } else { cv.dt.auto_setpoint },
+        if cv.last_eff.failsafe > 0 { cv.last_eff.failsafe } else { cv.dt.hw_failsafe_cap },
+        cv.th_pred,
+        kmod as i32,
+        cv.ladder_hook_on as i32,
+        cv.full_hook_on as i32,
+        cv.warm_hook_on as i32,
+        cv.pdo_hook_on as i32,
+        if cv.plc_hold { "1" } else { "0" },
+        cv.drop_count,
+    )
+}
+
+pub fn doctor_lines() -> String {
+    probe_dt_specs();
+    let ok = check_nodes();
+    let d = &st().cv.dt;
+    let kdir = kmod_param_dir();
+    let kmod = kmod_available();
+    let (plc_on, plc_code) = plc_bypass_active();
+    let mut o = String::new();
+    o.push_str(&format!(
+        "cvchg enable={} nodes_ok={} kmod_en={} kmod_loaded={} phase={}\n",
+        st().c.cvchg_enable,
+        ok as i32,
+        st().c.cvchg_kmod_enable,
+        kmod as i32,
+        if st().cv.phase.is_empty() { "idle" } else { st().cv.phase.as_str() }
+    ));
+    o.push_str(&format!(
+        "cvchg dt ov={}mV fv={}mV ufcs_hw={}mV auto_sp={}mV pps_sp={}mV fs_cap={}mV ufcs_max={}mA\n",
+        d.vbatt_ov_mv, d.fv_mv, d.ufcs_hw_mv, d.auto_setpoint, d.auto_pps_sp, d.hw_failsafe_cap, d.ufcs_curr_max
+    ));
+    o.push_str(&format!(
+        "cvchg thermal_tgt={:.1}℃ max_temp={:.1}℃ resume_temp={:.1}℃ plc={}({})\n",
+        st().c.cvchg_thermal_target as f64 / 10.0,
+        st().c.cvchg_max_temp as f64 / 10.0,
+        st().c.cvchg_resume_temp as f64 / 10.0,
+        plc_on as i32,
+        if plc_code.is_empty() { "-" } else { plc_code.as_str() }
+    ));
+    if kmod {
+        for p in ["puc_stat", "full_stat", "warm_stat", "pdo_stat"] {
+            if let Some(v) = rdline(&format!("{}/{}", kdir, p)) {
+                o.push_str(&format!("  {}={}\n", p, v));
+            }
+        }
+    }
+    o
+}

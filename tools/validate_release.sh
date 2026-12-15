@@ -8,6 +8,7 @@ cargo build --locked --release
 X86="${CARGO_TARGET_DIR:-target}/release/feather"
 FEATHER_TEST_BIN="$X86" bash tests/run_tests_wsl.sh
 FEATHER_TEST_BIN="$X86" python3 tests/test_policy_regressions.py
+FEATHER_BIN="$X86" python3 tests/test_cvchg_regressions.py
 FEATHER_TEST_BIN="$X86" python3 tests/test_web_bridge.py
 python3 tests/test_packaging.py
 for script in module/*.sh module/bin/*.sh; do sh -n "$script"; done
@@ -20,4 +21,8 @@ printf '#!/bin/sh\nexec /usr/bin/qemu-aarch64-static "%s/module/bin/feather" "$@
 chmod 0755 "$wrapper"
 "$wrapper" version
 FEATHER_TEST_BIN="$wrapper" bash tests/run_tests_wsl.sh
+FEATHER_BIN="$wrapper" python3 tests/test_cvchg_regressions.py
+if [ -f module/bin/cvchg.ko ]; then
+  python3 tools/verify_ko.py module/bin/cvchg.ko kmod/op15_6.12.symvers
+fi
 python3 -c 'from tools.build_info import verify; print(verify())'

@@ -1,0 +1,478 @@
+#!/usr/bin/env python3
+"""End-to-end regressions for FeatherTune cvchg (multi-protocol CV + thermal PI closed-loop)."""
+import os
+import pathlib
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def find_bin():
+    for cand in [
+        os.environ.get("FEATHER_BIN", ""),
+        str(ROOT / "target/debug/feather"),
+        str(ROOT / "target/release/feather"),
+    ]:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    raise SystemExit("FEATHER_BIN not built; run cargo build first")
+
+
+def write_u32_be(path: pathlib.Path, vals):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"".join(struct.pack(">I", v) for v in vals))
+
+
+def write_text(path: pathlib.Path, text: str, mode=0o644):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        os.chmod(path, 0o644)
+    path.write_text(text, encoding="utf-8")
+    os.chmod(path, mode)
+
+
+def read_text(path: pathlib.Path) -> str:
+    return path.read_text(encoding="utf-8").strip()
+
+
+class FakeOp15Env:
+    """Simulates a real OnePlus 15 (PLK110, 7300mAh silicon_1 2S, ColorOS 17) charging sysfs/procfs."""
+
+    def __init__(self, tmp: pathlib.Path, with_kmod=True):
+        self.root = tmp
+        self.sys = tmp / "sys"
+        self.proc = tmp / "proc"
+        self.dev = tmp / "dev"
+        self.data = tmp / "data"
+        self.mod = tmp / "mod"
+        self.cpu = self.sys / "devices/system/cpu"
+        self.cg = tmp / "cpuset"
+        self.cpuctl = tmp / "cpuctl"
+        for d in (self.sys, self.proc, self.dev, self.data, self.mod, self.cpu, self.cg, self.cpuctl):
+            d.mkdir(parents=True, exist_ok=True)
+
+        # Minimal CPU topology & cgroups so daemon starts cleanly
+        pol = self.cpu / "cpufreq/policy0"
+        pol.mkdir(parents=True, exist_ok=True)
+        write_text(pol / "cpuinfo_max_freq", "3628800\n")
+        write_text(pol / "cpuinfo_min_freq", "768000\n")
+        write_text(pol / "scaling_max_freq", "3628800\n")
+        write_text(pol / "scaling_min_freq", "768000\n")
+        write_text(pol / "scaling_cur_freq", "1800000\n")
+        write_text(pol / "scaling_governor", "walt\n")
+        write_text(pol / "scaling_available_frequencies", "768000 1800000 2800000 3628800\n")
+        write_text(pol / "related_cpus", "0 1\n")
+        write_text(self.sys / "class/backlight/panel0-backlight/brightness", "500\n")
+        for g in ("background", "system-background", "foreground", "top-app"):
+            (self.cg / g).mkdir(parents=True, exist_ok=True)
+            (self.cpuctl / g).mkdir(parents=True, exist_ok=True)
+            write_text(self.cg / g / "cpus", "0-1\n")
+            write_text(self.cg / g / "cgroup.procs", "")
+            write_text(self.cpuctl / g / "cpu.uclamp.max", "max\n")
+
+        # Real OnePlus 15 DT values (vbatt-ov=4600, fv=4530, ufcs_hw=4580, ufcs_third=4530, pps=4530)
+        dt = self.sys / "firmware/devicetree/base/soc"
+        write_u32_be(dt / "oplus,comm/oplus,batt_num", [2])
+        write_u32_be(dt / "oplus,comm/oplus_spec,vbatt-ov-thr-mv", [4600])
+        write_u32_be(dt / "oplus,comm/oplus_spec,fv-mv", [4520, 4530, 4500, 4130])
+        write_u32_be(dt / "oplus,ufcs_charge/oplus,ufcs_full_normal_sw_vbat", [4570])
+        write_u32_be(dt / "oplus,ufcs_charge/oplus,ufcs_full_normal_hw_vbat", [4580])
+        write_u32_be(dt / "oplus,ufcs_charge/oplus,ufcs_full_normal_sw_vbat_third", [4530])
+        write_u32_be(dt / "oplus,ufcs_charge/oplus,curr_max_ma", [10900])
+        write_u32_be(dt / "oplus,pps_charge/oplus,pps_full_normal_sw_vbat", [4530])
+        write_u32_be(dt / "oplus,pps_charge/oplus,curr_max_ma", [5000])
+
+        # Power supply nodes
+        ps = self.sys / "class/power_supply"
+        write_text(ps / "battery/capacity", "55\n")
+        write_text(ps / "battery/temp", "360\n")
+        write_text(ps / "battery/status", "Charging\n")
+        write_text(ps / "battery/voltage_now", "4200000\n")
+        write_text(ps / "battery/current_now", "-4500000\n")
+        write_text(ps / "usb/online", "1\n")
+
+        # Oplus votables (force_active intentionally 0444 just like real ColorOS 17!)
+        vot = self.proc / "oplus-votable"
+        for name in (
+            "UFCS_CURR", "PPS_CURR", "COOL_DOWN", "FV_MAX", "GAUGE_UPDATE",
+            "UFCS_DISABLE", "VOOC_DISABLE", "PPS_DISABLE", "CHG_DISABLE",
+            "VOOC_CURR", "WIRED_FCC", "WIRED_ICL", "PLC_FORCE_BUCK",
+        ):
+            write_text(vot / name / "force_active", "0\n", mode=0o444)
+            write_text(vot / name / "force_val", "0\n", mode=0o644)
+        write_text(vot / "UFCS_CURR/status", "UFCS_CURR: ADAPTER_IMAX_VOTER: en=1, v=10950\n")
+
+        # Oplus battery_log + common
+        ob = self.sys / "class/oplus_chg/battery"
+        oc = self.sys / "class/oplus_chg/common"
+        write_text(
+            ob / "battery_log_head",
+            "vbat_mv,ibat_ma,ui_soc,batt_soc,batt_temp,shell_temp,wired_online,charge_type,wired_vbus_mv,wired_ibus_ma\n",
+        )
+        write_text(ob / "mmi_charging_enable", "1\n")
+        write_text(oc / "adapter_power", "100000\n")
+        write_text(oc / "cpa_power", "100000\n")
+        write_text(oc / "plc", "status=2\n")
+        self.set_sample(vbat_mv=4200, ibat_ma=-4500, soc=55, temp01=360, online=1, chgtype=15, vbus_mv=9200)
+
+        # Optional fake cvchg.ko parameters
+        if with_kmod:
+            kp = self.sys / "module/cvchg/parameters"
+            write_text(kp / "full_hook", "N\n")
+            write_text(kp / "ladder_hook", "0\n")
+            write_text(kp / "ladder_vbat", "4545\n")
+            write_text(kp / "warm_hook", "0\n")
+            write_text(kp / "pdo_hook", "N\n")
+            write_text(kp / "puc_stat", "0 0 1 0 1 1096 0 0\n")
+            write_text(kp / "full_stat", "0 0 1\n")
+            write_text(kp / "warm_stat", "1 0 0 440 1 0 0 440 0 0 0\n")
+            write_text(kp / "pdo_stat", "1 620 24 500 9408 1 0 0 0\n")
+
+        # shell_back thermal zone
+        tz = self.sys / "class/thermal/thermal_zone66"
+        write_text(tz / "type", "shell_back\n")
+        write_text(tz / "temp", "36000\n")
+        write_text(tz / "emul_temp", "0\n")
+
+        # Default config (enable=1, cvchg_enable=0 initially)
+        write_text(self.data / "config.ini", "enable=1\nmode=daily\ncvchg_enable=0\ncvchg_thermal_target=450\n")
+        write_text(self.data / "games.conf", "")
+        write_text(self.data / "rules.conf", "")
+        write_text(self.data / "apps.conf", "")
+
+    def set_sample(self, vbat_mv=4200, ibat_ma=-4500, soc=55, temp01=360, online=1, chgtype=15, vbus_mv=9200):
+        write_text(
+            self.sys / "class/oplus_chg/battery/battery_log_content",
+            f"{vbat_mv},{ibat_ma},{soc},{soc},{temp01},{temp01},{online},{chgtype},{vbus_mv},3000\n",
+        )
+        write_text(self.sys / "class/power_supply/battery/capacity", f"{soc}\n")
+        write_text(self.sys / "class/power_supply/battery/temp", f"{temp01}\n")
+        write_text(self.sys / "class/power_supply/usb/online", f"{online}\n")
+
+    def env(self, port=0):
+        e = os.environ.copy()
+        e.update({
+            "FEATHER_DATA": str(self.data),
+            "FEATHER_MODDIR": str(self.mod),
+            "FEATHER_CPU_ROOT": str(self.cpu),
+            "FEATHER_CGROUP_ROOT": str(self.cg),
+            "FEATHER_CPUCTL_ROOT": str(self.cpuctl),
+            "FEATHER_SYS_ROOT": str(self.sys),
+            "FEATHER_PROC_ROOT": str(self.proc),
+            "FEATHER_DEV_ROOT": str(self.dev),
+            "FEATHER_HMBIRD_SYS": str(self.proc / "sys/hmbird_II"),
+            "FEATHER_HTTP_PORT": str(port or (20000 + (os.getpid() % 10000))),
+        })
+        return e
+
+
+class CvChgTests(unittest.TestCase):
+    def setUp(self):
+        self.bin = find_bin()
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="ft_cvchg_"))
+        self.fake = FakeOp15Env(self.tmp)
+        self.port = 24000 + (abs(hash(self._testMethodName)) % 5000)
+        self.env = self.fake.env(self.port)
+        self.proc = None
+
+    def tearDown(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def start_daemon(self):
+        self.proc = subprocess.Popen(
+            [self.bin, "run"],
+            env=self.env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        sock = self.fake.data / "control.sock"
+        for _ in range(50):
+            if sock.exists():
+                return
+            time.sleep(0.05)
+        self.fail("daemon did not bind control.sock")
+
+    def cli(self, *args) -> str:
+        out = subprocess.check_output([self.bin, *args], env=self.env, text=True, timeout=5)
+        return out
+
+    def kv(self, *args) -> dict:
+        out = {}
+        for line in self.cli(*args).splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip()
+        return out
+
+    def vot_active(self, name: str) -> str:
+        return read_text(self.fake.proc / "oplus-votable" / name / "force_active")
+
+    def vot_val(self, name: str) -> str:
+        return read_text(self.fake.proc / "oplus-votable" / name / "force_val")
+
+    def kparam(self, name: str) -> str:
+        return read_text(self.fake.sys / "module/cvchg/parameters" / name)
+
+    def test_01_default_off_zero_writes(self):
+        """With cvchg_enable=0 (default), daemon never touches votables or kmod hooks."""
+        self.start_daemon()
+        time.sleep(1.2)
+        st = self.kv("status")
+        self.assertEqual(st["cfg_cvchg_enable"], "0")
+        self.assertEqual(st["cvchg_phase"], "off")
+        self.assertEqual(self.vot_active("UFCS_CURR"), "0")
+        self.assertEqual(self.vot_active("COOL_DOWN"), "0")
+        self.assertEqual(self.kparam("warm_hook"), "0")
+        self.assertEqual(self.kparam("ladder_hook"), "0")
+        self.assertEqual(self.kparam("pdo_hook"), "N")
+
+    def test_02_op15_dt_calibration_and_ufcs_engage(self):
+        """Enabling cvchg auto-calibrates OP15 4530/4555mV limits, engages UFCS, sets hooks, and restores on disable."""
+        self.start_daemon()
+        self.cli("set", "cvchg_enable", "1")
+        time.sleep(0.3)
+        st = self.kv("status")
+        self.assertEqual(st["cvchg_engaged"], "1")
+        self.assertEqual(st["cvchg_phase"], "engaged")
+        self.assertEqual(st["cvchg_proto"], "UFCS")
+        # OnePlus 15 safe DT auto calibration (NOT OP13's 4560/4575!)
+        self.assertEqual(st["cvchg_setpoint_mv"], "4530")
+        self.assertEqual(st["cvchg_failsafe_mv"], "4550")
+        self.assertEqual(self.vot_active("UFCS_CURR"), "1")
+        self.assertEqual(self.vot_active("COOL_DOWN"), "1")
+        self.assertEqual(self.vot_active("FV_MAX"), "1")
+        self.assertEqual(self.vot_val("FV_MAX"), "4535")
+        # Verify 0444 original mode preserved on force_active
+        mode = stat.S_IMODE(os.stat(self.fake.proc / "oplus-votable/UFCS_CURR/force_active").st_mode)
+        self.assertEqual(mode, 0o444)
+        # Hooks synced properly (ladder_vbat=4545, ladder=1, warm=1, pdo=1, full=0)
+        self.assertEqual(self.kparam("ladder_vbat"), "4545")
+        self.assertEqual(self.kparam("ladder_hook"), "1")
+        self.assertEqual(self.kparam("warm_hook"), "1")
+        self.assertEqual(self.kparam("pdo_hook"), "1")
+        self.assertEqual(self.kparam("full_hook"), "N")
+
+        # Disable cvchg -> immediate atomic restore of ALL votables & hooks
+        self.cli("set", "cvchg_enable", "0")
+        time.sleep(0.3)
+        st2 = self.kv("status")
+        self.assertEqual(st2["cvchg_engaged"], "0")
+        self.assertEqual(st2["cvchg_phase"], "off")
+        self.assertEqual(self.vot_active("UFCS_CURR"), "0")
+        self.assertEqual(self.vot_active("COOL_DOWN"), "0")
+        self.assertEqual(self.vot_active("FV_MAX"), "0")
+        self.assertEqual(self.kparam("ladder_hook"), "0")
+        self.assertEqual(self.kparam("warm_hook"), "0")
+        self.assertEqual(self.kparam("pdo_hook"), "0")
+        self.assertEqual(self.kparam("ladder_vbat"), "4545")
+        jtxt = (self.fake.data / ".restore.journal").read_text(encoding="utf-8") if (self.fake.data / ".restore.journal").exists() else ""
+        self.assertNotIn("module/cvchg", jtxt)
+        self.assertNotIn("ladder_vbat", jtxt)
+        self.assertNotIn("oplus-votable", jtxt)
+
+    def test_03_svooc_bypass_and_plc_yield(self):
+        """SVOOC(14) is bypassed to stock; ColorOS PLC bypass (status=3) yields immediately."""
+        self.start_daemon()
+        self.cli("set", "cvchg_enable", "1")
+        time.sleep(0.2)
+        self.assertEqual(self.kv("status")["cvchg_engaged"], "1")
+
+        # Switch to ColorOS PLC bypass charging (status=3)
+        write_text(self.fake.sys / "class/oplus_chg/common/plc", "status=3\n")
+        self.cli("apply")
+        st = self.kv("status")
+        self.assertEqual(st["cvchg_phase"], "bypass")
+        self.assertEqual(st["cvchg_engaged"], "0")
+        self.assertEqual(self.vot_active("UFCS_CURR"), "0")
+        self.assertEqual(self.kparam("warm_hook"), "0")
+        self.assertEqual(self.kparam("ladder_hook"), "0")
+
+        # Exit PLC bypass (needs 2 debounce ticks)
+        write_text(self.fake.sys / "class/oplus_chg/common/plc", "status=2\n")
+        self.cli("apply")
+        self.cli("apply")
+        self.cli("apply")
+        self.assertEqual(self.kv("status")["cvchg_engaged"], "1")
+
+        # Switch protocol to SVOOC(14) -> immediate release to stock
+        self.fake.set_sample(vbat_mv=4200, ibat_ma=-8000, soc=55, temp01=380, online=1, chgtype=14, vbus_mv=10000)
+        self.cli("apply")
+        st_sv = self.kv("status")
+        self.assertEqual(st_sv["cvchg_engaged"], "0")
+        self.assertEqual(st_sv["cvchg_proto"], "SVOOC")
+        self.assertEqual(self.vot_active("UFCS_CURR"), "0")
+        self.assertEqual(self.kparam("warm_hook"), "0")
+
+    def test_04_high_temp_50c_handover_and_hysteresis(self):
+        """At >=50.0C, all forces & hooks are released; stays held at 49.0C; resumes at <=48.0C."""
+        self.start_daemon()
+        self.cli("set", "cvchg_enable", "1")
+        self.assertEqual(self.kv("status")["cvchg_engaged"], "1")
+
+        # Hit 50.0C -> immediate handover to OEM
+        self.fake.set_sample(vbat_mv=4250, ibat_ma=-4000, soc=60, temp01=500, online=1, chgtype=15, vbus_mv=9200)
+        self.cli("apply")
+        st_ht = self.kv("status")
+        self.assertEqual(st_ht["cvchg_phase"], "high_temp")
+        self.assertEqual(st_ht["cvchg_engaged"], "0")
+        self.assertEqual(self.vot_active("UFCS_CURR"), "0")
+        self.assertEqual(self.vot_active("COOL_DOWN"), "0")
+        self.assertEqual(self.kparam("warm_hook"), "0")
+        self.assertEqual(self.kparam("ladder_hook"), "0")
+
+        # 49.0C -> still held (hysteresis <= 48.0C)
+        self.fake.set_sample(vbat_mv=4250, ibat_ma=-4000, soc=60, temp01=490, online=1, chgtype=15, vbus_mv=9200)
+        self.cli("apply")
+        self.assertEqual(self.kv("status")["cvchg_phase"], "high_temp")
+
+        # 48.0C -> resumes cleanly
+        self.fake.set_sample(vbat_mv=4250, ibat_ma=-4000, soc=60, temp01=480, online=1, chgtype=15, vbus_mv=9200)
+        self.cli("apply")
+        self.assertEqual(self.kv("status")["cvchg_engaged"], "1")
+
+    def test_05_failsafe_instant_latch_and_recover(self):
+        """Extreme overvoltage (>=4580mV on OP15) latches CHG_DISABLE=1 immediately and recovers <4200mV."""
+        self.start_daemon()
+        self.cli("set", "cvchg_enable", "1")
+        self.assertEqual(self.kv("status")["cvchg_engaged"], "1")
+
+        # Spike to 4580mV (>= instant_fs=4575, still 20mV below 4600 HW OV!)
+        self.fake.set_sample(vbat_mv=4580, ibat_ma=-2000, soc=92, temp01=390, online=1, chgtype=15, vbus_mv=9200)
+        self.cli("apply")
+        st_fs = self.kv("status")
+        self.assertEqual(st_fs["cvchg_phase"], "failsafe")
+        self.assertEqual(self.vot_active("CHG_DISABLE"), "1")
+        self.assertEqual(self.vot_val("CHG_DISABLE"), "1")
+        # P0 #3: FAILSAFE latch MUST release UFCS_CURR / COOL_DOWN / FV_MAX forces!
+        self.assertEqual(self.vot_active("UFCS_CURR"), "0")
+        self.assertEqual(self.vot_active("COOL_DOWN"), "0")
+        self.assertEqual(self.vot_active("FV_MAX"), "0")
+        self.assertEqual(self.kparam("ladder_hook"), "0")
+        self.assertEqual(self.kparam("warm_hook"), "0")
+
+        # Still 4300mV -> remains latched
+        self.fake.set_sample(vbat_mv=4300, ibat_ma=0, soc=92, temp01=380, online=1, chgtype=15, vbus_mv=5000)
+        self.cli("apply")
+        self.assertEqual(self.kv("status")["cvchg_phase"], "failsafe")
+        self.assertEqual(self.vot_active("CHG_DISABLE"), "1")
+
+        # Drops below 4200mV -> releases CHG_DISABLE
+        self.fake.set_sample(vbat_mv=4180, ibat_ma=0, soc=90, temp01=370, online=1, chgtype=15, vbus_mv=9200)
+        self.cli("apply")
+        self.assertEqual(self.vot_active("CHG_DISABLE"), "0")
+
+    def test_06_sigkill_journal_recovery_restores_0444_votables(self):
+        """Even after SIGKILL, `feather journal-restore` clears 0444 force_active and hooks cleanly."""
+        self.start_daemon()
+        self.cli("set", "cvchg_enable", "1")
+        self.assertEqual(self.vot_active("UFCS_CURR"), "1")
+        self.assertEqual(self.kparam("ladder_hook"), "1")
+
+        # Abrupt SIGKILL (simulating crash / OOM kill)
+        self.proc.kill()
+        self.proc.wait()
+
+        # Run crash-recovery journal replay
+        out = self.cli("journal-restore")
+        self.assertIn("restored=", out)
+        self.assertEqual(self.vot_active("UFCS_CURR"), "0")
+        self.assertEqual(self.vot_val("UFCS_CURR"), "0")
+        self.assertEqual(self.vot_active("COOL_DOWN"), "0")
+        self.assertEqual(self.vot_active("FV_MAX"), "0")
+        self.assertEqual(self.kparam("ladder_hook"), "0")
+        self.assertEqual(self.kparam("warm_hook"), "0")
+        self.assertEqual(self.kparam("pdo_hook"), "0")
+        self.assertEqual(self.kparam("ladder_vbat"), "4545")
+        jtxt = (self.fake.data / ".restore.journal").read_text(encoding="utf-8") if (self.fake.data / ".restore.journal").exists() else ""
+        self.assertNotIn("module/cvchg", jtxt)
+        self.assertNotIn("ladder_vbat", jtxt)
+        self.assertNotIn("oplus-votable", jtxt)
+
+    def test_07_pps_pure_userspace_fallback_clamps_4480(self):
+        """Without cvchg.ko, PPS setpoint is safely clamped to <=4480mV to avoid OEM 4500mV curve exit."""
+        shutil.rmtree(self.fake.sys / "module/cvchg")
+        self.fake.set_sample(vbat_mv=4150, ibat_ma=-3000, soc=50, temp01=360, online=1, chgtype=8, vbus_mv=8800)
+        self.start_daemon()
+        self.cli("set", "cvchg_enable", "1")
+        st = self.kv("status")
+        self.assertEqual(st["cvchg_engaged"], "1")
+        self.assertEqual(st["cvchg_proto"], "PPS")
+        self.assertEqual(st["cvchg_kmod"], "0")
+        self.assertEqual(st["cvchg_setpoint_mv"], "4480")
+        self.assertEqual(self.vot_active("PPS_CURR"), "1")
+
+    def test_08_thermal_pi_derating_reduces_ceiling(self):
+        """Battery temp above thermal target (45.0C) drives velocity-PI ceiling down cleanly."""
+        self.start_daemon()
+        self.cli("set", "cvchg_enable", "1")
+        st0 = self.kv("status")
+        ceil0 = int(st0["cvchg_ceiling_ma"])
+        self.assertGreater(ceil0, 5000)
+
+        # Simulate sustained temperature above target (47.0C = 470, err=+20 -> >=1.5C over target -> <= -80mA/s)
+        self.fake.set_sample(vbat_mv=4250, ibat_ma=-6000, soc=60, temp01=470, online=1, chgtype=15, vbus_mv=9200)
+        time.sleep(2.3)
+        st1 = self.kv("status")
+        ceil1 = int(st1["cvchg_ceiling_ma"])
+        self.assertLess(ceil1, ceil0, f"expected ceiling to drop under 47.0C: before={ceil0} after={ceil1}")
+        self.assertGreaterEqual(ceil1, 910)
+
+    def test_09_all_protocols_disabled_fail_closed(self):
+        """Disabling UFCS+VOOC+PPS simultaneously fails closed by keeping PPS_DISABLE=0."""
+        self.start_daemon()
+        self.cli("set", "cvchg_ufcs_enable", "0")
+        self.cli("set", "cvchg_vooc_enable", "0")
+        self.cli("set", "cvchg_pps_enable", "0")
+        self.cli("set", "cvchg_enable", "1")
+        self.assertEqual(self.vot_active("UFCS_DISABLE"), "1")
+        self.assertEqual(self.vot_active("VOOC_DISABLE"), "1")
+        self.assertEqual(self.vot_active("PPS_DISABLE"), "0")
+
+    def test_10_legacy_charge_ctrl_defers_while_cvchg_engaged(self):
+        """When cvchg is engaged, legacy charge_ctrl does not fight over charging control."""
+        self.start_daemon()
+        self.cli("set", "charge_ctrl", "1")
+        self.cli("set", "cvchg_enable", "1")
+        time.sleep(0.3)
+        st = self.kv("status")
+        self.assertEqual(st["cvchg_engaged"], "1")
+        self.assertEqual(st["chg_last_pct"], "-1")
+
+    def test_11_pd_bypass_no_hooks_and_unplug_cleans_artifacts(self):
+        """PD(6) does not activate warm_hook or shell_inject; unplug clears protocol disables and hooks."""
+        self.start_daemon()
+        self.cli("set", "cvchg_vooc_enable", "0")
+        self.cli("set", "cvchg_shell_inject", "1")
+        # Plug in PD(6) charger
+        self.fake.set_sample(vbat_mv=4100, ibat_ma=-2000, soc=50, temp01=360, online=1, chgtype=6, vbus_mv=9000)
+        self.cli("set", "cvchg_enable", "1")
+        st = self.kv("status")
+        self.assertEqual(st["cvchg_engaged"], "0")
+        self.assertEqual(self.kparam("warm_hook"), "0")
+        self.assertEqual(read_text(self.fake.sys / "class/thermal/thermal_zone66/emul_temp"), "0")
+        self.assertEqual(self.vot_active("VOOC_DISABLE"), "1")
+
+        # Unplug from non-engaged PD state -> MUST clear VOOC_DISABLE too!
+        self.fake.set_sample(vbat_mv=4100, ibat_ma=0, soc=50, temp01=360, online=0, chgtype=0, vbus_mv=0)
+        self.cli("apply")
+        self.assertEqual(self.kv("status")["cvchg_phase"], "unplugged")
+        self.assertEqual(self.vot_active("VOOC_DISABLE"), "0")
+        self.assertEqual(self.kparam("warm_hook"), "0")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
