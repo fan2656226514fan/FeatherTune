@@ -2,17 +2,17 @@
 
 # 羽量调校 · FeatherTune
 
-**面向 Snapdragon SM8850（一加 15 等）的事件驱动场景调度与功耗调校模块**
+**面向 Snapdragon SM8850（一加 15 等）的事件驱动场景调度、功耗调校与多协议恒压控充模块**
 
-Zero-dependency Rust Daemon · Event-Driven (`poll` + `inotify` + `evdev`) · Fail-Closed Restore Journal · MIUIX WebUI
+Zero-dependency Rust Daemon · Event-Driven (`poll` + `inotify` + `evdev`) · Multi-Protocol CV & Velocity-PI Thermal Loop · Reversible `cvchg.ko` · Fail-Closed Restore Journal · MIUIX WebUI
 
 [![Version](https://img.shields.io/badge/version-v2.1.1-2563eb.svg)](CHANGELOG.md)
 [![Language](https://img.shields.io/badge/Rust-0_external_crates-dea584.svg)](Cargo.toml)
 [![Target](https://img.shields.io/badge/target-AArch64_static--pie-10b981.svg)](tools/build_arm64.sh)
 [![Android](https://img.shields.io/badge/Android-15--17_(SDK_35--37)-3ddc84.svg)](docs/USAGE.md)
-[![License](https://img.shields.io/badge/license-GPL--3.0-6366f1.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-GPL--3.0_%7C_kmod_GPL--2.0-6366f1.svg)](LICENSE)
 
-[核心理念](#核心理念) · [架构一览](#架构一览) · [调度策略](#调度策略) · [多协议恒压控充](#多协议恒压充电与温控闭环一加-15--13) · [v2.0 演进对比](#v1x--v20-核心重构对比) · [安全与稳定](#安全与稳定边界) · [安装与使用](#安装与使用) · [构建与验证](#构建与验证) · [文档索引](#文档索引)
+[核心理念](#核心理念) · [架构一览](#架构一览) · [调度策略](#调度策略) · [多协议恒压控充](#多协议恒压充电与温控闭环一加-15--13) · [v2.x 演进对比](#v1x--v2x-核心重构对比) · [安全与稳定](#安全与稳定边界) · [安装与使用](#安装与使用) · [构建与验证](#构建与验证) · [文档索引](#文档索引)
 
 </div>
 
@@ -23,7 +23,7 @@ Zero-dependency Rust Daemon · Event-Driven (`poll` + `inotify` + `evdev`) · Fa
 
 ## 核心理念
 
-FeatherTune v2.0 不依赖「玄学参数」或激进篡改系统机制，所有落地策略均以 **OnePlus SM8850 开源内核（WALT + `hmbird_II` / `sched_ext`）源码** 与主流调度项目的可行性分析为依据：
+FeatherTune v2.x 不依赖「玄学参数」或激进篡改系统机制，所有落地策略均以 **OnePlus SM8850 开源内核（WALT + `hmbird_II` / `sched_ext`）与实机 ColorOS 17（GKI 6.12）只读分析** 为依据：
 
 - **日常交互优先，空闲只裁顶端**：手指在屏幕上或应用切换启动窗口（3s）内完全放开上限，保持与原厂一致的流畅度；仅在空闲期裁掉频率表顶端能效最差的高频段，并适度收紧非 `top-app` cgroup 的 `cpu.uclamp.max`。
 - **游戏不与风驰（`hmbird_II`）对抗**：默认 `game_mode=official` 进入游戏后彻底释放模块施加的全部频率上限、地板、`uclamp` 与 `boost` 修改，将选频与任务放置完整交还系统风驰框架，避免两套调度逻辑互相拉扯导致掉帧和升温。
@@ -45,6 +45,7 @@ flowchart LR
     subgraph Daemon["feather (Rust 静态 ELF · 0 外部依赖 · 钉低容量双核 · 50ms timer slack)"]
         FG["前台识别<br/>cgroup + oom_score_adj<br/>(游戏内禁用 dumpsys)"]
         POL["策略引擎<br/>场景判定 + 迟滞状态机<br/>交互窗口 / 启动窗口"]
+        CV["多协议控充引擎 (cvchg.rs)<br/>UFCS/PPS 恒压 PID + 速度型 PI 温控<br/>设备树电芯标定 / 旁路让渡"]
         JRN["Fail-Closed 还原日志<br/>.restore.journal (boot_id)"]
     end
 
@@ -52,13 +53,15 @@ flowchart LR
         K1["cpufreq freq_qos<br/>scaling_max/min_freq<br/>(释放写 cpuinfo_max/min)"]
         K2["cgroup v1/v2<br/>cpu.uclamp.max<br/>(百分比 / 0..1024 自动适配)"]
         K3["hmbird_II (默认不动)<br/>仅 light / aggressive 实验项"]
-        K4["可选限流 (默认关闭)<br/>charge_ctrl 只降不升"]
+        K4["oplus-votable / cvchg.ko (可逆)<br/>UFCS/PPS 闭环 · 4 钩子默认全 0<br/>兼容限流 charge_ctrl"]
     end
 
     E1 --> POL
     E2 --> FG --> POL
     E3 --> POL
+    E3 --> CV
     POL --> JRN
+    CV --> JRN
     JRN --> K1
     JRN --> K2
     JRN --> K3
@@ -100,17 +103,18 @@ flowchart LR
 
 ---
 
-## v1.x → v2.0 核心重构对比
+## v1.x → v2.x 核心重构对比
 
-| 维度 | v1.x 旧实现 | v2.0 重构实现 |
+| 维度 | v1.x 旧实现 | v2.x 重构实现 |
 | --- | --- | --- |
-| **代码架构** | 单文件 `rust/cpu.rs` + 遗留 C / Shell 后端 | 16 个模块化 Rust 文件，零外部 crate，静态 PIE ELF |
+| **代码架构** | 单文件 `rust/cpu.rs` + 遗留 C / Shell 后端 | 18 个模块化 Rust 源码（0 外部 crate，静态 PIE ELF）+ 独立 GPL-2.0 `kmod/cvchg.c` |
 | **频率释放语义** | 依赖 `scaling_max_freq` 读回值判归属，温控降频后永久漏释放 | 直接写回 `cpuinfo_max_freq` / `cpuinfo_min_freq`，兼容 `freq_qos` 聚合语义 |
 | **前台与交互感知** | 每 10 秒 `dumpsys window` + 每秒扫 `/proc`，高开销且有锁竞争 | `inotify` 监听 `top-app/cgroup.procs` + `oom_score_adj` + `evdev` 触控/电源键 |
 | **日常功耗与流畅度** | 固定上限 + 默认关闭厂商输入加速（首帧响应变差） | 触控/启动放开上限 + 空闲裁顶；默认保留厂商输入加速（`kill_boost=0`） |
-| **崩溃恢复** | 仅内存快照，守护进程被杀后把改过的值误当成原值 | 持久化 `.restore.journal`（绑定 `boot_id`），重启/崩溃/卸载自动回放 |
+| **快充与温控** | 伪造电池温度「充电加速」（绕过温保，高风险） | 移除温度伪装；v2.1 新增 `op13-cvchg` 移植的 UFCS/PPS 恒压 PID + 速度型 PI 温控闭环（DT 自适应、50℃ 强制归还、可逆 `cvchg.ko`） |
+| **崩溃恢复** | 仅内存快照，守护进程被杀后把改过的值误当成原值 | 持久化 `.restore.journal`（绑定 `boot_id`，支持 `0444` procfs 还原），重启/崩溃/卸载自动回放 |
 | **安全性** | APK 图标抠图经 shell 拼接；WebUI 存在 `innerHTML` XSS；`/status` 无鉴权 | 全部外部命令 `fork+execvp` 参数数组；WebUI 零 `innerHTML` + CSP；全接口 Token 鉴权 + 250ms HTTP 防慢连接阻塞 |
-| **无效/危险项清理** | 包含伪造温度「充电加速」、SCX 下无效的 `game_bg_cpus`、`target_loads`、`cpus_reserved` | 全部移除；旧版配置升级时自动备份（`config.ini.v1.bak`）并迁移 |
+| **无效/危险项清理** | 包含 SCX 下无效的 `game_bg_cpus`、`target_loads`、`cpus_reserved` | 全部移除；旧版配置升级时自动无损迁移并备份（`config.ini.v1.bak`） |
 
 ---
 
@@ -123,7 +127,7 @@ flowchart LR
 4. **WebUI 防注入**：全部列表与规则渲染改用 `document.createElement` + `textContent`，彻底杜绝恶意 `appLabel` 借 `window.ksu.exec` 提权执行命令。
 
 ### 刻意不做的事
-- **不改调速器（governor）与温控（thermal）**：绝不关闭或抬高温控墙，绝不卸载内核模块。
+- **不改调速器（governor）与系统温控（thermal）**：绝不关闭或抬高系统温控墙，绝不卸载或篡改系统/厂商内核模块（仅在启用时动态管理自身可逆辅助模块 `cvchg.ko`，停用或退出即自动归零并卸载）。
 - **不写 WALT 全局阈值**：不盲改 `sched_upmigrate` / `sched_downmigrate` / `hispeed_*`，不快照瞬态 `sched_boost`。
 - **不做伪造电池温度的「充电加速」**：旧版电池温度欺骗已移除；v2.1 新增的 `cvchg`（默认 `0` 关闭）通过 `oplus-votable` 恒压 PID + 速度型 PI 温控闭环控流，保留 `>=50.0℃` 交还原厂与 51℃ 原厂过温强杀，支持 `SVOOC` / `PD` / ColorOS 旁路充电自动让渡，并按设备树电芯 OV 自动推导安全电压红线（详述见 [docs/CVCHG_OP15.md](docs/CVCHG_OP15.md)）。
 - **不做 SCX 下无效的多核绑核**：`hmbird_II` 源码确认多核亲和会被扩回全核；日常与默认游戏档不强制绑核。
@@ -167,7 +171,7 @@ su -c "sh $CTL restore"                # 立刻停手、还原全部节点修改
 ### 目录结构
 ```text
 FeatherTune/
-├── rust/                # 17 个模块化 Rust 源码（零外部 crate）
+├── rust/                # 18 个模块化 Rust 源码（零外部 crate）
 │   ├── main.rs          # 单线程 poll 事件循环与 CLI 入口
 │   ├── policy.rs        # 场景状态机、迟滞与交互窗口
 │   ├── freq.rs          # cpufreq 上限/地板与 freq_qos 语义处理
@@ -177,25 +181,28 @@ FeatherTune/
 │   ├── hmbird.rs        # 风驰 hmbird_II 探测与实验钩子
 │   ├── tune.rs          # cgroup uclamp.max / 静态 boost / I/O
 │   ├── journal.rs       # boot_id 绑定的 fail-closed 还原日志（支持 0444 procfs）
-│   ├── cvchg.rs         # UFCS/PPS 恒压 PID + 速度型 PI 温控闭环（DT 自动标定）
-│   ├── charge.rs        # 电池遥测与兼容降流保护（默认关闭）
+│   ├── cvchg.rs         # UFCS/PPS 恒压 PID + 速度型 PI 温控闭环（DT 自动标定 & cvchg.ko 生命周期）
+│   ├── charge.rs        # 电池遥测归一化与兼容降流保护（默认关闭）
 │   ├── net.rs           # 0600 UNIX socket + 令牌认证回环 HTTP
 │   ├── icon.rs          # 参数数组 + 异步子进程 APK 图标提取
 │   └── cfg.rs / cmd.rs / topo.rs / state.rs / util.rs
-├── kmod/                # 独立 GPL-2.0 可逆内核辅助模块 cvchg.c 与 6.12 符号 CRC 表
-├── module/              # 可刷入模块文件（service/customize/uninstall/action/webroot/etc）
-├── tests/               # 假 Android 树 + 端到端 / 策略回归 / WebUI 桥 / 打包测试
-├── tools/               # ARM64 交叉编译、build-info 校验与全量发布验证脚本
-├── docs/                # 重构设计、代码审计、验证记录与使用/构建文档
-└── build.py             # LF 归一化、ELF 校验、Unix 权限打包与源码归档
+├── kmod/                # 独立 GPL-2.0 可逆内核辅助模块 cvchg.c 与 ColorOS 17 6.12 符号 CRC 表
+├── module/              # 可刷入模块文件（service/customize/uninstall/action/webroot/etc/bin）
+├── tests/               # 假 Android 树 + 端到端 / 策略 / 控充(12 项) / WebUI 桥 / 打包回归测试
+├── tools/               # ARM64 交叉编译、cvchg.ko 构建与 5 项离线门禁校验、全量发布验证脚本
+├── docs/                # 重构设计、控充移植、代码审计、验证记录与使用/构建文档
+└── build.py             # LF 归一化、ELF/.ko 校验、Unix 权限打包与源码归档
 ```
 
 ### 一键验证与打包（Linux / WSL）
 需要 `rustc`（含 `aarch64-unknown-linux-gnu` target）、`aarch64-linux-gnu-gcc`、`qemu-aarch64-static`、`python3`、`node`：
 
 ```bash
-# 全量验证（clippy/check + x86 回归 + 编译静态 ARM64 + qemu-aarch64 回归 + 哈希校验）
+# 全量验证（check + x86 104 项回归 + 编译静态 ARM64 + qemu-aarch64 73 项回归 + cvchg.ko 5 项门禁 + 哈希校验）
 bash tools/validate_release.sh
+
+# 单独校验 cvchg.ko（vermagic / this_module 0x640 / 双 MODVERSIONS CRC / 严格 kCFI / PAC+BTI）
+python3 tools/verify_ko.py module/bin/cvchg.ko kmod/op15_6.12.symvers
 
 # 打包模块 ZIP、SHA-256 校验与 GPL 对应源码包（输出至 dist/）
 python3 build.py
@@ -226,4 +233,4 @@ python3 build.py
 
 ## 许可协议
 
-本项目采用 **[GPL-3.0](LICENSE)** 开源协议；发布二进制时同步提供对应源码归档（`FeatherTune_<version>_source.zip`）。
+本项目用户态守护进程、脚本与 WebUI 采用 **[GPL-3.0](LICENSE)** 开源协议；独立内核辅助模块 [`kmod/cvchg.c`](kmod/cvchg.c) 源自 [`aapplle/op13-cvchg`](https://github.com/aapplle/op13-cvchg) 并遵循 **GPL-2.0** 协议（与 Linux 内核一致）。发布二进制时同步提供对应完整源码归档（`FeatherTune_<version>_source.zip`）。
