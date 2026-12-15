@@ -379,11 +379,20 @@ pub fn pkg_ok(pkg: &str) -> bool {
 
 /// 运行命令（参数数组，不经 shell），返回 (stdout, 退出码)。超时整组 SIGKILL。
 pub fn run_argv(argv: &[&str], timeout_ms: u64, max_out: usize) -> Option<(String, i32)> {
-    run_argv_bytes(argv, timeout_ms, max_out).map(|(b, c)| (String::from_utf8_lossy(&b).to_string(), c))
+    run_argv_impl(argv, timeout_ms, max_out, false).map(|(b, c)| (String::from_utf8_lossy(&b).to_string(), c))
+}
+
+/// 运行命令并将 stderr 合并到 stdout（用于捕获 insmod/rmmod 等系统工具真实报错）。
+pub fn run_argv_merged(argv: &[&str], timeout_ms: u64, max_out: usize) -> Option<(String, i32)> {
+    run_argv_impl(argv, timeout_ms, max_out, true).map(|(b, c)| (String::from_utf8_lossy(&b).to_string(), c))
 }
 
 /// 同上，输出保持原始字节（用于图片等二进制数据）
 pub fn run_argv_bytes(argv: &[&str], timeout_ms: u64, max_out: usize) -> Option<(Vec<u8>, i32)> {
+    run_argv_impl(argv, timeout_ms, max_out, false)
+}
+
+fn run_argv_impl(argv: &[&str], timeout_ms: u64, max_out: usize, merge_stderr: bool) -> Option<(Vec<u8>, i32)> {
     if argv.is_empty() {
         return None;
     }
@@ -415,7 +424,7 @@ pub fn run_argv_bytes(argv: &[&str], timeout_ms: u64, max_out: usize) -> Option<
             sched_setaffinity(0, all.len(), all.as_ptr());
             dup2(dn, 0);
             dup2(fds[1], 1);
-            dup2(dn, 2);
+            dup2(if merge_stderr { fds[1] } else { dn }, 2);
             execvp(ptrs[0], ptrs.as_ptr());
             execv(fallback.as_ptr(), ptrs.as_ptr());
             _exit(127);

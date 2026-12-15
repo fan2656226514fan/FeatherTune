@@ -1,6 +1,6 @@
 # 一加 15（ColorOS 17 / GKI 6.12）多协议恒压充电与速度型 PI 温控闭环移植说明
 
-> 本文档记录 FeatherTune v2.1.0 移植并整合 [`aapplle/op13-cvchg`](https://github.com/aapplle/op13-cvchg) 的核心设计与一加 15（`PLK110` / SM8850 / ColorOS 17 / Linux `6.12.69-android16-6`）实机只读逆向与内核 ABI 校验结论。
+> 本文档记录 FeatherTune v2.1.x（最新 `v2.1.1`）移植并整合 [`aapplle/op13-cvchg`](https://github.com/aapplle/op13-cvchg) 的核心设计与一加 15（`PLK110` / SM8850 / ColorOS 17 / Linux `6.12.69-android16-6`）实机只读逆向与内核 ABI 校验结论。
 
 ---
 
@@ -86,10 +86,12 @@ FeatherTune v2.1.0 在 `rust/cvchg.rs` 中默认 `cvchg_setpoint=0`（设备树�
      - `warm_pps`: `normal_range nh=0x81c def=0x7c8 delta=0x54` + `pps_ac nh=0x81c def=0x7c8`
      - `pdo`: `pdo kprobe @ ... (+0x26c, ready=x24+0x1f4 online=x19+0x24c0 exit=507)`
    - 卸载日志：`cvchg: unloaded (full=0/0 puc=0/0 warm=0/0 pdo=0/0)`。
-2. **`module/bin/feather` 只读 `charge` / `power` 验证**（`enable=0` / `cvchg_enable=0`）：
-   - `nodes_ok=1`（全部 9 条 `oplus-votable` 与 `battery_log_head`/`content` 识别正常）；
-   - `dt ov=4600mV fv=4530mV ufcs_hw=4580mV auto_sp=4530mV pps_sp=4520mV fs_cap=4555mV ufcs_max=10900mA`；
-   - `plc=0(2)`（ColorOS 旁路充电状态读取正常）。
+2. **`module/bin/feather`（`v2.1.1`）隔离守护进程实机验证**（SELinux Enforcing、`u:r:ksu:s0`，`FEATHER_CPU_ROOT`/`FEATHER_DATA` 隔离，`enable=1` / `cvchg_enable=0` / `cvchg_kmod_enable=1`）：
+   - 启动即自动预加载 `cvchg.ko`：`cvchg_kmod=1`、`cvchg_nodes_ok=1`、`cvchg_kmod_err=`（空）、`cvchg_hooks=0000`、`lsmod` 显示 `cvchg 53248 0`；
+   - `chg_mv=4267`、`chg_ma=-183`、`cells=2`（修复 `v2.1.0` 中 µV 未换算 mV 导致 WebUI 显示 `4209.00V×2S` 的问题）；
+   - 热切换 `set cvchg_kmod_enable 0` 即刻 `rmmod cvchg`（`cvchg_kmod=0`、`lsmod` 为空），再切换 `set cvchg_kmod_enable 1` 即刻重新加载（7/7 kprobe 全命中）；
+   - `stop` 退出自动执行 `cvchg_shutdown()` 卸载 `cvchg.ko`，三次加载/卸载循环 `dmesg` 零内核告警，设备零残留；
+   - `dt ov=4600mV fv=4530mV ufcs_hw=4580mV auto_sp=4530mV pps_sp=4520mV fs_cap=4555mV ufcs_max=10900mA`，`plc=0(2)`。
    - 注：尚未进行插接高功率 UFCS/PPS 充电器的实机长周期满充温升曲线测试，开启后建议结合 `ctl.sh charge` 与 `ctl.sh log` 观察。
 
 ---

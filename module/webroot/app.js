@@ -368,10 +368,21 @@ function render() {
     if (cvSlider && document.activeElement !== cvSlider) cvSlider.value = thTgt;
     if ($('#cvThVal')) $('#cvThVal').textContent = (thTgt / 10).toFixed(1) + '℃';
     const kmodOn = state.cvchg_kmod === '1';
+    const kmodEn = state.cfg_cvchg_kmod_enable === '1';
+    const nodesOk = state.cvchg_nodes_ok !== '0';
+    const kmodErr = (state.cvchg_kmod_err || '').trim();
     if ($('#cvKmodSub')) {
-      $('#cvKmodSub').textContent = kmodOn
-        ? `cvchg.ko 已就绪 · 钩子 ${state.cvchg_hooks || '0000'} (阶/满/温/PDO)`
-        : 'cvchg.ko 未加载（启用后将按需加载或退纯用户态）';
+      if (kmodOn) {
+        $('#cvKmodSub').textContent = `cvchg.ko 已就绪 · 钩子 ${state.cvchg_hooks || '0000'} (阶/满/温/PDO)${en ? '' : ' · 闭环未开，钩子待命'}`;
+      } else if (!kmodEn) {
+        $('#cvKmodSub').textContent = '内核协同已关闭（纯用户态模式，PPS 上限 ≤4480mV）';
+      } else if (!nodesOk) {
+        $('#cvKmodSub').textContent = '当前固件缺少一加充电节点，未加载';
+      } else if (kmodErr) {
+        $('#cvKmodSub').textContent = `cvchg.ko 加载失败（已退纯用户态）：${kmodErr}`;
+      } else {
+        $('#cvKmodSub').textContent = 'cvchg.ko 未加载（等待探测或已退纯用户态）';
+      }
     }
     const subParts = [];
     if (!en) {
@@ -420,8 +431,10 @@ function render() {
     const watt = parseInt(state.chg_w || '0', 10);
     const peak = parseInt(state.chg_peak || '0', 10);
     const cells = Math.max(1, parseInt(state.cells || '1', 10) || 1);
-    const mv = parseInt(state.chg_mv || '0', 10);
-    const ma = Math.abs(parseInt(state.chg_ma || '0', 10));
+    const mvRaw = parseInt(state.chg_mv || '0', 10);
+    const mv = mvRaw > 20000 ? mvRaw / 1000 : mvRaw;
+    const maRaw = Math.abs(parseInt(state.chg_ma || '0', 10));
+    const ma = maRaw > 20000 ? maRaw / 1000 : maRaw;
     const stStr = (state.chg_status || '').trim();
     // 优先用 daemon 写的 charging 布尔；老版本 state 没有这个键时退回状态字符串
     const charging = state.charging === undefined

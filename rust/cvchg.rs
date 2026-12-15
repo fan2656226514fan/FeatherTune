@@ -199,8 +199,12 @@ pub struct CvChgState {
     pub vooc_temp_disabled: bool,
 
     // 内核辅助模块 & 壳温注入 & 周期自检
-    pub kmod_tried: bool,
+    pub kmod_attempts: u8,
+    pub kmod_next_try_ms: u64,
+    pub kmod_last_err: String,
     pub kmod_loaded: bool,
+    pub last_kmod_en: i32,
+    pub last_cv_en: i32,
     pub full_hook_on: bool,
     pub ladder_hook_on: bool,
     pub warm_hook_on: bool,
@@ -379,13 +383,18 @@ fn clear_kernel_hooks() {
     for param in ["full_hook", "ladder_hook", "warm_hook", "pdo_hook"] {
         let p = format!("{}/{}", kmod_param_dir(), param);
         if exists(&p) {
-            let _ = write_node_chmod(&p, "0", false);
+            let cur = rdline(&p).unwrap_or_default();
+            if !matches!(cur.as_str(), "0" | "N" | "n" | "") {
+                let _ = write_node_chmod(&p, "0", false);
+            }
             journal::restore_where(|x| x == p);
         }
     }
     let lv = format!("{}/ladder_vbat", kmod_param_dir());
     if exists(&lv) {
-        let _ = write_node_chmod(&lv, "4545", false);
+        if rdline(&lv).as_deref() != Some("4545") {
+            let _ = write_node_chmod(&lv, "4545", false);
+        }
         journal::restore_where(|x| x == lv);
     }
     let cv = &mut st().cv;
@@ -538,10 +547,17 @@ fn check_nodes() -> bool {
         });
     st().cv.nodes_ok = ok;
     if !ok {
-        logmsg("cvchg: 缺少 oplus-votable 或 battery_log 节点，当前固件不支持闭环控充");
+        if st().c.cvchg_enable != 0 {
+            logmsg("cvchg: 缺少 oplus-votable 或 battery_log 节点，当前固件不支持闭环控充");
+        } else {
+            logv("cvchg: 缺少 oplus-votable 或 battery_log 节点，跳过内核辅助预加载");
+        }
     }
     ok
 }
+
+const KMOD_MAX_RETRIES: u8 = 3;
+const KMOD_RETRY_BACKOFF_MS: u64 = 30_000;
 
 fn kmod_available() -> bool {
     exists(&format!("{}/full_hook", kmod_param_dir()))
@@ -550,30 +566,172 @@ fn kmod_available() -> bool {
         || exists(&format!("{}/pdo_hook", kmod_param_dir()))
 }
 
-fn ensure_kmod_loaded() {
-    if st().c.cvchg_kmod_enable == 0 {
+fn find_kmod_tool(name: &str) -> &'static str {
+    match name {
+        "insmod" => {
+            for p in ["/system/bin/insmod", "/vendor/bin/insmod"] {
+                if exists(p) {
+                    return p;
+                }
+            }
+            "insmod"
+        }
+        "rmmod" => {
+            for p in ["/system/bin/rmmod", "/vendor/bin/rmmod"] {
+                if exists(p) {
+                    return p;
+                }
+            }
+            "rmmod"
+        }
+        _ => "insmod",
+    }
+}
+
+fn sanitize_single_line(s: &str, max_bytes: usize) -> String {
+    let first = s
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let cleaned: String = first
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c })
+        .collect();
+    if cleaned.len() <= max_bytes {
+        cleaned
+    } else {
+        let mut end = max_bytes;
+        while end > 0 && !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        cleaned[..end].to_string()
+    }
+}
+
+fn unload_kmod_if_loaded(reason: &str) {
+    clear_kernel_hooks();
+    if !st().daemon || st().p.sys != "/sys" {
+        st().cv.kmod_loaded = kmod_available();
+        return;
+    }
+    if !kmod_available() {
+        st().cv.kmod_loaded = false;
+        return;
+    }
+    let tool = find_kmod_tool("rmmod");
+    match run_argv_merged(&[tool, "cvchg"], 5000, 2048) {
+        Some((out, code)) if code == 0 || !kmod_available() => {
+            st().cv.kmod_loaded = false;
+            st().cv.kmod_last_err.clear();
+            let _ = out;
+            logmsg(&format!("cvchg: 已卸载内核辅助模块 cvchg.ko（{}）", reason));
+        }
+        Some((out, code)) => {
+            let msg = sanitize_single_line(&out, 120);
+            st().cv.kmod_loaded = kmod_available();
+            logmsg(&format!(
+                "cvchg: rmmod cvchg 失败 rc={} ({})，全部钩子已清零",
+                code,
+                if msg.is_empty() { "unknown" } else { &msg }
+            ));
+        }
+        None => {
+            st().cv.kmod_loaded = kmod_available();
+            logmsg("cvchg: 无法执行 rmmod，全部钩子已清零");
+        }
+    }
+}
+
+/// 统一管理 cvchg.ko 的预加载、退避重试与按需卸载：
+/// - 只要 enable=1 && cvchg_kmod_enable=1 且本机具备一加充电节点，即在守护进程内预加载
+///   （4 处 kprobe 钩子默认全 0，纯旁路不干预原厂充电；非一加设备因 check_nodes()=false 永不尝试 insmod）。
+/// - 开机早期加载失败时最多以 30s 退避重试 3 次，并记录 stderr 真实报错供 WebUI / doctor 诊断。
+/// - 当 enable=0 或 cvchg_kmod_enable=0 时，先清零全部钩子再安全 rmmod。
+fn sync_kmod_lifecycle(now_inst: Instant) {
+    if !st().daemon {
+        st().cv.kmod_loaded = kmod_available();
+        return;
+    }
+    if st().c.enable == 0 || st().c.cvchg_kmod_enable == 0 {
+        let why = if st().c.enable == 0 { "模块已停用" } else { "内核协同已关闭" };
+        unload_kmod_if_loaded(why);
+        st().cv.kmod_attempts = 0;
+        st().cv.kmod_next_try_ms = 0;
+        st().cv.kmod_last_err.clear();
+        return;
+    }
+    if !check_nodes() {
+        st().cv.kmod_loaded = kmod_available();
         return;
     }
     if kmod_available() {
         st().cv.kmod_loaded = true;
+        st().cv.kmod_last_err.clear();
         return;
     }
-    if st().cv.kmod_tried {
+    st().cv.kmod_loaded = false;
+    // 单元测试使用假 sysfs 根目录时，绝不对宿主机内核执行 insmod
+    if st().p.sys != "/sys" {
         return;
     }
-    st().cv.kmod_tried = true;
+    let now = now_ms(now_inst);
+    if st().cv.kmod_attempts >= KMOD_MAX_RETRIES {
+        return;
+    }
+    if st().cv.kmod_next_try_ms > 0 && now < st().cv.kmod_next_try_ms {
+        return;
+    }
     let ko = format!("{}/bin/cvchg.ko", st().p.moddir);
     if !exists(&ko) {
-        logv("cvchg: 未找到 bin/cvchg.ko，运行于纯用户态模式");
+        st().cv.kmod_attempts = KMOD_MAX_RETRIES;
+        st().cv.kmod_last_err = format!("missing {}", ko);
+        logmsg(&format!("cvchg: 未找到 {}，运行于纯用户态模式", ko));
         return;
     }
-    // 使用 fork+execvp 直接调用 insmod，不经 shell
-    let _ = run_first_line(&["insmod", &ko], 5000);
+    st().cv.kmod_attempts += 1;
+    st().cv.kmod_next_try_ms = now + KMOD_RETRY_BACKOFF_MS;
+    let tool = find_kmod_tool("insmod");
+    let res = run_argv_merged(&[tool, &ko], 5000, 4096);
     if kmod_available() {
         st().cv.kmod_loaded = true;
-        logmsg("cvchg: 已加载内核辅助模块 cvchg.ko（4 处可逆钩子默认全关）");
+        st().cv.kmod_last_err.clear();
+        let kdir = kmod_param_dir();
+        let puc = rdline(&format!("{}/puc_stat", kdir)).unwrap_or_default();
+        let full = rdline(&format!("{}/full_stat", kdir)).unwrap_or_default();
+        let warm = rdline(&format!("{}/warm_stat", kdir)).unwrap_or_default();
+        let pdo = rdline(&format!("{}/pdo_stat", kdir)).unwrap_or_default();
+        logmsg(&format!(
+            "cvchg: 已加载内核辅助模块 cvchg.ko（4 处钩子默认全关; puc=[{}] full=[{}] warm=[{}] pdo=[{}]）",
+            puc, full, warm, pdo
+        ));
     } else {
-        logmsg("cvchg: cvchg.ko 未能加载（内核版本不匹配或受限），自动回退纯用户态模式");
+        let err = match res {
+            Some((out, code)) => {
+                let msg = sanitize_single_line(&out, 110);
+                if msg.is_empty() {
+                    format!("insmod rc={}", code)
+                } else {
+                    format!("rc={}: {}", code, msg)
+                }
+            }
+            None => "exec insmod failed".into(),
+        };
+        st().cv.kmod_last_err = err.clone();
+        if st().cv.kmod_attempts < KMOD_MAX_RETRIES {
+            logmsg(&format!(
+                "cvchg: cvchg.ko 加载失败 ({}/{}, {}s 后重试): {}",
+                st().cv.kmod_attempts,
+                KMOD_MAX_RETRIES,
+                KMOD_RETRY_BACKOFF_MS / 1000,
+                err
+            ));
+        } else {
+            logmsg(&format!(
+                "cvchg: cvchg.ko 加载失败 ({}/{}), 自动回退纯用户态模式: {}",
+                st().cv.kmod_attempts, KMOD_MAX_RETRIES, err
+            ));
+        }
     }
 }
 
@@ -1193,6 +1351,9 @@ pub fn cvchg_restore_all() {
         logmsg("cvchg: 释放全部强控 votable 与内核钩子，交还原厂策略");
     }
     release_session(ReleaseMode::Full);
+    if st().c.enable == 0 || st().c.cvchg_kmod_enable == 0 {
+        unload_kmod_if_loaded(if st().c.enable == 0 { "模块停用/还原" } else { "内核协同关闭" });
+    }
     st().cv.proto_synced = false;
     st().cv.high_temp_hold = false;
     st().cv.high_temp_logged = false;
@@ -1202,6 +1363,12 @@ pub fn cvchg_restore_all() {
     st().cv.drop_limit_logged = false;
     st().cv.phase = "off".into();
     st().cv.next_due = None;
+}
+
+/// 守护进程退出时调用：先释放全部强控与钩子，再干净卸载 cvchg.ko，保证零内核残留。
+pub fn cvchg_shutdown() {
+    cvchg_restore_all();
+    unload_kmod_if_loaded("守护进程退出");
 }
 
 // ------------------------------------------------------------ 速度型 PI 温控闭环 ----
@@ -1715,7 +1882,22 @@ pub fn next_wake(now: Instant) -> Option<Instant> {
 }
 
 pub fn on_config_changed() {
-    if st().c.enable == 0 || st().c.cvchg_enable == 0 {
+    let kmod_en = st().c.cvchg_kmod_enable;
+    let cv_en = st().c.cvchg_enable;
+    if kmod_en != st().cv.last_kmod_en || cv_en != st().cv.last_cv_en {
+        st().cv.last_kmod_en = kmod_en;
+        st().cv.last_cv_en = cv_en;
+        // 用户切换开关时重置重试计数，立即重新探测/加载或卸载
+        st().cv.kmod_attempts = 0;
+        st().cv.kmod_next_try_ms = 0;
+        st().cv.kmod_last_err.clear();
+    }
+    if st().c.enable == 0 {
+        cvchg_restore_all();
+        return;
+    }
+    sync_kmod_lifecycle(Instant::now());
+    if st().c.cvchg_enable == 0 {
         cvchg_restore_all();
         return;
     }
@@ -1756,7 +1938,26 @@ fn update_phase_label() {
 }
 
 pub fn cvchg_tick(now_inst: Instant) {
-    if st().c.enable == 0 || st().c.cvchg_enable == 0 {
+    if st().c.enable == 0 {
+        if has_any_active_artifact() || kmod_available() {
+            cvchg_restore_all();
+        } else {
+            st().cv.phase = "off".into();
+            st().cv.next_due = None;
+        }
+        return;
+    }
+
+    // 即使主闭环未开启或当前未插线，只要内核协同开启且本机具备一加节点，也提前按需加载 cvchg.ko
+    // （所有 4 个 kprobe 钩子默认全 0，纯旁路不干预原厂充电；非一加设备永不尝试 insmod）
+    if st().c.cvchg_kmod_enable != 0 || kmod_available() {
+        sync_kmod_lifecycle(now_inst);
+        if st().c.cvchg_kmod_enable != 0 && st().cv.nodes_ok {
+            probe_dt_specs();
+        }
+    }
+
+    if st().c.cvchg_enable == 0 {
         if has_any_active_artifact() {
             cvchg_restore_all();
         } else {
@@ -1788,7 +1989,6 @@ pub fn cvchg_tick(now_inst: Instant) {
         st().cv.next_due = None;
         return;
     }
-    ensure_kmod_loaded();
 
     let now = now_ms(now_inst);
     let Some(s) = fetch_sample() else {
@@ -2501,8 +2701,9 @@ pub fn status_lines() -> String {
         cv.phase.as_str()
     };
     let kmod = kmod_available();
+    let nodes_ok = if cv.nodes_checked { cv.nodes_ok as i32 } else { -1 };
     format!(
-        "cfg_cvchg_enable={}\ncfg_cvchg_thermal_target={}\ncfg_cvchg_kmod_enable={}\ncvchg_phase={}\ncvchg_engaged={}\ncvchg_proto={}\ncvchg_target_ma={}\ncvchg_ceiling_ma={}\ncvchg_cap_ma={}\ncvchg_setpoint_mv={}\ncvchg_failsafe_mv={}\ncvchg_th_pred={}\ncvchg_kmod={}\ncvchg_hooks={}{}{}{}\ncvchg_plc={}\ncvchg_drops={}\n",
+        "cfg_cvchg_enable={}\ncfg_cvchg_thermal_target={}\ncfg_cvchg_kmod_enable={}\ncvchg_phase={}\ncvchg_engaged={}\ncvchg_proto={}\ncvchg_target_ma={}\ncvchg_ceiling_ma={}\ncvchg_cap_ma={}\ncvchg_setpoint_mv={}\ncvchg_failsafe_mv={}\ncvchg_th_pred={}\ncvchg_kmod={}\ncvchg_nodes_ok={}\ncvchg_kmod_err={}\ncvchg_hooks={}{}{}{}\ncvchg_plc={}\ncvchg_drops={}\n",
         c.cvchg_enable,
         c.cvchg_thermal_target,
         c.cvchg_kmod_enable,
@@ -2516,6 +2717,8 @@ pub fn status_lines() -> String {
         if cv.last_eff.failsafe > 0 { cv.last_eff.failsafe } else { cv.dt.hw_failsafe_cap },
         cv.th_pred,
         kmod as i32,
+        nodes_ok,
+        cv.kmod_last_err,
         cv.ladder_hook_on as i32,
         cv.full_hook_on as i32,
         cv.warm_hook_on as i32,
@@ -2531,16 +2734,21 @@ pub fn doctor_lines() -> String {
     let d = &st().cv.dt;
     let kdir = kmod_param_dir();
     let kmod = kmod_available();
+    let ko_path = format!("{}/bin/cvchg.ko", st().p.moddir);
     let (plc_on, plc_code) = plc_bypass_active();
     let mut o = String::new();
     o.push_str(&format!(
-        "cvchg enable={} nodes_ok={} kmod_en={} kmod_loaded={} phase={}\n",
+        "cvchg enable={} nodes_ok={} kmod_en={} kmod_loaded={} ko_exists={} phase={}\n",
         st().c.cvchg_enable,
         ok as i32,
         st().c.cvchg_kmod_enable,
         kmod as i32,
+        exists(&ko_path) as i32,
         if st().cv.phase.is_empty() { "idle" } else { st().cv.phase.as_str() }
     ));
+    if !st().cv.kmod_last_err.is_empty() {
+        o.push_str(&format!("cvchg kmod_err={}\n", st().cv.kmod_last_err));
+    }
     o.push_str(&format!(
         "cvchg dt ov={}mV fv={}mV ufcs_hw={}mV auto_sp={}mV pps_sp={}mV fs_cap={}mV ufcs_max={}mA\n",
         d.vbatt_ov_mv, d.fv_mv, d.ufcs_hw_mv, d.auto_setpoint, d.auto_pps_sp, d.hw_failsafe_cap, d.ufcs_curr_max

@@ -9,7 +9,7 @@ if ! command -v abort >/dev/null 2>&1; then
   return 1
 fi
 [ -n "${MODPATH:-}" ] || abort "MODPATH 为空，安装环境异常"
-ui_print "- 羽量调校 FeatherTune v2.1.0"
+ui_print "- 羽量调校 FeatherTune v2.1.1"
 ABI=$(getprop ro.product.cpu.abi 2>/dev/null)
 SDK=$(getprop ro.build.version.sdk 2>/dev/null)
 [ "$ABI" = "arm64-v8a" ] || abort "仅支持 arm64-v8a；当前 ABI: ${ABI:-unknown}"
@@ -68,6 +68,35 @@ if [ -f "$CONF" ] && ! grep -q '^touch_aware=' "$CONF"; then
   ui_print "- 已迁移 v1.x 配置（备份: config.ini.v1.bak）"
   ui_print "  · 移除充电温度伪装与游戏 cpuset 收窄"
   ui_print "  · 恢复厂商触控加速，新增触控感知上限"
+fi
+# v2.0 → v2.1 无损补全多协议恒压闭环配置段（保留用户已有键值）
+if [ -f "$CONF" ] && ! grep -q '^cvchg_enable=' "$CONF"; then
+  {
+    echo ""
+    echo "# --- v2.1 新增：多协议恒压充电加速与速度型 PI 温控闭环（默认关闭）---"
+    echo "cvchg_enable=0"
+    grep -q '^cvchg_thermal_target=' "$CONF" || echo "cvchg_thermal_target=450"
+    grep -q '^cvchg_max_temp=' "$CONF" || echo "cvchg_max_temp=500"
+    grep -q '^cvchg_resume_temp=' "$CONF" || echo "cvchg_resume_temp=480"
+    grep -q '^cvchg_setpoint=' "$CONF" || echo "cvchg_setpoint=0"
+    grep -q '^cvchg_pps_setpoint=' "$CONF" || echo "cvchg_pps_setpoint=0"
+    grep -q '^cvchg_cap_max=' "$CONF" || echo "cvchg_cap_max=0"
+    grep -q '^cvchg_pps_cap_max=' "$CONF" || echo "cvchg_pps_cap_max=5000"
+    grep -q '^cvchg_derate_floor=' "$CONF" || echo "cvchg_derate_floor=910"
+    grep -q '^cvchg_kmod_enable=' "$CONF" || echo "cvchg_kmod_enable=1"
+    grep -q '^cvchg_ladder_hook=' "$CONF" || echo "cvchg_ladder_hook=1"
+    grep -q '^cvchg_full_hook=' "$CONF" || echo "cvchg_full_hook=0"
+    grep -q '^cvchg_warm_hook=' "$CONF" || echo "cvchg_warm_hook=1"
+    grep -q '^cvchg_pdo_hook=' "$CONF" || echo "cvchg_pdo_hook=1"
+    grep -q '^cvchg_timer_reset=' "$CONF" || echo "cvchg_timer_reset=1"
+    grep -q '^cvchg_ufcs_enable=' "$CONF" || echo "cvchg_ufcs_enable=1"
+    grep -q '^cvchg_vooc_enable=' "$CONF" || echo "cvchg_vooc_enable=1"
+    grep -q '^cvchg_pps_enable=' "$CONF" || echo "cvchg_pps_enable=1"
+    grep -q '^cvchg_bypass_buck=' "$CONF" || echo "cvchg_bypass_buck=0"
+    grep -q '^cvchg_shell_inject=' "$CONF" || echo "cvchg_shell_inject=0"
+    grep -q '^cvchg_shell_val=' "$CONF" || echo "cvchg_shell_val=360"
+  } >> "$CONF"
+  ui_print "- 已补全 v2.1 多协议恒压控充配置段（默认关闭 cvchg_enable=0）"
 fi
 # 合并新版游戏名单（只追加缺失的包名，不删除用户条目）
 if [ -f "$DATA/games.conf" ] && [ -f "$MODPATH/etc/games.conf" ]; then

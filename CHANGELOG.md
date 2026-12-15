@@ -2,6 +2,19 @@
 
 版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，设计依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)，审计见 [AUDIT_v2.0.md](docs/AUDIT_v2.0.md)。
 
+## v2.1.1 · 2026-12-15
+
+针对一加 15 ColorOS 17 真机安装 `v2.1.0` 后的实机诊断结果，修复内核模块生命周期管理、报错透出与 WebUI 电压显示问题：
+
+- **修复 `cvchg.ko` 启动/未插线/仅开内核协同开关时不加载的问题**：
+  - 将 `cvchg.ko` 加载条件从「仅 `cvchg_enable=1` 且已插线」解耦为 `sync_kmod_lifecycle()` 独立生命周期管理：只要 `enable=1`、`cvchg_kmod_enable=1` 且检测到一加充电节点（`check_nodes()==true`），守护进程启动或热切换配置时立即预加载 `cvchg.ko`（4 处 kprobe 钩子默认全 `0` 旁路不干预原厂充电；非一加设备永不尝试 `insmod`）。
+  - 移除单次 `kmod_tried` 永久锁死：改为最多 3 次、30 秒退避重试（防开机早期 `oplus_chg_v2.ko` 尚未就绪竞态），并在切换开关时立即重置重试计数。
+  - 新增 `run_argv_merged()` 捕获 `insmod`/`rmmod` 的 `stderr` 真实报错，新增 `cvchg_nodes_ok`、`cvchg_kmod_err` 与 `ko_exists` 诊断字段，WebUI 与 `ctl.sh doctor`/`charge` 精准区分「已就绪 / 已关闭 / 缺节点 / 加载失败原因」。
+  - 关闭 `cvchg_kmod_enable=0`、关闭总开关 `enable=0`、执行 `restore` 或守护进程退出时，先将全部 4 处钩子归零再安全执行 `rmmod cvchg`，确保零内核残留。
+- **修复 WebUI 充电功率卡片电压放大 1000 倍（显示 `4209.00V×2S`）**：`core_status()` 此前直接输出 `battery/voltage_now` 原始 µV 到 `chg_mv` 且未对 `chg_ma` 归一化；新增 `charge::voltage_mv()` 与 `current_ma()` 统一归一化至 mV/mA，并在 WebUI 侧追加防御性换算。
+- **升级配置迁移**：`customize.sh` 从 v2.0.x 覆盖升级至 v2.1.x 时自动无损补全缺失的 `cvchg_*` 配置段（保留用户已有键值）。
+- **真机与自动化回归**：在已连接一加 15 ColorOS 17（`6.12.69-android16-6`，SELinux Enforcing、`u:r:ksu:s0`）完成隔离守护进程实测（启动自动预加载、热切 `0`/`1` 即时 `rmmod`/`insmod`、退出干净卸载、7/7 kprobe 全就绪、零内核告警、`chg_mv=4267` 正常）；新增第 12 项控充回归测试，x86_64 与 AArch64 共 177 项全过。
+
 ## v2.1.0 · 2026-12-15
 
 新增移植自 `op13-cvchg` 并针对一加 15（SM8850 / 7300mAh 硅碳 2S 电芯 / ColorOS 17 / GKI 6.12）深度适配的多协议恒压充电加速与速度型 PI 温控闭环系统（默认关闭 `cvchg_enable=0`）。

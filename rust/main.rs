@@ -152,7 +152,9 @@ fn run_daemon() -> i32 {
     let _ = fs::write(st().p.pid.clone(), format!("{}\n", unsafe { getpid() }));
     st().rt.start_ts = now_s();
     refresh_battery();
-    let mut hyst_due = policy::evaluate(Instant::now(), true);
+    let start_now = Instant::now();
+    let mut hyst_due = policy::evaluate(start_now, true);
+    cvchg::cvchg_tick(start_now);
     cmd::state_write(true);
 
     let mut tick: u64 = 0;
@@ -307,6 +309,7 @@ fn run_daemon() -> i32 {
     }
 
     policy::restore_all();
+    cvchg::cvchg_shutdown();
     cmd::write_stopped_state("stopped");
     let _ = fs::remove_file(&st().p.sock);
     if crate::util::rdnum(&st().p.pid) == unsafe { getpid() } as i64 {

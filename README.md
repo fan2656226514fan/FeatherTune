@@ -6,18 +6,18 @@
 
 Zero-dependency Rust Daemon · Event-Driven (`poll` + `inotify` + `evdev`) · Fail-Closed Restore Journal · MIUIX WebUI
 
-[![Version](https://img.shields.io/badge/version-v2.1.0-2563eb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v2.1.1-2563eb.svg)](CHANGELOG.md)
 [![Language](https://img.shields.io/badge/Rust-0_external_crates-dea584.svg)](Cargo.toml)
 [![Target](https://img.shields.io/badge/target-AArch64_static--pie-10b981.svg)](tools/build_arm64.sh)
 [![Android](https://img.shields.io/badge/Android-15--17_(SDK_35--37)-3ddc84.svg)](docs/USAGE.md)
 [![License](https://img.shields.io/badge/license-GPL--3.0-6366f1.svg)](LICENSE)
 
-[核心理念](#核心理念) · [架构一览](#架构一览) · [调度策略](#调度策略) · [v2.0 演进对比](#v1x--v20-核心重构对比) · [安全与稳定](#安全与稳定边界) · [安装与使用](#安装与使用) · [构建与验证](#构建与验证) · [文档索引](#文档索引)
+[核心理念](#核心理念) · [架构一览](#架构一览) · [调度策略](#调度策略) · [多协议恒压控充](#多协议恒压充电与温控闭环一加-15--13) · [v2.0 演进对比](#v1x--v20-核心重构对比) · [安全与稳定](#安全与稳定边界) · [安装与使用](#安装与使用) · [构建与验证](#构建与验证) · [文档索引](#文档索引)
 
 </div>
 
 > [!NOTE]
-> **当前版本：v2.1.0**。在 v2.0 事件驱动调度重构基础上，新增移植自 [`op13-cvchg`](https://github.com/aapplle/op13-cvchg) 并针对一加 15（ColorOS 17 / Linux `6.12.69-android16-6` / 7300mAh 硅碳 2S 电芯）深度标定的**多协议恒压充电与速度型 PI 温控闭环**及可逆内核辅助模块 `cvchg.ko`（默认关闭）。已完成全量安全审计、x86_64 与 AArch64 (`qemu-aarch64-static`) 自动化回归，以及一加 15 ColorOS 17 真机纯内存 `cvchg.ko` 7/7 kprobe 加载/卸载与只读 DT 标定校验（尚未完成高功率满充与游戏 ABBA 长周期实测）。
+> **当前版本：v2.1.1**。在 v2.0 事件驱动调度重构基础上，集成移植自 [`op13-cvchg`](https://github.com/aapplle/op13-cvchg) 并针对一加 15（ColorOS 17 / Linux `6.12.69-android16-6` / 7300mAh 硅碳 2S 电芯）深度标定的**多协议恒压充电与速度型 PI 温控闭环**及可逆内核辅助模块 `cvchg.ko`（主控默认关闭 `cvchg_enable=0`）。`v2.1.1` 修复了未开启闭环或未插线时 `cvchg.ko` 始终不加载、加载失败不重试且无报错透出、关闭开关不卸载以及 WebUI 充电电压显示放大 1000 倍（`µV` 未换算 `mV`）的问题，并在一加 15 ColorOS 17 真机完成守护进程启动预加载、热切 `insmod`/`rmmod`、退出清理与 7/7 kprobe 全命中实测（高功率满充与游戏 ABBA 长周期对照尚待实测）。
 
 ---
 
@@ -84,6 +84,22 @@ flowchart LR
 
 ---
 
+## 多协议恒压充电与温控闭环（一加 15 / 13）
+
+移植自 [`aapplle/op13-cvchg`](https://github.com/aapplle/op13-cvchg)，直接运行在 FeatherTune 单线程事件循环内（默认关闭 `cvchg_enable=0`），面向第三方高功率快充协议提供恒压加速与闭环温控：
+
+| 机制 | 说明 |
+| --- | --- |
+| **受控与让渡协议** | 仅接管 `UFCS (15)` 与 `PPS (8)`；原厂 `SVOOC (14)`、`PD (6)`、5V 充电及 ColorOS 旁路充电（`common/plc status=3/4`）全量交还原厂 |
+| **设备树自适应标定** | 启动自动读取 `oplus_spec,vbatt-ov-thr-mv` / `fv-mv` / `ufcs_full_normal_hw_vbat`；一加 15（`OV=4600mV`、`FV=4530mV`）自动收敛至 UFCS `4530mV`、PPS `4520mV`、`FAILSAFE 4550mV`（较一加 13 低 30 mV） |
+| **速度型 PI 温控外环** | 30 秒滑动窗口斜率预测 + 非对称死区 + $I^2 R$ 电流缩放 + Anti-Windup；电池温度 `≥50.0℃` 强制释放全部强控与钩子（`≤48.0℃` 恢复） |
+| **可逆内核模块 `cvchg.ko`** | 当 `enable=1`、`cvchg_kmod_enable=1` 且检测到一加充电节点时**启动即预加载**（4 处 kprobe 钩子默认全 `0` 旁路待命，仅在 UFCS/PPS 接管期按需激活）；失败自动 30s 退避重试（最多 3 次）并向 WebUI/`doctor` 透出真实报错，无 `.ko` 或内核不匹配时平滑退回纯用户态（PPS 上限 `≤4480mV`）；关闭开关或停止守护进程时先清零钩子再安全 `rmmod` |
+| **崩溃兜底还原** | 所有 `oplus-votable`（含 `0444` 节点）与钩子写入均记入 `.restore.journal`，`SIGKILL` 强杀或卸载均可完整归还原厂 |
+
+详述、实机反汇编分析与 5 项离线 `.ko` 门禁见 [docs/CVCHG_OP15.md](docs/CVCHG_OP15.md)。
+
+---
+
 ## v1.x → v2.0 核心重构对比
 
 | 维度 | v1.x 旧实现 | v2.0 重构实现 |
@@ -122,23 +138,26 @@ flowchart LR
 - **硬件拓扑**：运行时自动探测 cpufreq policy、频点表、核心容量与屏幕刷新率，不硬编码机型
 
 ### 安装步骤
-1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v2.1.0.zip`，在 ROOT 管理器中刷入并重启。
-   - 若从 v1.x 升级，安装器会自动备份旧配置至 `/data/adb/feather/config.ini.v1.bak` 并完成无感迁移，同时追加新版游戏名单（不删用户自定义项）。
+1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v2.1.1.zip`，在 ROOT 管理器中刷入并重启。
+   - 若从 v1.x 或 v2.0 升级，安装器会无损保留用户配置，自动迁移 v1.x 旧项（备份至 `/data/adb/feather/config.ini.v1.bak`）、补全 v2.1 控充配置段（默认关闭 `cvchg_enable=0`）并追加新版游戏名单。
 2. **打开 WebUI**：
    - **KernelSU / SukiSU / APatch**：直接在模块列表点击「WebUI」。
    - **Magisk（或禁用 `ksu.exec` 的环境）**：点击模块「操作」按钮，自动唤起带鉴权令牌的本地浏览器界面（`http://127.0.0.1:7891/`）。
-3. **推荐配置**：保持默认的 `mode=auto` + `game_mode=official` + `touch_aware=1` 即可。
+3. **推荐配置**：调度保持默认的 `mode=auto` + `game_mode=official` + `touch_aware=1` 即可；需要第三方 UFCS/PPS 快充温控闭环时再于 WebUI「充电」卡片开启「多协议恒压与温控闭环」（默认 `cvchg_kmod_enable=1` 会在兼容一加设备启动时自动预加载 `cvchg.ko` 且保持 4 钩子 `0000` 待命）。
 
 ### 常用命令（Android Root Shell）
 ```sh
 CTL=/data/adb/modules/feather_tune/bin/ctl.sh
 
-su -c "sh $CTL status"            # 查看实时场景、上限、前台识别来源与还原日志计数
-su -c "sh $CTL doctor"            # 全量环境诊断（拓扑、WALT、hmbird、uclamp、输入设备）
-su -c "sh $CTL mode auto"         # 切换模式：auto | daily | battery | game | perf
-su -c "sh $CTL set intensity 50"  # 调整空闲省电强度（0~100，默认 50）
-su -c "sh $CTL pkg add <包名>"     # 将应用加入游戏名单（精确包名）
-su -c "sh $CTL restore"           # 立刻停手并还原全部节点修改
+su -c "sh $CTL status"                 # 查看实时场景、上限、前台识别、cvchg.ko 状态与还原日志计数
+su -c "sh $CTL doctor"                 # 全量环境诊断（拓扑、WALT、hmbird、uclamp、cvchg DT/kprobe 状态）
+su -c "sh $CTL charge"                 # 查看电池功率、设备树标定与 cvchg.ko 7/7 kprobe 健康码
+su -c "sh $CTL mode auto"              # 切换模式：auto | daily | battery | game | perf
+su -c "sh $CTL set intensity 50"       # 调整空闲省电强度（0~100，默认 50）
+su -c "sh $CTL set cvchg_enable 1"     # 开启多协议恒压与温控闭环（0=关闭并交还原厂）
+su -c "sh $CTL set cvchg_kmod_enable 1"# 开启/关闭并即时加载/卸载 cvchg.ko（0=纯用户态模式）
+su -c "sh $CTL pkg add <包名>"          # 将应用加入游戏名单（精确包名）
+su -c "sh $CTL restore"                # 立刻停手、还原全部节点修改并卸载 cvchg.ko
 ```
 
 ---

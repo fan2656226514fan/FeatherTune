@@ -76,8 +76,8 @@ pub fn core_status() -> String {
     kv("inotify", b(s.ev.ok).to_string());
     kv("fg_source", s.fg.source.to_string());
     kv("journal", s.journal.len().to_string());
-    kv("chg_mv", mv.to_string());
-    kv("chg_ma", ma.to_string());
+    kv("chg_mv", voltage_mv(mv).to_string());
+    kv("chg_ma", current_ma(ma).to_string());
     kv("chg_w", power_w10(mv, ma).to_string());
     kv("chg_peak", s.chg.peak_w10.to_string());
     kv("chg_peak_on", s.chg.peak_on_w10.to_string());
@@ -416,7 +416,7 @@ fn cmd_charge() -> String {
         st().c.chg_curve,
         power_w10(mv, ma) as f64 / 10.0,
         battery_cells(),
-        mv / 1000,
+        voltage_mv(mv),
         current_ma(ma),
         adapter_power_w10() as f64 / 10.0,
         c.peak_w10 as f64 / 10.0,
@@ -436,7 +436,7 @@ fn cmd_power() -> String {
         battery_temp(),
         battery_status(),
         battery_cells(),
-        mv / 1000,
+        voltage_mv(mv),
         current_ma(ma),
         w10 / 10,
         w10 % 10

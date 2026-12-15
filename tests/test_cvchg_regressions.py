@@ -473,6 +473,30 @@ class CvChgTests(unittest.TestCase):
         self.assertEqual(self.vot_active("VOOC_DISABLE"), "0")
         self.assertEqual(self.kparam("warm_hook"), "0")
 
+    def test_12_voltage_mv_normalization_and_kmod_toggle(self):
+        """status chg_mv/chg_ma are normalized to mV/mA; disabling cvchg_kmod_enable clears hooks immediately."""
+        self.start_daemon()
+        st0 = self.kv("status")
+        # voltage_now in FakeEnv is 4200000 uV -> chg_mv MUST be 4200 mV (not 4200000!)
+        self.assertEqual(st0["chg_mv"], "4200")
+        self.assertEqual(st0["cvchg_nodes_ok"], "1")
+        self.assertEqual(st0.get("cvchg_kmod_err", ""), "")
+
+        self.cli("set", "cvchg_enable", "1")
+        time.sleep(0.3)
+        self.assertEqual(self.kparam("ladder_hook"), "1")
+        self.assertEqual(self.kparam("warm_hook"), "1")
+        self.assertEqual(self.kparam("pdo_hook"), "1")
+
+        # Turn off cvchg_kmod_enable while engaged -> hooks immediately cleared, CV loop keeps running
+        self.cli("set", "cvchg_kmod_enable", "0")
+        time.sleep(0.3)
+        st1 = self.kv("status")
+        self.assertEqual(st1["cvchg_engaged"], "1")
+        self.assertEqual(self.kparam("ladder_hook"), "0")
+        self.assertEqual(self.kparam("warm_hook"), "0")
+        self.assertEqual(self.kparam("pdo_hook"), "0")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

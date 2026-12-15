@@ -101,6 +101,15 @@ pub fn battery_cells() -> i32 {
     st().chg.cells
 }
 
+/// 有的机型 voltage_now 是 µV，有的是 mV：>20V（20000）一律按 µV 归一到 mV
+pub fn voltage_mv(uv: i64) -> i64 {
+    if uv > 20000 {
+        uv / 1000
+    } else {
+        uv
+    }
+}
+
 /// 有的机型 current_now 是 µA，有的是 mA：绝对值 >20A 一律按 µA 归一
 pub fn current_ma(ma: i64) -> i64 {
     if ma.abs() > 20000 {
@@ -112,7 +121,7 @@ pub fn current_ma(ma: i64) -> i64 {
 
 /// 0.1W 单位（voltage_now 为单芯电压，乘串联数）
 pub fn power_w10(uv: i64, ma: i64) -> i64 {
-    let mv = uv / 1000;
+    let mv = voltage_mv(uv);
     if mv <= 0 {
         return 0;
     }
