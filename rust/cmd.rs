@@ -27,29 +27,7 @@ fn pol_max(idx: isize) -> i64 {
 pub fn core_status() -> String {
     let s = st();
     let (ip, ipr) = (s.idx_perf, s.idx_prime);
-    let (mv, ma) = chg_read_power();
-    let live_status = {
-        let st_now = battery_status();
-        if !st_now.is_empty() { st_now } else { s.rt.last_status.clone() }
-    };
-    let usb_on = usb_online();
-    let oplus = crate::cvchg::sample_for_log();
-    let is_discharging = live_status == "Discharging"
-        || usb_on == Some(false)
-        || oplus.as_ref().map(|t| t.discharging || !t.online).unwrap_or(false);
-    let charging = !is_discharging
-        && usb_on != Some(false)
-        && (live_status == "Charging" || s.cv.engaged);
-    let (chg_mv_out, chg_ma_out, chg_w_out) = if charging {
-        if let Some(t) = oplus.as_ref().filter(|t| t.vbat_mv > 0) {
-            let w10 = t.vbat_mv * battery_cells() as i64 * t.ibat_ma / 100000;
-            (t.vbat_mv, t.ibat_ma, w10)
-        } else {
-            (voltage_mv(mv), current_ma(ma).abs(), power_w10(mv, ma))
-        }
-    } else {
-        (voltage_mv(mv), 0, 0)
-    };
+    let ps = read_power_state();
     let profile = if s.daemon {
         if s.rt.cur.is_empty() {
             "starting".to_string()
@@ -95,17 +73,22 @@ pub fn core_status() -> String {
     kv("touch_dev", b(s.input.touch_ok).to_string());
     kv("key_dev", b(s.input.key_ok).to_string());
     kv("inotify", b(s.ev.ok).to_string());
+    kv("uevent", b(s.uev.ok).to_string());
     kv("fg_source", s.fg.source.to_string());
     kv("journal", s.journal.len().to_string());
-    kv("chg_mv", chg_mv_out.to_string());
-    kv("chg_ma", chg_ma_out.to_string());
-    kv("chg_w", chg_w_out.to_string());
+    kv("chg_mv", ps.vbat_mv.to_string());
+    kv("chg_ma", ps.ibat_ma.to_string());
+    kv("chg_w", ps.chg_w10.to_string());
+    kv("chg_dischg_w", ps.dischg_w10.to_string());
+    kv("chg_net_dischg", b(ps.net_dischg).to_string());
+    kv("chg_proto", ps.proto);
     kv("chg_peak", s.chg.peak_w10.to_string());
     kv("chg_peak_on", s.chg.peak_on_w10.to_string());
     kv("chg_peak_off", s.chg.peak_off_w10.to_string());
-    kv("charging", b(charging).to_string());
+    kv("plugged", b(ps.plugged).to_string());
+    kv("charging", b(ps.charging).to_string());
     kv("cells", battery_cells().to_string());
-    kv("chg_status", live_status);
+    kv("chg_status", ps.status);
     kv("chg_gear", s.chg.gear.to_string());
     kv("chg_node", if s.chg.cur.valid { chg_kind_name(s.chg.cur.kind).to_string() } else { "none".into() });
     kv("chg_suspend", b(s.chg.suspended).to_string());
@@ -138,6 +121,7 @@ fn volatile(line: &str) -> bool {
         "chg_mv=",
         "chg_ma=",
         "chg_w=",
+        "chg_dischg_w=",
         "temp=",
         "uptime=",
         "updated=",
@@ -237,7 +221,10 @@ fn cmd_status() -> String {
 fn cmd_doctor() -> String {
     let mut o = format!("== FeatherTune doctor {} ==\n", APP_VER);
     o.push_str(&format!("kernel={}\n", rdline("/proc/sys/kernel/osrelease").unwrap_or("?".into())));
-    o.push_str(&format!("daemon={} inotify={} touch_dev={} key_dev={} input_events={}\n", b(st().daemon), b(st().ev.ok), b(st().input.touch_ok), b(st().input.key_ok), st().input.events));
+    o.push_str(&format!(
+        "daemon={} inotify={} uevent={} uevent_events={} touch_dev={} key_dev={} input_events={}\n",
+        b(st().daemon), b(st().ev.ok), b(st().uev.ok), st().uev.events, b(st().input.touch_ok), b(st().input.key_ok), st().input.events
+    ));
     o.push_str(&masks_lines());
     for i in 0..st().pol.len() {
         let p = st().pol[i].clone();

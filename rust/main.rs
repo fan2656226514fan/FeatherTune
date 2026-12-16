@@ -28,6 +28,7 @@ mod policy;
 mod state;
 mod topo;
 mod tune;
+mod uevent;
 mod util;
 
 use std::fs;
@@ -142,6 +143,7 @@ fn run_daemon() -> i32 {
     ));
 
     events::init();
+    uevent::init();
     input::scan();
     let lsock = net::sock_listen();
     let mut hsock = net::http_listen();
@@ -189,6 +191,10 @@ fn run_daemon() -> i32 {
             fds.push(PollFd { fd: events::fd(), events: POLLIN, revents: 0 });
             kinds.push((2, 0));
         }
+        if uevent::fd() >= 0 {
+            fds.push(PollFd { fd: uevent::fd(), events: POLLIN, revents: 0 });
+            kinds.push((4, 0));
+        }
         for (fd, idx) in input::poll_set(now) {
             fds.push(PollFd { fd, events: POLLIN, revents: 0 });
             kinds.push((3, idx));
@@ -199,6 +205,7 @@ fn run_daemon() -> i32 {
         }
         let now = Instant::now();
         let mut input_ready: Vec<usize> = Vec::new();
+        let mut power_evt = false;
         let mut quit = false;
         if n > 0 {
             for (f, (kind, idx)) in fds.iter().zip(kinds.iter()) {
@@ -247,6 +254,11 @@ fn run_daemon() -> i32 {
                             fg_due = Some(fg_due.unwrap_or(now + Duration::from_millis(60)));
                         }
                     }
+                    4 => {
+                        if uevent::drain() {
+                            power_evt = true;
+                        }
+                    }
                     _ => input_ready.push(*idx),
                 }
             }
@@ -285,6 +297,17 @@ fn run_daemon() -> i32 {
             hyst_due = None;
             eval = true;
         }
+        if power_evt {
+            let ps = charge::read_power_state();
+            if !ps.status.is_empty() {
+                st().rt.last_status = ps.status.clone();
+            }
+            cvchg::cvchg_tick(now);
+            let eff_chg = ps.charging || (st().chg.suspended && ps.plugged);
+            charge::charge_tick(eff_chg, st().rt.screen);
+            chglog::tick();
+            cmd::state_write(false);
+        }
         if adpf::next_wake(now).map(|t| now >= t).unwrap_or(false) {
             adpf::tick(now);
         }
@@ -317,6 +340,7 @@ fn run_daemon() -> i32 {
     policy::restore_all();
     cvchg::cvchg_shutdown();
     chglog::shutdown();
+    uevent::shutdown();
     cmd::write_stopped_state("stopped");
     let _ = fs::remove_file(&st().p.sock);
     if crate::util::rdnum(&st().p.pid) == unsafe { getpid() } as i64 {
@@ -335,18 +359,16 @@ fn housekeeping(tick: u64, now: Instant, hsock: &mut Option<std::net::TcpListene
     if cvchg::next_wake(now).map(|t| now >= t).unwrap_or(true) {
         cvchg::cvchg_tick(now);
     }
-    let live_status = charge::battery_status();
-    if !live_status.is_empty() {
-        st().rt.last_status = live_status.clone();
+    let ps = charge::read_power_state();
+    if !ps.status.is_empty() {
+        st().rt.last_status = ps.status.clone();
     }
-    let charging_now = st().rt.last_status == "Charging" && charge::usb_online() != Some(false);
-    // 主动 input_suspend=1 后电池 status 会变成 Not charging/Discharging；
-    // 只要供电线仍在线（usb/online != 0），就视作仍在充电控制会话内，防止 suspend 振荡。
-    let plugged_suspended = st().chg.suspended && charge::usb_online() != Some(false);
+    let charging_now = ps.charging;
+    let plugged_suspended = st().chg.suspended && ps.plugged;
     let effective_charging = charging_now || plugged_suspended;
     charge::charge_tick(effective_charging, st().rt.screen);
     chglog::tick();
-    if charging_now && tick % 5 == 0 {
+    if charging_now && !ps.net_dischg && tick % 5 == 0 {
         charge::power_sample(true, st().rt.screen);
     } else if !effective_charging && st().chg.peak_w10 != 0 {
         charge::power_sample(false, st().rt.screen);

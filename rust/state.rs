@@ -10,8 +10,8 @@
 use std::fs::File;
 use std::time::Instant;
 
-pub const APP_VER: &str = "v3.1.1";
-pub const APP_VC: i32 = 30101;
+pub const APP_VER: &str = "v3.1.2";
+pub const APP_VC: i32 = 30102;
 pub const MAX_POL: usize = 8;
 pub const MAX_RULES: usize = 64;
 pub const MAX_SEEN: usize = 4096;
@@ -411,6 +411,7 @@ pub struct State {
     pub boost: BoostState,
     pub input: InputState,
     pub ev: EventState,
+    pub uev: crate::uevent::UeventState,
     pub chg: ChargeState,
     pub chglog: crate::chglog::ChgLogState,
     pub cv: crate::cvchg::CvChgState,
@@ -463,6 +464,7 @@ impl State {
             boost: BoostState::default(),
             input: InputState::default(),
             ev: EventState { ino_fd: -1, wd_data: -1, wd_mod: -1, wd_bright: -1, ..Default::default() },
+            uev: crate::uevent::UeventState::fresh(),
             chg: ChargeState { last_pct: -1, ..Default::default() },
             chglog: crate::chglog::ChgLogState::default(),
             cv: crate::cvchg::CvChgState { last_written_ma: -1, gauge_last_ibat: -1, ..Default::default() },

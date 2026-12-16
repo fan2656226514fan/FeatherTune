@@ -88,7 +88,8 @@ pub enum TimerResetPhase {
 #[derive(Clone, Debug, Default)]
 pub struct Sample {
     pub vbat_mv: i64,
-    pub ibat_ma: i64, // 充电为正，静默/放电为 0
+    pub ibat_ma: i64,   // 充电为正，静默/放电为 0
+    pub dischg_ma: i64, // 净放电电流 mA（充电/静默为 0）
     pub discharging: bool,
     pub soc: i64,
     pub temp01: i64, // 0.1℃
@@ -779,12 +780,12 @@ fn fetch_sample() -> Option<Sample> {
     if vbat_mv <= 0 || !(-200..=800).contains(&temp01) || !(0..=100).contains(&soc) || (online_n != 0 && online_n != 1) {
         return None;
     }
-    let (ibat_ma, discharging) = if ibat_raw < 0 {
-        (-ibat_raw, false)
+    let (ibat_ma, dischg_ma, discharging) = if ibat_raw < 0 {
+        (-ibat_raw, 0, false)
     } else if ibat_raw > 50 {
-        (0, true)
+        (0, ibat_raw, true)
     } else {
-        (0, false)
+        (0, 0, false)
     };
     let cdir = oplus_common_dir();
     let adapter_power_mw = rdnum(&format!("{}/adapter_power", cdir)).max(0);
@@ -793,6 +794,7 @@ fn fetch_sample() -> Option<Sample> {
     Some(Sample {
         vbat_mv,
         ibat_ma,
+        dischg_ma,
         discharging,
         soc,
         temp01,
@@ -1942,13 +1944,14 @@ pub fn is_engaged() -> bool {
     st().cv.engaged
 }
 
-/// 供 chglog.rs 复用 oplus_chg 高精度遥测（不改动 cvchg 控制状态）
+/// 供 charge.rs / chglog.rs 复用 oplus_chg 高精度遥测（不改动 cvchg 控制状态）
 pub fn sample_for_log() -> Option<crate::chglog::LiveTelemetry> {
     let s = fetch_sample()?;
     Some(crate::chglog::LiveTelemetry {
         soc: s.soc,
         vbat_mv: s.vbat_mv,
         ibat_ma: s.ibat_ma,
+        dischg_ma: s.dischg_ma,
         temp01: s.temp01,
         vbus_mv: s.vbus_mv,
         chgtype: s.chgtype,

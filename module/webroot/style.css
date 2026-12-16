@@ -356,27 +356,101 @@
       radial-gradient(120% 110% at 4% -16%, var(--hero-a) 0%, transparent 60%),
       radial-gradient(90% 95% at 98% 10%, var(--hero-b) 0%, transparent 58%);
   }
+  .hero-card[data-scene="daily"] { --hero-ink: var(--accent); }
   .hero-card[data-scene="game"] {
-    --hero-a: rgba(255, 107, 43, 0.22);
-    --hero-b: rgba(255, 180, 0, 0.14);
+    --hero-a: rgba(255, 107, 43, 0.24);
+    --hero-b: rgba(255, 180, 0, 0.15);
+    --hero-ink: var(--orange);
   }
   .hero-card[data-scene="battery"] {
-    --hero-a: rgba(0, 179, 107, 0.22);
-    --hero-b: rgba(34, 211, 238, 0.13);
+    --hero-a: rgba(0, 179, 107, 0.23);
+    --hero-b: rgba(34, 211, 238, 0.14);
+    --hero-ink: var(--green);
   }
   .hero-card[data-scene="perf"] {
-    --hero-a: rgba(124, 58, 237, 0.22);
-    --hero-b: rgba(64, 140, 255, 0.15);
+    --hero-a: rgba(124, 58, 237, 0.24);
+    --hero-b: rgba(64, 140, 255, 0.16);
+    --hero-ink: var(--violet);
   }
   .hero-card[data-scene="sleep"],
   .hero-card[data-scene="sched_off"] {
     --hero-a: rgba(255, 138, 0, 0.18);
     --hero-b: rgba(100, 116, 139, 0.12);
+    --hero-ink: var(--orange);
   }
   .hero-card[data-scene="off"],
   .hero-card[data-scene="stopped"] {
     --hero-a: rgba(240, 68, 56, 0.19);
     --hero-b: rgba(255, 138, 0, 0.11);
+    --hero-ink: var(--red);
+  }
+
+  /* ---- 创意动态场景光环徽章（纯合成层 transform/opacity，零布局开销） ---- */
+  .hero-emblem {
+    position: absolute;
+    right: -14px;
+    top: -14px;
+    width: 126px;
+    height: 126px;
+    pointer-events: none;
+    display: grid;
+    place-items: center;
+    color: var(--hero-ink, var(--accent));
+    opacity: 0.22;
+  }
+  .emblem-ring {
+    position: absolute;
+    border-radius: 50%;
+    border: 1.5px solid currentColor;
+  }
+  .emblem-ring.r1 { width: 108px; height: 108px; border-style: dashed; opacity: 0.55; }
+  .emblem-ring.r2 { width: 78px; height: 78px; opacity: 0.35; }
+  .emblem-glyph { width: 52px; height: 52px; stroke-width: 1.75; }
+  .emblem-glyph > * { display: none; }
+  .hero-card[data-scene="daily"] .g-daily,
+  .hero-card[data-scene="camera"] .g-daily,
+  .hero-card[data-scene="custom"] .g-daily,
+  .hero-card[data-scene="starting"] .g-daily { display: inline; }
+  .hero-card[data-scene="game"] .g-game { display: inline; }
+  .hero-card[data-scene="battery"] .g-battery { display: inline; }
+  .hero-card[data-scene="perf"] .g-perf { display: inline; }
+  .hero-card[data-scene="sleep"] .g-sleep,
+  .hero-card[data-scene="sched_off"] .g-sleep { display: inline; }
+  .hero-card[data-scene="off"] .g-off,
+  .hero-card[data-scene="stopped"] .g-off { display: inline; }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .hero-card[data-scene="daily"] .emblem-ring.r1,
+    .hero-card[data-scene="battery"] .emblem-ring.r1 {
+      animation: orbitBreathe 5.5s ease-in-out infinite;
+    }
+    .hero-card[data-scene="game"] .emblem-ring.r1 {
+      animation: orbitSpin 9s linear infinite;
+    }
+    .hero-card[data-scene="game"] .emblem-glyph {
+      animation: orbitSpin 16s linear infinite reverse;
+    }
+    .hero-card[data-scene="perf"] .emblem-ring.r1 {
+      animation: orbitSpin 6s linear infinite;
+    }
+    .hero-card[data-scene="perf"] .emblem-ring.r2 {
+      animation: orbitBreathe 2.4s ease-in-out infinite;
+    }
+  }
+  @keyframes orbitSpin { to { transform: rotate(360deg); } }
+  @keyframes orbitBreathe {
+    0%, 100% { transform: scale(1); opacity: 0.55; }
+    50% { transform: scale(1.07); opacity: 0.28; }
+  }
+
+  .hero-tagline {
+    display: block;
+    margin-top: 3px;
+    font-size: 11.5px;
+    color: var(--sub);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .hero-top {
@@ -483,6 +557,31 @@
     text-overflow: ellipsis;
   }
   .tray-cell span { font-size: 11px; color: var(--sub); }
+  .tray-bar {
+    margin-top: 5px;
+    height: 3.5px;
+    border-radius: var(--r-pill);
+    background: var(--surface-tint);
+    overflow: hidden;
+  }
+  .tray-bar i {
+    display: block;
+    height: 100%;
+    width: 100%;
+    border-radius: inherit;
+    background: linear-gradient(90deg, var(--accent), var(--cyan));
+    transition: width 0.28s var(--ease-spring);
+  }
+  .tray-bar.prime i { background: linear-gradient(90deg, var(--violet), var(--accent-2)); }
+  .tray-meta {
+    margin-top: 3px;
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--hero-ink, var(--accent));
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 
   /* ---- 2×2 Bento 遥测网格 ---- */
   .bento-grid {
@@ -563,22 +662,55 @@
   }
 
   .tile-meter {
-    height: 5px;
+    height: 5.5px;
     border-radius: var(--r-pill);
     background: var(--surface-tint);
     overflow: hidden;
   }
   .tile-meter i {
+    position: relative;
     display: block;
     height: 100%;
     width: 0%;
     border-radius: inherit;
     background: var(--accent);
+    overflow: hidden;
     transition: width 0.28s var(--ease-spring);
   }
-  .tile-batt .tile-meter i { background: var(--green); }
+  .tile-batt .tile-meter i { background: linear-gradient(90deg, var(--green), var(--cyan)); }
+  .tile-batt[data-charging="slow"] .tile-meter i { background: linear-gradient(90deg, var(--accent), var(--orange)); }
   .tile-temp .tile-meter i { background: var(--orange); }
   .tile-adpf .tile-meter i { background: var(--violet); }
+
+  /* 电量条流动充电脉冲（仅充电时启用，GPU translateX 合成层） */
+  .tile-batt[data-charging="1"] .tile-meter i::after,
+  .tile-batt[data-charging="slow"] .tile-meter i::after,
+  .chg-hero[data-active="1"] .chg-flow-rail i::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    width: 48%;
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.78), transparent);
+    transform: translateX(-120%);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .tile-batt[data-charging="1"] .tile-meter i::after {
+      animation: chargeStream 1.65s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+    .tile-batt[data-charging="slow"] .tile-meter i::after {
+      animation: chargeStream 2.8s ease-in-out infinite;
+    }
+    .chg-hero[data-active="1"][data-mode="fast"] .chg-flow-rail i::after {
+      animation: chargeStream 1.45s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+    .chg-hero[data-active="1"][data-mode="slow"] .chg-flow-rail i::after {
+      animation: chargeStream 2.6s ease-in-out infinite;
+    }
+  }
+  @keyframes chargeStream {
+    0% { transform: translateX(-120%); }
+    100% { transform: translateX(310%); }
+  }
 
   .tile-foot {
     display: flex;
@@ -856,8 +988,10 @@
   .srow .sv { color: var(--sub); font-size: 12px; font-variant-numeric: tabular-nums; }
   .srow.cur .sv { color: var(--accent); font-weight: 600; }
 
-  /* ---- 充电 Hero & 曲线中心 ---- */
+  /* ---- 充电 Hero（带液态光波背景与流式能量进度轨） ---- */
   .chg-hero {
+    position: relative;
+    overflow: hidden;
     padding: 18px 16px 14px;
     background:
       radial-gradient(110% 100% at 8% -15%, rgba(0, 179, 107, 0.17), transparent 60%),
@@ -869,6 +1003,91 @@
       radial-gradient(110% 100% at 8% -15%, rgba(100, 116, 139, 0.11), transparent 60%),
       var(--surface);
   }
+  .chg-hero[data-active="1"][data-mode="slow"] {
+    background:
+      radial-gradient(110% 100% at 8% -15%, rgba(0, 102, 255, 0.17), transparent 60%),
+      radial-gradient(90% 90% at 96% 10%, rgba(255, 138, 0, 0.12), transparent 58%),
+      var(--surface);
+  }
+  .chg-aurora {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.3s ease;
+  }
+  .chg-hero[data-active="1"] .chg-aurora { opacity: 1; }
+  .aurora-orb {
+    position: absolute;
+    border-radius: 50%;
+    will-change: transform;
+  }
+  .aurora-orb.o1 {
+    width: 190px;
+    height: 190px;
+    left: -45px;
+    top: -65px;
+    background: radial-gradient(circle, rgba(0, 179, 107, 0.28) 0%, transparent 70%);
+  }
+  .aurora-orb.o2 {
+    width: 170px;
+    height: 170px;
+    right: -35px;
+    top: -30px;
+    background: radial-gradient(circle, rgba(34, 211, 238, 0.22) 0%, transparent 70%);
+  }
+  .chg-hero[data-mode="slow"] .aurora-orb.o1 {
+    background: radial-gradient(circle, rgba(64, 140, 255, 0.24) 0%, transparent 70%);
+  }
+  .chg-hero[data-mode="slow"] .aurora-orb.o2 {
+    background: radial-gradient(circle, rgba(255, 160, 46, 0.18) 0%, transparent 70%);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .chg-hero[data-active="1"] .aurora-orb.o1 {
+      animation: auroraFloatA 5.2s ease-in-out infinite;
+    }
+    .chg-hero[data-active="1"] .aurora-orb.o2 {
+      animation: auroraFloatB 6.4s ease-in-out infinite;
+    }
+  }
+  @keyframes auroraFloatA {
+    0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
+    50% { transform: translate3d(26px, 10px, 0) scale(1.1); }
+  }
+  @keyframes auroraFloatB {
+    0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
+    50% { transform: translate3d(-22px, 12px, 0) scale(1.08); }
+  }
+  .chg-hero-top, .chg-flow-rail, .chg-quad { position: relative; z-index: 1; }
+  .chg-mode-hint {
+    display: block;
+    margin-top: 3px;
+    font-size: 11.5px;
+    color: var(--sub);
+  }
+  .chg-flow-rail {
+    margin-top: 12px;
+    height: 6px;
+    border-radius: var(--r-pill);
+    background: var(--surface-tint);
+    overflow: hidden;
+  }
+  .chg-flow-rail i {
+    position: relative;
+    display: block;
+    height: 100%;
+    width: 0%;
+    border-radius: inherit;
+    background: linear-gradient(90deg, var(--green), var(--cyan));
+    overflow: hidden;
+    transition: width 0.32s var(--ease-spring);
+  }
+  .chg-hero[data-active="0"] .chg-flow-rail i { background: var(--mute); opacity: 0.45; }
+  .chg-hero[data-active="1"][data-mode="slow"] .chg-flow-rail i {
+    background: linear-gradient(90deg, var(--accent), var(--orange));
+  }
+  .proto-pill.slow { background: var(--accent-soft); color: var(--accent); }
+  .proto-pill.idle { background: var(--surface-tint); color: var(--sub); }
   .chg-hero-top {
     display: flex;
     align-items: flex-start;

@@ -2,6 +2,18 @@
 
 版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，ADPF 主调度设计见 [ADPF_v3.md](docs/ADPF_v3.md)，v2 重构依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)。
 
+## v3.1.2 · 2026-12-16
+
+接入 Linux 内核 `NETLINK_KOBJECT_UEVENT` 实时电源插拔监听，修复连接电脑 USB（5V/0.5A 亮屏净耗或 `battery_log_content` 尚未刷新）时 WebUI 误显示「未充电 / 未插线」的问题，并升级充电脉冲流光动效与主场景卡片视觉：
+
+- **内核 `NETLINK_KOBJECT_UEVENT` 实时事件监听**（[`rust/uevent.rs`](rust/uevent.rs)、[`rust/main.rs`](rust/main.rs)）：
+  - 非阻塞 `AF_NETLINK / NETLINK_KOBJECT_UEVENT` 直接挂载到守护进程单线程 `poll()` 循环（严格校验 `nl_pid == 0` 内核多播），毫秒级响应 `SUBSYSTEM=power_supply` 插拔与状态切换，空闲零额外唤醒。
+- **统一三态电源真源模型**（[`rust/charge.rs`](rust/charge.rs)、[`rust/chglog.rs`](rust/chglog.rs)、[`rust/cmd.rs`](rust/cmd.rs)）：
+  - 新增 `charge::read_power_state()` 统一判别 **未插电** / **插电充电中** / **插电慢充净耗**（如电脑 USB 2.5W 亮屏时机身耗电大于输入），以内核 `power_supply`（`usb/online` + `battery/status` + `usb/type`）为硬真源：拔线时依然零容忍拦截陈旧 `battery_log_content` 与放电功耗，连电脑 USB 时不再被陈旧快照或轻度净耗否决，WebUI 准确展示「USB 慢充 / 净耗 X.XW」且绝不把净放电记作充电功率。
+- **充电卡片流动脉冲动效 & 主场景卡片创意视觉**（[`module/webroot/`](module/webroot/)）：
+  - 首页电量条与充电 Hero 进度轨新增 GPU 合成层流式充电脉冲动画，充电 Hero 背景新增快充（翠绿/青）与慢充（海蓝/琥珀）双色液态极光浮动层；
+  - 首页主调度 Hero 卡新增随当前模式切换的动态光环徽章（均衡涟漪、游戏旋转涡轮环、省电生态微光、满速电光环、熄屏静谧月环）与双簇实时频率占比微条；全部动效仅动画 `transform`/`opacity` 并遵循 `prefers-reduced-motion`，保持 120Hz 零掉帧。
+
 ## v3.1.1 · 2026-12-16
 
 修复充电记录与状态展示未严格区分「充电」与「放电功耗」导致未插电时误记录功耗曲线的问题：

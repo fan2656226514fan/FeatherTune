@@ -142,6 +142,215 @@ pub fn adapter_power_w10() -> i64 {
     }
 }
 
+/// 读取当前在线外接电源的类型名（如 USB / USB_DCP / USB_PD / Wireless）
+pub fn supply_type_name() -> String {
+    for (on_n, tp_n) in [
+        ("usb/online", "usb/type"),
+        ("ac/online", "ac/type"),
+        ("wireless/online", "wireless/type"),
+        ("dc/online", "dc/type"),
+    ] {
+        if let Some(v) = rdline(&ps(on_n)) {
+            if parse_leading_num(&v) == 1 {
+                if let Some(t) = rdline(&ps(tp_n)) {
+                    if !t.is_empty() && t != "Unknown" {
+                        return t;
+                    }
+                }
+            }
+        }
+    }
+    if !st().uev.last_type.is_empty() && st().uev.last_type != "Battery" && st().uev.last_type != "Unknown" {
+        return st().uev.last_type.clone();
+    }
+    String::new()
+}
+
+/// 统一电源三态模型（唯一真源）：严格区分 未插电 / 插电充电中 / 插电慢充净耗
+#[derive(Clone, Debug, Default)]
+pub struct PowerState {
+    pub plugged: bool,
+    pub charging: bool,
+    pub net_dischg: bool,
+    pub status: String,
+    pub proto: String,
+    pub vbat_mv: i64,
+    pub ibat_ma: i64,
+    pub chg_w10: i64,
+    pub dischg_w10: i64,
+    pub vbus_mv: i64,
+    pub chgtype: i64,
+    pub soc: i64,
+    pub temp01: i64,
+}
+
+fn proto_from_chgtype(t: i64) -> &'static str {
+    match t {
+        1 => "USB",
+        2 => "CDP",
+        3 => "DCP",
+        4 => "QC",
+        5 => "QC3",
+        6 => "PD",
+        7 => "VOOC",
+        8 => "PPS",
+        14 => "SVOOC",
+        15 => "UFCS",
+        _ => "",
+    }
+}
+
+fn normalize_supply_type(raw: &str) -> String {
+    match raw.trim() {
+        "USB" | "USB_SDP" => "USB".into(),
+        "USB_CDP" => "CDP".into(),
+        "USB_DCP" | "Mains" => "DCP".into(),
+        "USB_PD" | "USB_PD_DRP" => "PD".into(),
+        "USB_PD_PPS" => "PPS".into(),
+        "Wireless" => "无线".into(),
+        "" | "Unknown" | "Battery" => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// 读取权威电源状态：以内核 power_supply (usb/online + battery/status) 为硬真源，
+/// 仅当 oplus_chg/battery_log_content 与内核在线态一致时采信其高精度电流与协议，
+/// 彻底避免：1) 拔线后旧快照误录功耗；2) 电脑 USB 连接时旧快照误否决「充电中」。
+pub fn read_power_state() -> PowerState {
+    let usb_on = usb_online();
+    let status_live = battery_status();
+    let status = if !status_live.is_empty() {
+        status_live
+    } else {
+        st().rt.last_status.clone()
+    };
+    let status_charging = status == "Charging";
+    let status_discharging = status == "Discharging";
+    let plugged = match usb_on {
+        Some(v) => v,
+        None => status_charging,
+    };
+
+    let (uv, raw_i) = chg_read_power();
+    let base_vbat = voltage_mv(uv).max(0);
+    let base_soc = battery_cap().clamp(0, 100);
+    let raw_t = rdnum(&ps("battery/temp"));
+    let base_temp01 = if (-400..=1000).contains(&raw_t) && raw_t != -1 { raw_t } else { 0 };
+    let cells = battery_cells() as i64;
+
+    if !plugged {
+        return PowerState {
+            plugged: false,
+            charging: false,
+            net_dischg: false,
+            status,
+            proto: String::new(),
+            vbat_mv: base_vbat,
+            ibat_ma: 0,
+            chg_w10: 0,
+            dischg_w10: 0,
+            vbus_mv: 0,
+            chgtype: 0,
+            soc: base_soc,
+            temp01: base_temp01,
+        };
+    }
+
+    // 外接供电确实在线：仅在 oplus 快照本身也显示在线时采信其高精度遥测；
+    // 若刚插上电脑 USB 且 oplus 日志尚未刷新（wired_online=0），不让陈旧快照否决内核在线态！
+    let oplus = crate::cvchg::sample_for_log();
+    let oplus_fresh = oplus.as_ref().filter(|t| t.online);
+    let vbus_raw = rdnum(&ps("usb/voltage_now"));
+    let vbus_max = rdnum(&ps("usb/voltage_max"));
+    let sys_vbus = if vbus_raw > 0 {
+        voltage_mv(vbus_raw)
+    } else if vbus_max > 0 {
+        voltage_mv(vbus_max)
+    } else {
+        5000
+    };
+    let sup_type = normalize_supply_type(&supply_type_name());
+
+    let (vbat_mv, soc, temp01, vbus_mv, chgtype, ibat_ma, dischg_ma, net_dischg) = if let Some(t) = oplus_fresh {
+        let net_d = t.discharging || (status_discharging && t.ibat_ma == 0);
+        let d_ma = if net_d {
+            if t.dischg_ma > 0 { t.dischg_ma } else { current_ma(raw_i).max(0) }
+        } else {
+            0
+        };
+        let c_ma = if net_d || (!status_charging && !st().cv.engaged && t.ibat_ma < 50) {
+            0
+        } else {
+            t.ibat_ma
+        };
+        (
+            if t.vbat_mv > 0 { t.vbat_mv } else { base_vbat },
+            t.soc,
+            t.temp01,
+            if t.vbus_mv > 0 { t.vbus_mv } else { sys_vbus },
+            t.chgtype,
+            c_ma,
+            d_ma,
+            net_d,
+        )
+    } else {
+        // 电脑 USB 刚插入或非一加机型：直接读取内核 power_supply 实时节点
+        let raw_ma = current_ma(raw_i);
+        // 若存在 oplus_chg 节点（一加体系 current_now 负为充、正为放），准确识别插线净放电
+        let oplus_sign = oplus.is_some();
+        let (c_ma, d_ma, net_d) = if status_discharging {
+            (0, raw_ma.abs(), true)
+        } else if status_charging || st().cv.engaged {
+            if oplus_sign && raw_ma > 50 {
+                (0, raw_ma, true)
+            } else {
+                (raw_ma.abs(), 0, false)
+            }
+        } else {
+            (0, 0, false)
+        };
+        (base_vbat, base_soc, base_temp01, sys_vbus, 0, c_ma, d_ma, net_d)
+    };
+
+    let charging = status_charging || st().cv.engaged || (!net_dischg && ibat_ma >= 50 && status != "Full" && status != "Not charging");
+    let chg_w10 = if charging && !net_dischg && vbat_mv > 0 {
+        vbat_mv * cells * ibat_ma / 100000
+    } else {
+        0
+    };
+    let dischg_w10 = if net_dischg && vbat_mv > 0 {
+        vbat_mv * cells * dischg_ma / 100000
+    } else {
+        0
+    };
+    let proto = {
+        let p_t = proto_from_chgtype(chgtype);
+        if !p_t.is_empty() {
+            p_t.to_string()
+        } else if !sup_type.is_empty() {
+            sup_type
+        } else {
+            "已插线".into()
+        }
+    };
+
+    PowerState {
+        plugged: true,
+        charging,
+        net_dischg,
+        status,
+        proto,
+        vbat_mv,
+        ibat_ma,
+        chg_w10,
+        dischg_w10,
+        vbus_mv,
+        chgtype,
+        soc,
+        temp01,
+    }
+}
+
 // ------------------------------------------------------------- 充电限流 ----
 /// kind 0=µA 通用节点；1=mA oplus v1；2=charger v2 的 battery/current_now
 /// （HIDL 智能充电投票，仅息屏生效，写 0 = 取消投票）

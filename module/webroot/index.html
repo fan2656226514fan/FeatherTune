@@ -60,13 +60,29 @@
 
   <!-- ================= Tab 1：概览（ColorOS 17 Bento 仪表盘） ================= -->
   <main class="view" id="tab-home">
-    <!-- 流光场景 Hero 卡 -->
+    <!-- 流光场景 Hero 卡（带动态场景光环徽章 + 双簇实时频率微条） -->
     <section class="surface hero-card" id="hero" data-scene="daily">
       <div class="hero-ambient" aria-hidden="true"></div>
+      <div class="hero-emblem" aria-hidden="true">
+        <span class="emblem-ring r1"></span>
+        <span class="emblem-ring r2"></span>
+        <svg class="emblem-glyph" viewBox="0 0 48 48">
+          <circle class="g-daily" cx="24" cy="24" r="11"/>
+          <path class="g-daily" d="M13 24c3-5 7-5 11 0s8 5 11 0"/>
+          <path class="g-game" d="M24 8v6M24 34v6M8 24h6M34 24h6M13 13l4 4M31 31l4 4M35 13l-4 4M17 31l-4 4"/>
+          <circle class="g-game" cx="24" cy="24" r="6"/>
+          <path class="g-battery" d="M24 10c9 2 13 9 11 19-2 8-10 10-16 7-5-3-7-10-4-17 2-5 5-8 9-9Z"/>
+          <path class="g-battery" d="M19 31c3-5 6-9 11-12"/>
+          <path class="g-perf" d="M27 8 14 26h9l-2 14 13-18h-9l2-14Z"/>
+          <path class="g-sleep" d="M31 27a11 11 0 1 1-11-14 8.5 8.5 0 0 0 11 14Z"/>
+          <path class="g-off" d="M19 16v16M29 16v16"/>
+        </svg>
+      </div>
       <div class="hero-top">
         <div class="hero-id">
-          <span class="eyebrow">当前调度场景</span>
+          <span class="eyebrow" id="heroEyebrow">当前调度场景</span>
           <div class="hero-title" id="profileName">读取中</div>
+          <span class="hero-tagline" id="heroTagline">ADPF 线程闭环 · 触控放开空闲收紧</span>
         </div>
         <button class="status-pill" id="runPill" type="button">
           <i class="pulse-dot"></i><span>未连接</span>
@@ -82,19 +98,22 @@
         <button type="button" data-qmode="perf">满速</button>
       </div>
 
-      <!-- 内嵌三格实时频率托盘 -->
+      <!-- 内嵌三格实时频率托盘（附双簇上限占比微条） -->
       <div class="hero-tray">
         <div class="tray-cell">
           <b id="capPerf">—</b>
           <span>性能簇上限</span>
+          <div class="tray-bar"><i id="capPerfBar"></i></div>
         </div>
         <div class="tray-cell">
           <b id="capPrime">—</b>
           <span>超大核上限</span>
+          <div class="tray-bar prime"><i id="capPrimeBar"></i></div>
         </div>
         <div class="tray-cell">
           <b id="govText">—</b>
           <span>调速器</span>
+          <div class="tray-meta" id="heroAdpfMini">ADPF</div>
         </div>
       </div>
     </section>
@@ -185,19 +204,29 @@
 
   <!-- ================= Tab 2：充电与实时曲线中心（op13-cvchg 曲线移植） ================= -->
   <section class="view hidden" id="tab-charge">
-    <!-- 充电实时光场 Hero 卡 -->
-    <section class="surface chg-hero" id="chgHero" data-active="0">
+    <!-- 充电实时光场 Hero 卡（带液态光波背景与脉冲能量条） -->
+    <section class="surface chg-hero" id="chgHero" data-active="0" data-mode="idle">
+      <div class="chg-aurora" aria-hidden="true">
+        <span class="aurora-orb o1"></span>
+        <span class="aurora-orb o2"></span>
+      </div>
       <div class="chg-hero-top">
         <div>
-          <span class="eyebrow">实时充电功率</span>
+          <span class="eyebrow" id="chgHeroEyebrow">实时充电功率</span>
           <div class="watt-readout">
             <b id="chgPowerBig">0.0</b><span>W</span>
           </div>
+          <span class="chg-mode-hint" id="chgModeHint">未连接外接电源</span>
         </div>
         <div class="chg-pills">
-          <span class="proto-pill" id="chgProtoPill">待机</span>
+          <span class="proto-pill" id="chgProtoPill">未插线</span>
           <span class="badge" id="cvState">已关闭</span>
         </div>
+      </div>
+
+      <!-- ColorOS 17 液态充电流动能量条 -->
+      <div class="chg-flow-rail" aria-hidden="true">
+        <i id="chgSocRail"></i>
       </div>
 
       <div class="chg-quad">
@@ -477,7 +506,7 @@
     <section class="surface about-card">
       <div class="about-top">
         <b>羽量调校 · FeatherTune</b>
-        <span class="badge on">v3.1.1</span>
+        <span class="badge on">v3.1.2</span>
       </div>
       <p class="hint">面向 Snapdragon SM8850（一加 15 等）的 Google ADPF 范式主调度、多协议恒压控充与全协议充电曲线记录模块。零第三方 Rust 静态守护进程、持久化 fail-closed 还原日志、ColorOS 17 Living Flow 全新交互界面。</p>
       <p class="hint">兼容 Android 15–17 · KernelSU / SukiSU / Magisk / APatch · 元模块环境<br>控制通道：内核直连 / <code>http://127.0.0.1:7891/</code></p>

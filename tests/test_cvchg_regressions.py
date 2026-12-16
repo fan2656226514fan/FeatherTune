@@ -637,7 +637,7 @@ class CvChgTests(unittest.TestCase):
         self.assertFalse((hist_dir / hist_file).exists())
 
     def test_16_unplugged_or_discharging_never_records_chglog_or_fake_charging(self):
-        """Unplugged system power draw (even with stale battery_log_content) or plugged net-discharge MUST report charging=0/chg_w=0 and NEVER record chglog."""
+        """Unplugged draw never triggers charging/CSV; PC USB slow/net-discharge reports plugged+charging+net_dischg without logging fake charge; fresh PC USB is not vetoed by stale battery_log_content."""
         ps = self.fake.sys / "class/power_supply"
         # 1. Unplugged high power consumption (10W discharge) + stale battery_log_content still claiming wired_online=1
         write_text(ps / "usb/online", "0\n")
@@ -650,6 +650,7 @@ class CvChgTests(unittest.TestCase):
         self.start_daemon()
         time.sleep(1.4)
         st0 = self.kv("status")
+        self.assertEqual(st0["plugged"], "0")
         self.assertEqual(st0["charging"], "0")
         self.assertEqual(st0["chg_w"], "0")
         self.assertEqual(st0["chg_ma"], "0")
@@ -658,25 +659,46 @@ class CvChgTests(unittest.TestCase):
         lst0 = self.cli("chglog", "list")
         self.assertNotIn("CSV=", lst0, f"unplugged discharge must NOT create CSV: {lst0}")
 
-        # 2. Plugged in (usb/online=1, status=Charging) BUT battery is net discharging (ibat_raw=+850mA > 50)
+        # 2. Plugged into PC USB (usb/online=1, usb/type=USB, status=Charging) while screen draw > USB input (net discharge +850mA)
         write_text(ps / "usb/online", "1\n")
+        write_text(ps / "usb/type", "USB\n")
         write_text(ps / "battery/status", "Charging\n")
         write_text(
             self.fake.sys / "class/oplus_chg/battery/battery_log_content",
-            "4050,850,59,59,360,360,1,6,5000,1000\n",
+            "4050,850,59,59,360,360,1,1,5000,500\n",
         )
         time.sleep(1.4)
         st1 = self.kv("status")
-        self.assertEqual(st1["charging"], "0")
+        self.assertEqual(st1["plugged"], "1")
+        self.assertEqual(st1["charging"], "1")
+        self.assertEqual(st1["chg_net_dischg"], "1")
+        self.assertEqual(st1["chg_proto"], "USB")
         self.assertEqual(st1["chg_w"], "0")
-        self.assertNotIn("CSV=", self.cli("chglog", "list"), "net discharging must NOT create charging CSV")
+        self.assertGreater(int(st1["chg_dischg_w"]), 0)
+        self.assertNotIn("CSV=", self.cli("chglog", "list"), "net discharging must NOT create fake charging CSV")
 
-        # 3. Genuine charging begins (usb/online=1, ibat_raw=-4500mA) -> records cleanly; unplug immediately stops charging status
+        # 2b. Freshly plugged PC USB (usb/online=1, status=Charging, current_now=-250mA) even while battery_log_content still has stale wired_online=0!
+        write_text(ps / "battery/current_now", "-250000\n")
+        write_text(
+            self.fake.sys / "class/oplus_chg/battery/battery_log_content",
+            "4100,400,59,59,355,355,0,0,0,0\n",
+        )
+        time.sleep(0.3)
+        st1b = self.kv("status")
+        self.assertEqual(st1b["plugged"], "1")
+        self.assertEqual(st1b["charging"], "1")
+        self.assertEqual(st1b["chg_net_dischg"], "0")
+        self.assertEqual(st1b["chg_proto"], "USB")
+        self.assertGreater(int(st1b["chg_w"]), 10)
+
+        # 3. Genuine fast charging (usb/online=1, ibat_raw=-4500mA) -> records cleanly; unplug immediately stops charging status
         self.fake.set_sample(vbat_mv=4200, ibat_ma=-4500, soc=60, temp01=360, online=1, chgtype=15, vbus_mv=9200)
         write_text(ps / "battery/status", "Charging\n")
         time.sleep(1.4)
         st2 = self.kv("status")
+        self.assertEqual(st2["plugged"], "1")
         self.assertEqual(st2["charging"], "1")
+        self.assertEqual(st2["chg_net_dischg"], "0")
         self.assertGreater(int(st2["chg_w"]), 300)
         self.assertIn("CSV=", self.cli("chglog", "list"))
 
@@ -684,6 +706,7 @@ class CvChgTests(unittest.TestCase):
         write_text(ps / "battery/status", "Discharging\n")
         time.sleep(1.2)
         st3 = self.kv("status")
+        self.assertEqual(st3["plugged"], "0")
         self.assertEqual(st3["charging"], "0")
         self.assertEqual(st3["chg_w"], "0")
 

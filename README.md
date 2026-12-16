@@ -6,7 +6,7 @@
 
 Zero-dependency Rust Daemon · Google ADPF Per-Task UClamp PID & Thermal Headroom · Event-Driven (`poll` + `inotify` + `evdev`) · Multi-Protocol CV & Velocity-PI Charging · Live Charging Curve Recorder · ColorOS 17 Living Flow WebUI
 
-[![Version](https://img.shields.io/badge/version-v3.1.1-2563eb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v3.1.2-2563eb.svg)](CHANGELOG.md)
 [![Language](https://img.shields.io/badge/Rust-0_external_crates-dea584.svg)](Cargo.toml)
 [![Target](https://img.shields.io/badge/target-AArch64_static--pie-10b981.svg)](tools/build_arm64.sh)
 [![Android](https://img.shields.io/badge/Android-15--17_(SDK_35--37)-3ddc84.svg)](docs/USAGE.md)
@@ -17,7 +17,7 @@ Zero-dependency Rust Daemon · Google ADPF Per-Task UClamp PID & Thermal Headroo
 </div>
 
 > [!NOTE]
-> **当前版本：v3.1.1**。在 v3.1.0 **ColorOS 17 Living Flow（光场水生）** 全新重构 WebUI 与 `op13-cvchg` 120Hz 双缓冲充电曲线中心基础上，修复充电记录与状态展示未严格区分充电与放电功耗的问题（以实时 `usb/online` + `battery/status` + 电流方向三道门禁杜绝未插电或净放电误记录）。已完成独立代码审计、x86_64（127 项）与 AArch64 (`qemu-aarch64-static`，89 项) 共 **216 项**自动化回归以及一加 15 ColorOS 17（`6.12.69-android16-6`）真机实测。
+> **当前版本：v3.1.2**。在 **ColorOS 17 Living Flow（光场水生）** WebUI 与 `op13-cvchg` 120Hz 双缓冲充电曲线中心基础上，新增内核 `NETLINK_KOBJECT_UEVENT`（`rust/uevent.rs`）毫秒级电源插拔事件监听与「未插电 / 插电充电 / 插电慢充净耗」统一三态真源模型（精准支持电脑 USB 慢充显示且绝不把未插电功耗混入充电记录），并为充电卡片加入流动能量脉冲/液态光波背景动画、为主调度卡加入随场景变换的动态光环徽章与双簇实时频率条。已完成独立代码审计、x86_64（127 项）与 AArch64 (`qemu-aarch64-static`，89 项) 共 **216 项**自动化回归及 `cargo test` 单元测试。
 
 ---
 
@@ -160,7 +160,7 @@ v3.0 将 Google ADPF 的核心范式沉淀为主调度引擎（详述与审计�
 - **硬件拓扑**：运行时自动探测 cpufreq policy、频点表、核心容量与屏幕刷新率，不硬编码机型
 
 ### 安装步骤
-1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v3.1.1.zip`（已装 `v2.1.2+` 可直接在 ROOT 管理器内在线更新），刷入并重启。
+1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v3.1.2.zip`（已装 `v2.1.2+` 可直接在 ROOT 管理器内在线更新），刷入并重启。
    - 覆盖升级会无损保留用户配置，自动备份旧配置（`config.ini.v2.bak`）并补全 `v3.0` ADPF 配置段与新版游戏名单。
 2. **打开 WebUI**：
    - **KernelSU / SukiSU / APatch**：直接在模块列表点击「WebUI」。
@@ -192,13 +192,14 @@ su -c "sh $CTL restore"                # 安全软移交原厂充电、还原全
 ### 目录结构
 ```text
 FeatherTune/
-├── rust/                # 20 个模块化 Rust 源码（零外部 crate）
+├── rust/                # 21 个模块化 Rust 源码（零外部 crate）
 │   ├── main.rs          # 单线程 poll 事件循环与 CLI 入口
 │   ├── adpf.rs          # Google ADPF 范式主调度（单轴 sched_setattr、非对称 PID、热裕量、.adpf.journal）
 │   ├── policy.rs        # 场景状态机、迟滞、交互窗口与空闲护栏
 │   ├── freq.rs          # cpufreq 上限/地板与 freq_qos 语义处理
 │   ├── fg.rs            # top-app cgroup + oom_score_adj 前台识别
 │   ├── events.rs        # inotify 事件监视
+│   ├── uevent.rs        # Linux 内核 NETLINK_KOBJECT_UEVENT 充电插拔事件监听
 │   ├── input.rs         # 只读 evdev 触摸屏与电源键监听
 │   ├── hmbird.rs        # 风驰 hmbird_II 探测与实验钩子
 │   ├── tune.rs          # cgroup uclamp.max / 静态 boost / I/O

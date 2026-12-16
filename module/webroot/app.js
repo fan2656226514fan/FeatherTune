@@ -568,6 +568,19 @@ function render() {
   const hero = $('#hero');
   if (hero && hero.dataset) hero.dataset.scene = disabled ? 'off' : p;
   setText($('#profileName'), PROFILE_CN[p] || p);
+  const HERO_TAG = {
+    daily:   'ADPF 线程闭环 · 触控全速放开，离手平滑收紧',
+    battery: '续航优先 · 压低高频峰值与后台 uclamp',
+    game:    state.cfg_game_mode === 'adpf' ? 'ADPF 游戏闭环接管 · 动态保帧稳功耗' : '完整交还一加风驰引擎 · 零干预满帧',
+    perf:    '性能全开 · 频率护栏完全释放',
+    sleep:   '熄屏节能 · 亮屏或电源键即刻退出',
+    camera:  '相机场景 · 保留满频与厂商影像调度',
+    custom:  '单应用独立白名单策略生效中',
+    sched_off: '调度已暂停 · 当前充电会话继续受保护',
+    off:     '全部参数已还原 · 点右上胶囊一键恢复',
+    stopped: '守护进程未运行'
+  };
+  setText($('#heroTagline'), HERO_TAG[disabled ? 'off' : p] || '智能场景调度');
 
   const pill = $('#runPill');
   if (pill) {
@@ -584,19 +597,29 @@ function render() {
     setText($('#resumeChipText') || rchip, rtxt);
   }
 
-  // 充电流体云胶囊（严格以 daemon 实时 charging / cvchg_engaged 为准，绝不把未插电放电功耗误判为充电）
+  // 充电流体云胶囊（基于内核 uevent + power_supply 三态真源：未插电 / 充电中 / 电脑USB慢充净耗）
   const w10 = parseInt(state.chg_w || '0', 10);
+  const dw10 = parseInt(state.chg_dischg_w || '0', 10);
   const wStr = (w10 / 10).toFixed(1);
+  const dwStr = (dw10 / 10).toFixed(1);
+  const isPlugged = state.plugged === '1' || state.charging === '1' || state.cvchg_engaged === '1';
   const isChg = state.charging === '1' || state.cvchg_engaged === '1';
+  const isNetDischg = isPlugged && state.chg_net_dischg === '1';
+  const liveProto = (state.cvchg_proto && state.cvchg_proto !== '-')
+    ? state.cvchg_proto
+    : (state.chg_proto || (isChg ? '充电中' : (isPlugged ? '已插线' : '')));
   const chgCloud = $('#chargeCloud');
   if (chgCloud) {
     const showCloud = isChg && activeTab !== 'charge';
     chgCloud.classList.toggle('hidden', !showCloud);
     if (showCloud) {
-      const proto = state.cvchg_proto && state.cvchg_proto !== '-' ? state.cvchg_proto : '充电中';
+      const proto = PROTO_MAP[liveProto] || liveProto || '充电中';
       const rows = parseInt(state.chglog_rows || '0', 10);
       const tStr = state.temp ? `${state.temp}℃` : '';
-      setText($('#chargeCloudText'), `${proto} ${wStr}W${tStr ? ' · ' + tStr : ''}${rows > 0 ? ' · 已录 ' + rows + ' 点' : ''} · 查看曲线`);
+      const pwrPart = isNetDischg
+        ? `${proto} 慢充${dw10 > 0 ? ' · 净耗 ' + dwStr + 'W' : ''}`
+        : `${proto} ${wStr}W`;
+      setText($('#chargeCloudText'), `${pwrPart}${tStr ? ' · ' + tStr : ''}${rows > 0 ? ' · 已录 ' + rows + ' 点' : ''} · 查看曲线`);
     }
   }
 
@@ -616,17 +639,30 @@ function render() {
 
   setText($('#capPerf'), fmtMHz(state.cap_perf));
   setText($('#capPrime'), fmtMHz(state.cap_prime));
+  const cPerf = parseInt(state.cap_perf || '0', 10), mPerf = parseInt(state.max_perf || '0', 10);
+  const cPrime = parseInt(state.cap_prime || '0', 10), mPrime = parseInt(state.max_prime || '0', 10);
+  setWidth($('#capPerfBar'), mPerf > 0 && cPerf > 0 ? Math.min(100, (cPerf * 100) / mPerf) : 100);
+  setWidth($('#capPrimeBar'), mPrime > 0 && cPrime > 0 ? Math.min(100, (cPrime * 100) / mPrime) : 100);
   const gp = state.gov_prime || '—', gf = state.gov_perf || '';
   setText($('#govText'), (!gf || gp === gf) ? gp : `${gf}/${gp}`);
+  setText($('#heroAdpfMini'), state.cfg_adpf_enable === '0' ? '传统上限' : (state.adpf_active === '1' ? `ADPF · ${state.adpf_headroom || 100}%` : 'ADPF 待命'));
 
-  // 2×2 Bento 瓷砖更新
+  // 2×2 Bento 瓷砖更新（带电量条流式充电脉冲状态）
   const battNum = parseInt(state.battery || '0', 10);
   setText($('#mBattery'), state.battery ? state.battery + '%' : '—');
   setWidth($('#bentoBattBar'), battNum);
+  const tileBatt = $('#tileChargeJump');
+  if (tileBatt && tileBatt.dataset) {
+    tileBatt.dataset.charging = !isChg ? '0' : (isNetDischg || w10 < 50 ? 'slow' : '1');
+  }
   const bw = $('#bentoWatt');
   if (bw) {
-    setText(bw, isChg ? `${wStr}W` : '未充电');
-    bw.classList.toggle('on', isChg);
+    const bwTxt = isChg
+      ? (isNetDischg ? `${PROTO_MAP[liveProto] || 'USB'} 慢充` : `${wStr}W`)
+      : (isPlugged ? (state.chg_status === 'Full' ? '已充满' : '已插线') : '未充电');
+    setText(bw, bwTxt);
+    bw.classList.toggle('on', isChg && !isNetDischg);
+    bw.classList.toggle('warm', isNetDischg);
   }
 
   const tempNum = parseInt(state.temp || '0', 10);
@@ -716,24 +752,42 @@ function render() {
     setText($('#adpfSub'), summary);
   }
 
-  // 充电 Hero 与控制项更新
+  // 充电 Hero（带液态光波背景、流式电量进度条与电脑 USB 慢充/净耗精确区分）
   const cells = parseInt(state.cells || '2', 10);
   const rawMv = parseInt(state.chg_mv || '0', 10);
   const mv = rawMv > 20000 ? Math.round(rawMv / 1000) : rawMv;
   const rawMa = parseInt(state.chg_ma || '0', 10);
   const ma = Math.abs(rawMa) > 20000 ? Math.round(rawMa / 1000) : rawMa;
   const chgHero = $('#chgHero');
-  if (chgHero && chgHero.dataset) chgHero.dataset.active = isChg ? '1' : '0';
-  setText($('#chgPowerBig'), isChg ? wStr : '0.0');
+  const isSlowMode = isChg && (isNetDischg || w10 < 50);
+  if (chgHero && chgHero.dataset) {
+    chgHero.dataset.active = isChg ? '1' : '0';
+    chgHero.dataset.mode = !isChg ? 'idle' : (isSlowMode ? 'slow' : 'fast');
+  }
+  setWidth($('#chgSocRail'), battNum);
+  setText($('#chgHeroEyebrow'), isNetDischg ? '已连接供电 · 慢充净消耗' : '实时充电功率');
+  setText($('#chgPowerBig'), isChg && !isNetDischg ? wStr : '0.0');
+  setText($('#chgModeHint'), isChg
+    ? (isNetDischg
+      ? `外接 ${PROTO_MAP[liveProto] || liveProto || 'USB'} 已连 · 当前整机耗电高于输入${dw10 > 0 ? '（净耗 ' + dwStr + 'W）' : ''}，不记入充电功率曲线`
+      : `${PROTO_MAP[liveProto] || liveProto || '标准'} 正在充入 · ${state.uevent === '1' ? '内核 uevent 实时监听' : 'sysfs 实时监听'}`)
+    : (isPlugged
+      ? (state.chg_status === 'Full' ? '已插线 · 电池已充满' : '已插线 · 暂停充电或旁路供电中')
+      : '未连接外接电源'));
   setText($('#chgVolt'), mv > 0 ? (mv / 1000).toFixed(3) + 'V' : '—');
-  setText($('#chgAmp'), isChg && ma !== 0 ? Math.abs(ma) + 'mA' : '—');
+  setText($('#chgAmp'), isChg && !isNetDischg && ma !== 0 ? Math.abs(ma) + 'mA' : (isNetDischg ? '净放电' : '—'));
   setText($('#chgTempLive'), state.temp ? state.temp + '℃' : '—');
   const ceilMa = parseInt(state.cvchg_ceiling_ma || '0', 10);
   setText($('#chgCeilLive'), ceilMa > 0 ? ceilMa + 'mA' : `${cells}S`);
-  const protoRaw = isChg
-    ? (state.cvchg_proto && state.cvchg_proto !== '-' ? state.cvchg_proto : '充电中')
-    : (state.chg_status === 'Full' ? '已充满' : '未插线');
-  setText($('#chgProtoPill'), PROTO_MAP[protoRaw] || protoRaw);
+  const protoEl = $('#chgProtoPill');
+  const protoLabel = isChg
+    ? (isNetDischg ? `${PROTO_MAP[liveProto] || liveProto || 'USB'} 慢充` : (PROTO_MAP[liveProto] || liveProto || '充电中'))
+    : (isPlugged ? (state.chg_status === 'Full' ? '已充满' : `${PROTO_MAP[liveProto] || '已插线'}`) : '未插线');
+  setText(protoEl, protoLabel);
+  if (protoEl) {
+    protoEl.classList.toggle('slow', isSlowMode);
+    protoEl.classList.toggle('idle', !isChg);
+  }
 
   const cvEl = $('#cvState');
   if (cvEl) {

@@ -157,6 +157,7 @@ pub struct LiveTelemetry {
     pub soc: i64,
     pub vbat_mv: i64,
     pub ibat_ma: i64,
+    pub dischg_ma: i64,
     pub temp01: i64,
     pub vbus_mv: i64,
     pub chgtype: i64,
@@ -164,80 +165,25 @@ pub struct LiveTelemetry {
     pub discharging: bool,
 }
 
-/// 读一次实时遥测（强制以实时 usb/online 与 battery/status 交叉校验，杜绝陈旧快照与放电功耗误判）
-fn read_live_telemetry() -> Option<LiveTelemetry> {
-    let usb_on = charge::usb_online();
-    let status = charge::battery_status();
-    let phys_unplugged = usb_on == Some(false);
-    let status_discharging = status == "Discharging";
-    let status_charging = status == "Charging";
-
-    if let Some(mut t) = crate::cvchg::sample_for_log() {
-        // 一加 battery_log_content 在拔线瞬间可能短暂滞留旧快照：一旦 usb/online=0、status=Discharging 或 VBUS 噪点立即否决
-        if phys_unplugged || status_discharging || (t.vbus_mv > 0 && t.vbus_mv < 3500 && !st().cv.engaged) {
-            t.online = false;
-            t.discharging = true;
-            t.ibat_ma = 0;
-        } else if t.discharging {
-            t.ibat_ma = 0;
-        }
-        return Some(t);
-    }
-
-    let (uv, raw_i) = charge::chg_read_power();
-    let vbat_mv = charge::voltage_mv(uv);
-    if vbat_mv <= 0 {
-        return None;
-    }
-    let soc = charge::battery_cap().clamp(0, 100);
-    let raw_t = rdnum(&format!("{}/class/power_supply/battery/temp", st().p.sys));
-    let temp01 = if (-400..=1000).contains(&raw_t) && raw_t != -1 {
-        raw_t
-    } else {
-        0
-    };
-    // 存在 usb/ac/wireless/dc online 节点时严格以其为准，避免 Full/Not charging 在拔线态误判
-    let online = match usb_on {
-        Some(v) => v,
-        None => status_charging,
-    };
-    let discharging = !online || status_discharging || (!status_charging && !st().chg.suspended);
-    let raw_ma = charge::current_ma(raw_i);
-    let ibat_ma = if online && status_charging && !discharging { raw_ma.abs() } else { 0 };
-    let vbus_raw = rdnum(&format!("{}/class/power_supply/usb/voltage_now", st().p.sys));
-    let vbus_max = rdnum(&format!("{}/class/power_supply/usb/voltage_max", st().p.sys));
-    let vbus_mv = if !online {
-        0
-    } else if vbus_raw > 0 {
-        charge::voltage_mv(vbus_raw)
-    } else if vbus_max > 0 {
-        charge::voltage_mv(vbus_max)
-    } else {
-        5000
-    };
-    Some(LiveTelemetry { soc, vbat_mv, ibat_ma, temp01, vbus_mv, chgtype: 0, online, discharging })
-}
-
-/// 周期采样入口（由 main.rs housekeeping 驱动，每 1~2 秒调用一次，内部按 3s 节流并缓冲落盘）
+/// 周期采样入口（由 main.rs housekeeping 与内核 uevent 事件共同驱动；内部按 3s 节流并缓冲落盘）
 pub fn tick() {
     if !st().daemon {
         return;
     }
-    let Some(t) = read_live_telemetry() else {
+    let ps = charge::read_power_state();
+    if ps.vbat_mv <= 0 {
         return;
-    };
-    let (soc, vbat_mv, ibat_ma, temp01, vbus_mv, chgtype, online, discharging) =
-        (t.soc, t.vbat_mv, t.ibat_ma, t.temp01, t.vbus_mv, t.chgtype, t.online, t.discharging);
-    // 严格充电门禁：必须外接供电在线、非放电、且有真实充入电流（>=50mA）或闭环接管中
-    let active_charging = online && !discharging && (ibat_ma >= 50 || st().cv.engaged);
+    }
+    // 严格记录门禁：必须物理插线且处于正向充电态（未插电或插线净放电绝不把消耗功率写入充电曲线）
+    let active_recording = ps.plugged && ps.charging && !ps.net_dischg && (ps.ibat_ma >= 50 || st().cv.engaged);
     let cur_s = now_s();
     let cur_ms = now_epoch_ms();
 
-    if !active_charging {
+    if !active_recording {
         if !st().chglog.active_file.is_empty() {
             flush();
             // 线已拔出 15s（或插线但持续停充/净放电超过 60s）即结束当前会话，期间绝不写入任何放电样本
-            let grace = if !online { UNPLUG_GRACE_S } else { 60 };
+            let grace = if !ps.plugged { UNPLUG_GRACE_S } else { 60 };
             if st().chglog.unplug_since_s == 0 {
                 st().chglog.unplug_since_s = cur_s;
             } else if cur_s - st().chglog.unplug_since_s >= grace {
@@ -249,6 +195,9 @@ pub fn tick() {
         }
         return;
     }
+
+    let (soc, vbat_mv, ibat_ma, temp01, vbus_mv, chgtype) =
+        (ps.soc, ps.vbat_mv, ps.ibat_ma, ps.temp01, ps.vbus_mv, ps.chgtype);
 
     st().chglog.unplug_since_s = 0;
     if st().chglog.active_file.is_empty() && !start_new_session() {
