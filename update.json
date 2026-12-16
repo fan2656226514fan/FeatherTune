@@ -1,6 +1,6 @@
 {
-  "version": "v3.0.0",
-  "versionCode": 30000,
-  "zipUrl": "https://github.com/mingzun09/FeatherTune/releases/download/v3.0.0/FeatherTune_v3.0.0.zip",
+  "version": "v3.0.1",
+  "versionCode": 30001,
+  "zipUrl": "https://github.com/mingzun09/FeatherTune/releases/download/v3.0.1/FeatherTune_v3.0.1.zip",
   "changelog": "https://raw.githubusercontent.com/mingzun09/FeatherTune/main/CHANGELOG.md"
 }

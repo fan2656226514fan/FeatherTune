@@ -16,12 +16,13 @@ read_pid() {
 }
 pid_is() {
   case "$1" in ''|*[!0-9]*|0|1) return 1 ;; esac
+  if [ -x "$BIN/feather" ]; then
+    # 使用内建 Rust _pid-is 替代 `tr '\000' ' ' < /proc/$1/cmdline`，
+    # 彻底规避 Android toybox tr 在进程刚退出（read 返回 ESRCH）时 100% CPU 死循环的缺陷
+    "$BIN/feather" _pid-is "$1" "$2" "$MODDIR"
+    return $?
+  fi
   kill -0 "$1" 2>/dev/null || return 1
-  cmd=$(tr '\000' ' ' 2>/dev/null < "/proc/$1/cmdline")
-  case "$2:$cmd" in
-    supervisor:*"$MODDIR/service.sh --supervise"*|supervisor:*"/feather_tune/service.sh --supervise"*) return 0 ;;
-    daemon:*"$BIN/feather run"*|daemon:*"/feather_tune/bin/feather run"*) return 0 ;;
-  esac
   if [ "$2" = "daemon" ]; then
     exe=$(readlink "/proc/$1/exe" 2>/dev/null)
     case "$exe" in
@@ -70,16 +71,24 @@ wait_boot() {
   i=0
   while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] && [ "$i" -lt 90 ]; do
     should_stop && return 1
-    sleep 2 9>&-
+    sleep 2
     i=$((i + 1))
   done
   return 0
 }
 supervise() {
-  command -v flock >/dev/null 2>&1 || { log "flock unavailable; refusing unsafe duplicate supervision"; return 1; }
-  # 子进程关闭 fd 9，不会继承这把锁
-  exec 9>"$DATA/.supervisor.lock" || return 1
-  flock -n 9 || return 0
+  if [ "${_FEATHER_SUP_LOCKED:-}" != "1" ]; then
+    [ -x "$BIN/feather" ] || { log "missing feather binary for supervision lock"; return 1; }
+    # 使用内建 Rust _lock 替代 shell flock，彻底规避 Android mksh FD_CLOEXEC 与 toybox/busybox 语法差异
+    shell=$(readlink "/proc/$$/exe" 2>/dev/null)
+    case "$shell" in
+      */busybox) _FEATHER_SUP_LOCKED=1 "$BIN/feather" _lock -n "$DATA/.supervisor.lock" "$shell" sh "$MODDIR/service.sh" --supervise ;;
+      *) _FEATHER_SUP_LOCKED=1 "$BIN/feather" _lock -n "$DATA/.supervisor.lock" sh "$MODDIR/service.sh" --supervise ;;
+    esac
+    rc=$?
+    [ "$rc" = "75" ] && return 0
+    return "$rc"
+  fi
   should_stop && return 0
   echo $$ > "$SUPPID" || return 1
   child=
@@ -104,13 +113,13 @@ supervise() {
     for policy in "${FEATHER_SYS_ROOT:-/sys}/devices/system/cpu/cpufreq"/policy*; do
       [ -d "$policy" ] && break 2
     done
-    sleep 1 9>&-
+    sleep 1
     tries=$((tries + 1))
   done
   delay=2
   while ! should_stop; do
     start_ts=$(date +%s 2>/dev/null || echo 0)
-    "$BIN/feather" run 9>&- >/dev/null 2>&1 &
+    "$BIN/feather" run >/dev/null 2>&1 &
     child=$!
     wait "$child"
     rc=$?
@@ -131,12 +140,20 @@ supervise() {
     log "daemon exited rc=$rc; retry in ${delay}s"
     remaining=$delay
     while [ "$remaining" -gt 0 ] && ! should_stop; do
-      sleep 1 9>&-
+      sleep 1
       remaining=$((remaining - 1))
     done
     [ "$delay" -lt 60 ] && delay=$((delay * 2))
     [ "$delay" -gt 60 ] && delay=60
   done
+}
+enable_in_config() {
+  # 用户显式执行 start/restart 时，若此前因「还原频率与参数」写入了 enable=0，自动恢复 enable=1
+  if [ -x "$BIN/feather" ] && [ -f "$DATA/config.ini" ]; then
+    if grep -Eq '^[[:space:]]*enable[[:space:]]*=[[:space:]]*0([[:space:]]|#|$)' "$DATA/config.ini"; then
+      FEATHER_DATA="$DATA" FEATHER_MODDIR="$MODDIR" "$BIN/feather" set enable 1 >/dev/null 2>&1 || true
+    fi
+  fi
 }
 start_supervisor() {
   should_stop && return 0
@@ -146,22 +163,29 @@ start_supervisor() {
     *) set -- sh "$MODDIR/service.sh" --supervise ;;
   esac
   if command -v setsid >/dev/null 2>&1; then
-    setsid "$@" 8>&- </dev/null >/dev/null 2>&1 &
+    _FEATHER_CTRL_LOCKED= _FEATHER_SUP_LOCKED= setsid "$@" </dev/null >/dev/null 2>&1 &
   else
-    "$@" 8>&- </dev/null >/dev/null 2>&1 &
+    _FEATHER_CTRL_LOCKED= _FEATHER_SUP_LOCKED= "$@" </dev/null >/dev/null 2>&1 &
   fi
 }
 case "${1:-boot}" in
   start|stop|restart)
-    command -v flock >/dev/null 2>&1 || { log "flock unavailable"; exit 1; }
-    exec 8>"$DATA/.control.lock" || exit 1
-    flock -x 8 || exit 1
+    if [ "${_FEATHER_CTRL_LOCKED:-}" != "1" ]; then
+      if [ -x "$BIN/feather" ]; then
+        export _FEATHER_CTRL_LOCKED=1
+        shell=$(readlink "/proc/$$/exe" 2>/dev/null)
+        case "$shell" in
+          */busybox) exec "$BIN/feather" _lock "$DATA/.control.lock" "$shell" sh "$MODDIR/service.sh" "$@" ;;
+          *) exec "$BIN/feather" _lock "$DATA/.control.lock" sh "$MODDIR/service.sh" "$@" ;;
+        esac
+      fi
+    fi
     ;;
 esac
 case "${1:-boot}" in
   stop) stop_all ;;
-  restart) stop_all && rm -f "$STOP" && start_supervisor ;;
-  start) rm -f "$STOP" && start_supervisor ;;
+  restart) stop_all && enable_in_config && rm -f "$STOP" && start_supervisor ;;
+  start) enable_in_config && rm -f "$STOP" && start_supervisor ;;
   ensure|boot) start_supervisor ;;
   --supervise) supervise ;;
   *) echo "usage: service.sh [start|stop|restart|ensure]" >&2; exit 2 ;;

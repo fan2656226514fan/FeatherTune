@@ -469,15 +469,133 @@ fn do_reset() -> i32 {
     0
 }
 
+/// 跨 shell 便携文件锁执行器：替代 `exec 8>file; flock -x 8`，避免 Android mksh 对高号 fd 默认加
+/// FD_CLOEXEC 导致 toybox flock 报 Bad file descriptor，且子进程经 O_CLOEXEC 绝不继承锁句柄。
+fn do_lock(args: &[String]) -> i32 {
+    let (nonblock, rest) = match args.first().map(|s| s.as_str()) {
+        Some("-n") => (true, &args[1..]),
+        _ => (false, args),
+    };
+    if rest.len() < 2 {
+        return 2;
+    }
+    let lock_path = &rest[0];
+    let f = match fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(lock_path) {
+        Ok(f) => f,
+        Err(_) => return 1,
+    };
+    let op = if nonblock { LOCK_EX | LOCK_NB } else { LOCK_EX };
+    if unsafe { flock(f.as_raw_fd(), op) } != 0 {
+        return if nonblock { 75 } else { 1 };
+    }
+    let cargs: Vec<std::ffi::CString> = match rest[1..].iter().map(|s| std::ffi::CString::new(s.as_str()).ok()).collect() {
+        Some(v) => v,
+        None => return 2,
+    };
+    let mut ptrs: Vec<*const std::ffi::c_char> = cargs.iter().map(|c| c.as_ptr()).collect();
+    ptrs.push(std::ptr::null());
+    let pid = unsafe { fork() };
+    if pid < 0 {
+        return 1;
+    }
+    if pid == 0 {
+        unsafe {
+            execvp(ptrs[0], ptrs.as_ptr());
+            _exit(127);
+        }
+    }
+    let mut status: CInt = 0;
+    loop {
+        let w = unsafe { waitpid(pid, &mut status, 0) };
+        if w == pid {
+            break;
+        }
+        if w < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(4) {
+                continue;
+            }
+            break;
+        }
+    }
+    drop(f);
+    if (status & 0x7f) != 0 {
+        128 + (status & 0x7f)
+    } else {
+        (status >> 8) & 0xff
+    }
+}
+
+/// 进程身份核验：替代 `tr '\000' ' ' < /proc/$pid/cmdline`，彻底规避 Android toybox tr
+/// 在目标进程刚退出（read 返回 -1/ESRCH）时 100% CPU 死循环卡死安装器或 stop_all 的缺陷。
+fn do_pid_is(args: &[String]) -> i32 {
+    if args.len() < 2 {
+        return 1;
+    }
+    let pid = atoi_safe(&args[0], 0) as i64;
+    if pid <= 1 || !pid_alive(pid) {
+        return 1;
+    }
+    let role = args[1].as_str();
+    let moddir = args.get(2).map(|s| s.as_str()).unwrap_or("");
+    let cmd = fs::read(format!("/proc/{}/cmdline", pid))
+        .map(|mut b| {
+            for x in &mut b {
+                if *x == 0 {
+                    *x = b' ';
+                }
+            }
+            String::from_utf8_lossy(&b).into_owned()
+        })
+        .unwrap_or_default();
+    match role {
+        "supervisor" => {
+            let own = !moddir.is_empty() && cmd.contains(&format!("{}/service.sh --supervise", moddir));
+            if own || cmd.contains("/feather_tune/service.sh --supervise") {
+                0
+            } else {
+                1
+            }
+        }
+        "daemon" => {
+            let own = !moddir.is_empty() && cmd.contains(&format!("{}/bin/feather run", moddir));
+            if own || cmd.contains("/feather_tune/bin/feather run") {
+                return 0;
+            }
+            let exe = fs::read_link(format!("/proc/{}/exe", pid))
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let own_exe = !moddir.is_empty()
+                && (exe == format!("{}/bin/feather", moddir) || exe == format!("{}/bin/feather (deleted)", moddir));
+            if own_exe
+                || exe.ends_with("/feather_tune/bin/feather")
+                || exe.ends_with("/feather_tune/bin/feather (deleted)")
+            {
+                0
+            } else {
+                1
+            }
+        }
+        _ => 1,
+    }
+}
+
 fn cli_main() -> i32 {
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() < 2 {
-        println!("usage: feather <run|start|stop|restart|status|doctor|adpf|mode|set|apply|restore|journal-restore|reset|pkg|apps|app|log|charge|power|boost|masks|journal|version>");
+        println!("usage: feather <run|start|stop|restart|status|doctor|adpf|mode|set|apply|restore|restore-sched|journal-restore|reset|pkg|apps|app|log|charge|power|boost|masks|journal|version>");
         return 2;
     }
     match argv[1].as_str() {
+        "_lock" => return do_lock(&argv[2..]),
+        "_pid-is" => return do_pid_is(&argv[2..]),
         "run" => return run_daemon(),
-        "start" => return cli_daemonize(),
+        "start" => {
+            cfg::cfg_load();
+            if st().c.enable == 0 {
+                let _ = cfg::cfg_set("enable", "1");
+            }
+            return cli_daemonize();
+        }
         "stop" => {
             do_stop();
             println!("stopped");
@@ -485,6 +603,10 @@ fn cli_main() -> i32 {
         }
         "restart" => {
             do_stop();
+            cfg::cfg_load();
+            if st().c.enable == 0 {
+                let _ = cfg::cfg_set("enable", "1");
+            }
             return cli_daemonize();
         }
         "reset" => return do_reset(),

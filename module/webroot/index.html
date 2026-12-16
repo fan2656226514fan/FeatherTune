@@ -18,14 +18,17 @@
       <h1>羽量调校</h1>
       <p id="subtitle">FeatherTune · 正在读取设备…</p>
     </div>
-    <button class="icon-btn" id="themeBtn" aria-label="主题">
+    <button class="icon-btn" id="themeBtn" aria-label="切换浅色与深色主题">
       <svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9Z"/></svg>
     </button>
   </header>
 
   <div id="mockbar" class="mockbar hidden">演示模式：未检测到 KernelSU 接口，数据为示例</div>
 
-  <div class="chips"><span class="chip" id="statusline">未连接</span></div>
+  <div class="chips">
+    <span class="chip" id="statusline">未连接</span>
+    <button class="chip warn hidden" id="resumeChip" type="button">已停用 · 点此恢复启用</button>
+  </div>
 
   <div class="card blocker hidden" id="blocker">
     <div class="blocker-head">
@@ -38,18 +41,18 @@
       <li>禁用 exec 的管理器：点模块“操作”打开授权浏览器界面；直接访问本机端口只可查看</li>
       <li>确认模块已安装并重启过；或执行 <code>su -c 'sh /data/adb/modules/feather_tune/bin/ctl.sh status'</code></li>
     </ul>
-    <button class="text-btn" id="btnRetry">重新连接</button>
+    <button class="text-btn" id="btnRetry" type="button">重新连接</button>
   </div>
 
   <!-- ================= 概览 ================= -->
   <section class="tab" id="tab-home">
-    <div class="hero card" id="hero">
+    <div class="hero card" id="hero" data-scene="daily">
       <div class="hero-top">
         <div>
           <span class="hero-label">当前场景</span>
           <div class="hero-name" id="profileName">读取中</div>
         </div>
-        <span class="pill off" id="runPill"><i class="dot"></i><span>未连接</span></span>
+        <button class="pill off" id="runPill" type="button"><i class="dot"></i><span>未连接</span></button>
       </div>
       <div class="hero-stats">
         <div class="hs"><b id="capPerf">—</b><span>性能簇上限</span></div>
@@ -60,15 +63,15 @@
 
     <div class="metrics">
       <div class="metric card">
-        <svg class="mi" viewBox="0 0 24 24"><rect x="2" y="7" width="17" height="10" rx="3"/><path d="M21 10v4"/></svg>
+        <span class="mi-badge batt"><svg viewBox="0 0 24 24"><rect x="2" y="7" width="17" height="10" rx="3"/><path d="M21 10v4"/></svg></span>
         <b id="mBattery">—</b><span>电量</span>
       </div>
       <div class="metric card">
-        <svg class="mi" viewBox="0 0 24 24"><path d="M14 14V5a2 2 0 0 0-4 0v9a4 4 0 1 0 4 0Z"/></svg>
+        <span class="mi-badge temp"><svg viewBox="0 0 24 24"><path d="M14 14V5a2 2 0 0 0-4 0v9a4 4 0 1 0 4 0Z"/></svg></span>
         <b id="mTemp">—</b><span>电池温度</span>
       </div>
       <div class="metric card">
-        <svg class="mi" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8"/></svg>
+        <span class="mi-badge fg"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8"/></svg></span>
         <b id="mFg">—</b><span id="mFgSub">前台应用</span>
       </div>
     </div>
@@ -109,10 +112,10 @@
       </div>
       <div class="row">
         <div class="row-main"><span class="row-title">闭环目标温度</span><span class="row-sub">速度型 PI 外环稳态目标（35.0–49.0℃）</span></div>
-        <span class="val" id="cvThVal">45.0℃</span>
+        <span class="val on" id="cvThVal">45.0℃</span>
       </div>
-      <div style="padding:0 16px 12px">
-        <input type="range" id="cvThermal" min="350" max="490" step="5" value="450">
+      <div class="slider-pad">
+        <input type="range" id="cvThermal" min="350" max="490" step="5" value="450" aria-label="闭环目标温度">
       </div>
       <div class="row">
         <div class="row-main"><span class="row-title">闭环控充状态</span><span class="row-sub" id="cvSub">—</span></div>
@@ -151,7 +154,7 @@
         <span class="val" id="stBoost">—</span>
       </div>
       <div class="row">
-        <div class="row-main"><span class="row-title">WebUI 通道</span><span class="row-sub">内核接口 / 本机端口</span></div>
+        <div class="row-main"><span class="row-title">WebUI 通道</span><span class="row-sub">内核直连 / 内核接口 / 本机端口</span></div>
         <span class="val" id="stTransport">—</span>
       </div>
     </div>
@@ -166,11 +169,11 @@
   <section class="tab hidden" id="tab-scene">
     <div class="segwrap">
       <div class="seg" id="modeSeg">
-        <button data-mode="auto" class="on">自动</button>
-        <button data-mode="daily">日常</button>
-        <button data-mode="battery">省电</button>
-        <button data-mode="game">游戏</button>
-        <button data-mode="perf">满速</button>
+        <button data-mode="auto" class="on" type="button">自动</button>
+        <button data-mode="daily" type="button">日常</button>
+        <button data-mode="battery" type="button">省电</button>
+        <button data-mode="game" type="button">游戏</button>
+        <button data-mode="perf" type="button">满速</button>
       </div>
     </div>
 
@@ -179,25 +182,25 @@
         <span class="row-title">省电强度</span>
         <span class="slider-val" id="intVal">50</span>
       </div>
-      <input type="range" id="intensity" min="0" max="100" step="5" value="50">
+      <input type="range" id="intensity" min="0" max="100" step="5" value="50" aria-label="省电强度">
       <div class="slider-legend"><span>更流畅</span><span>更省电</span></div>
       <p class="hint">强度作用于日常/省电/熄屏的空闲频率护栏，并同步微调日常/省电档 ADPF 非关键 worker 线程的 uclamp.max；触控、启动、满速与游戏不受削弱。</p>
     </div>
 
     <div class="section-title">游戏档策略</div>
     <div class="group card">
-      <div class="row" style="padding:14px 16px 6px">
+      <div class="row" style="padding:14px 16px 6px;min-height:auto">
         <div class="row-main">
           <span class="row-title">交给系统（官方调法）</span>
           <span class="row-sub">清理模块修改，不写频率、不绑核、不动 hmbird 参数</span>
         </div>
       </div>
-      <div class="segwrap" style="padding:0 16px 14px">
+      <div class="segwrap" style="padding:8px 16px 14px">
         <div class="seg" id="gameModeSeg">
-          <button data-gm="official" class="on">官方</button>
-          <button data-gm="adpf">ADPF</button>
-          <button data-gm="light">轻量</button>
-          <button data-gm="aggressive">激进</button>
+          <button data-gm="official" class="on" type="button">官方</button>
+          <button data-gm="adpf" type="button">ADPF</button>
+          <button data-gm="light" type="button">轻量</button>
+          <button data-gm="aggressive" type="button">激进</button>
         </div>
       </div>
       <p class="hint" style="padding:0 16px 14px;margin:0">
@@ -228,26 +231,26 @@
     </div>
   </section>
 
-  <!-- ================= 游戏 ================= -->
+  <!-- ================= 应用 ================= -->
   <section class="tab hidden" id="tab-apps">
     <div class="card game-head">
       <div>
         <span class="row-title">应用管理</span>
         <p class="hint" id="appCount">—</p>
       </div>
-      <button class="text-btn" id="appRefresh">刷新</button>
+      <button class="text-btn" id="appRefresh" type="button">刷新</button>
     </div>
 
     <div class="searchbar">
       <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-      <input id="appSearch" placeholder="搜索应用包名">
+      <input id="appSearch" placeholder="搜索应用名或包名" aria-label="搜索应用">
     </div>
 
-    <div class="segwrap">
+    <div class="segwrap" style="padding:2px 0 12px">
       <div class="seg" id="appFilter">
-        <button class="on" data-f="all">全部</button>
-        <button data-f="set">已配置</button>
-        <button data-f="game">游戏</button>
+        <button class="on" data-f="all" type="button">全部</button>
+        <button data-f="set" type="button">已配置</button>
+        <button data-f="game" type="button">游戏</button>
       </div>
     </div>
 
@@ -264,77 +267,96 @@
   </section>
 
   <!-- 应用策略底部弹层 -->
-  <div class="sheet hidden" id="appSheet">
+  <div class="sheet hidden" id="appSheet" role="dialog" aria-modal="true" aria-labelledby="sheetPkg">
     <div class="sheet-card">
+      <div class="sheet-handle"></div>
       <div class="sheet-head">
         <b id="sheetPkg">—</b>
-        <button class="text-btn" id="sheetClose">完成</button>
+        <button class="text-btn" id="sheetClose" type="button">完成</button>
       </div>
 
       <div class="seg" id="sheetMode">
-        <button data-m="follow">跟随场景</button>
-        <button data-m="game">游戏</button>
-        <button data-m="battery">省电</button>
-        <button data-m="custom">自定义</button>
+        <button data-m="follow" type="button">跟随场景</button>
+        <button data-m="game" type="button">游戏</button>
+        <button data-m="battery" type="button">省电</button>
+        <button data-m="custom" type="button">自定义</button>
       </div>
 
       <div id="sheetCustom" class="hidden">
         <div class="slider">
           <div class="lab"><span>性能簇上限</span><b id="vPerf">100%</b></div>
-          <input type="range" id="sPerf" min="30" max="100" step="1" value="100">
+          <input type="range" id="sPerf" min="30" max="100" step="1" value="100" aria-label="性能簇上限">
         </div>
         <div class="slider">
           <div class="lab"><span>超大核上限</span><b id="vPrime">100%</b></div>
-          <input type="range" id="sPrime" min="30" max="100" step="1" value="100">
+          <input type="range" id="sPrime" min="30" max="100" step="1" value="100" aria-label="超大核上限">
         </div>
         <div class="slider">
           <div class="lab"><span>频率地板</span><b id="vFloor">0%</b></div>
-          <input type="range" id="sFloor" min="0" max="80" step="1" value="0">
+          <input type="range" id="sFloor" min="0" max="80" step="1" value="0" aria-label="频率地板">
         </div>
-        <div class="row" style="padding:14px 0 0">
+        <div class="row">
           <div class="row-main"><span class="row-title">套用线程归位规则</span><span class="row-sub">按 rules.conf 给该应用分核</span></div>
           <label class="switch"><input type="checkbox" id="sThreads" checked><i></i></label>
         </div>
       </div>
 
-      <div class="row" style="padding:14px 0 0">
+      <div class="row">
         <div class="row-main"><span class="row-sub">改动立即生效，不需要重启守护进程</span></div>
-        <button class="text-btn" id="sheetReset">恢复跟随</button>
+        <button class="text-btn" id="sheetReset" type="button">恢复跟随</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 充电期还原确认底部弹层 -->
+  <div class="sheet hidden" id="restoreSheet" role="dialog" aria-modal="true" aria-labelledby="restoreSheetTitle">
+    <div class="sheet-card">
+      <div class="sheet-handle"></div>
+      <div class="sheet-head">
+        <b id="restoreSheetTitle">当前正在执行充电控制</b>
+      </div>
+      <p class="sheet-desc" id="restoreSheetMsg">检测到快充闭环或充电保护正处于激活态。推荐仅还原调度与频率参数（保持当前充电会话不断流），或执行安全软移交并停用模块。</p>
+      <div class="sheet-actions">
+        <button class="sheet-btn primary" id="btnRestoreSched" type="button">仅还原调度，保留当前充电</button>
+        <button class="sheet-btn danger" id="btnRestoreAll" type="button">全部停用并软移交原厂充电</button>
+        <button class="sheet-btn" id="btnRestoreCancel" type="button">取消</button>
       </div>
     </div>
   </div>
 
   <!-- ================= 设置 ================= -->
   <section class="tab hidden" id="tab-settings">
+    <div class="section-title" style="padding-top:6px">控制与诊断</div>
     <div class="group card">
-      <button class="row btn-row" id="btnRestart"><div class="row-main"><span class="row-title">重启守护进程</span><span class="row-sub">改动异常时用</span></div><svg class="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
-      <button class="row btn-row" id="btnRestore"><div class="row-main"><span class="row-title">还原频率与参数</span><span class="row-sub">立刻停手，不留限频</span></div><svg class="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
-      <button class="row btn-row" id="btnDoctor"><div class="row-main"><span class="row-title">环境诊断</span><span class="row-sub">节点/调速器/hmbird 全量检测</span></div><svg class="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
-      <button class="row btn-row" id="btnLog"><div class="row-main"><span class="row-title">查看日志</span><span class="row-sub">最近 60 行</span></div><svg class="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+      <button class="row btn-row" id="btnRestart" type="button"><div class="row-main"><span class="row-title" id="restartTitle">重启守护进程</span><span class="row-sub" id="restartSub">改动异常或已停用时可一键恢复启用</span></div><svg class="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+      <button class="row btn-row" id="btnRestore" type="button"><div class="row-main"><span class="row-title">还原频率与参数</span><span class="row-sub">立刻停手，不留限频与线程夹紧</span></div><svg class="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+      <button class="row btn-row" id="btnAdpf" type="button"><div class="row-main"><span class="row-title">ADPF 闭环遥测</span><span class="row-sub">实时热裕量、uclamp 与原生协同统计</span></div><svg class="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+      <button class="row btn-row" id="btnDoctor" type="button"><div class="row-main"><span class="row-title">环境诊断</span><span class="row-sub">节点 / 调速器 / hmbird / 充电全量检测</span></div><svg class="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+      <button class="row btn-row" id="btnLog" type="button"><div class="row-main"><span class="row-title">查看日志</span><span class="row-sub">最近 60 行运行记录</span></div><svg class="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
     </div>
 
     <div class="card codebox" id="outputBox" hidden><pre id="output"></pre></div>
 
     <div class="section-title">关于</div>
     <div class="card about">
-      <p><b>羽量调校 FeatherTune v3.0.0</b></p>
+      <p><b>羽量调校 FeatherTune v3.0.1</b></p>
       <p class="hint">面向 Snapdragon SM8850（一加 15 等）的 Google ADPF 范式主调度与多协议闭环控充。基于 Rust 单线程事件循环与单轴 sched_setattr(uclamp) 非对称 PID 闭环、热裕量外环与原生 ADPF 防踩协同；游戏默认交还风驰（可选 ADPF 接管）；可选 UFCS/PPS 恒压加速与可逆 cvchg.ko。所有改动记入持久化还原日志，崩溃/停用/卸载均完整还原。</p>
-      <p class="hint">兼容 Android 15–17 · KernelSU / Magisk / APatch · 元模块环境<br>WebUI 双通道：内核接口 / <code>http://127.0.0.1:7891/</code></p>
+      <p class="hint">兼容 Android 15–17 · KernelSU / SukiSU / Magisk / APatch · 元模块环境<br>ColorOS 17 水生风格 · WebUI 通道：内核直连 / <code>http://127.0.0.1:7891/</code></p>
     </div>
   </section>
 
-  <!-- ================= 底部导航 ================= -->
-  <nav class="tabbar">
-    <button class="tabbtn on" data-tab="home">
+  <!-- ================= 悬浮液态玻璃底栏 ================= -->
+  <nav class="tabbar" aria-label="主导航">
+    <button class="tabbtn on" data-tab="home" type="button">
       <svg viewBox="0 0 24 24"><path d="M4 11 12 4l8 7v8a1 1 0 0 1-1 1h-5v-6H10v6H5a1 1 0 0 1-1-1Z"/></svg><span>概览</span>
     </button>
-    <button class="tabbtn" data-tab="scene">
+    <button class="tabbtn" data-tab="scene" type="button">
       <svg viewBox="0 0 24 24"><path d="M4 17c3-6 5-9 8-9s5 3 8 9"/><path d="M4 20h16"/></svg><span>场景</span>
     </button>
-    <button class="tabbtn" data-tab="apps">
+    <button class="tabbtn" data-tab="apps" type="button">
       <svg viewBox="0 0 24 24"><rect x="3" y="4" width="7" height="7" rx="2"/><rect x="14" y="4" width="7" height="7" rx="2"/><rect x="3" y="15" width="7" height="7" rx="2"/><rect x="14" y="15" width="7" height="7" rx="2"/></svg><span>应用</span>
     </button>
-    <button class="tabbtn" data-tab="settings">
+    <button class="tabbtn" data-tab="settings" type="button">
       <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2 2M16.4 16.4l2 2M18.4 5.6l-2 2M7.6 16.4l-2 2"/></svg><span>设置</span>
     </button>
   </nav>

@@ -173,7 +173,7 @@ fn cmd_status() -> String {
         t = t
             .lines()
             .filter(|l| !l.starts_with("runner=") && !l.starts_with("pid="))
-            .map(|l| if l.starts_with("profile=") && !l.contains("off") { "profile=stopped".to_string() } else { l.to_string() })
+            .map(|l| if l.starts_with("profile=") && l != "profile=off" { "profile=stopped".to_string() } else { l.to_string() })
             .collect::<Vec<_>>()
             .join("\n");
         t.push('\n');
@@ -512,21 +512,39 @@ pub fn run_cmd(line: &str) -> String {
     match cmd {
         "status" => cmd_status(),
         "doctor" | "probe" => cmd_doctor(),
-        "apply" => apply_now(),
+        "apply" => {
+            st().rt.sched_paused = false;
+            apply_now()
+        }
         "mode" => match args.get(1) {
             Some(m) => match cfg_set("mode", m) {
-                Ok(()) => apply_now(),
+                Ok(()) => {
+                    st().rt.sched_paused = false;
+                    apply_now()
+                }
                 Err(e) => format!("err={}\n", if e == "bad_value" { "bad_mode" } else { e }),
             },
             None => "err=usage\n".into(),
         },
         "set" => match (args.get(1), args.get(2)) {
             (Some(k), Some(v)) => match cfg_set(k, v) {
-                Ok(()) => apply_now(),
+                Ok(()) => {
+                    if matches!((*k, *v), ("enable", "1") | ("mode", _) | ("adpf_enable", "1")) {
+                        st().rt.sched_paused = false;
+                    }
+                    apply_now()
+                }
                 Err(e) => format!("err={}\n", e),
             },
             _ => "err=usage\n".into(),
         },
+        "restore-sched" => {
+            if st().daemon {
+                policy::restore_sched_only();
+                state_write(true);
+            }
+            "ok=restored_sched\n".into()
+        }
         "restore" => {
             if cfg_set("enable", "0").is_err() {
                 return "err=write\n".into();

@@ -2,6 +2,24 @@
 
 版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，ADPF 主调度设计见 [ADPF_v3.md](docs/ADPF_v3.md)，v2 重构依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)。
 
+## v3.0.1 · 2026-12-16
+
+针对真机反馈集中修复 4 项核心问题并新增充电期安全还原防护，同时以 ColorOS 17 水生设计语言翻新 WebUI：
+
+- **修复点击「还原频率与参数」后重启守护进程报 `flock: flock: Bad file descriptor` 且无法重新启用**：
+  - 根因：Android `mksh` 对 `exec 8>`/`exec 9>` 打开的高位 FD 默认置 `FD_CLOEXEC`，且 `toybox flock` 仅接受数字 FD；同时 `restore` 会落盘 `enable=0`，但 `service.sh restart` 从未将其改回 `enable=1`。
+  - 修复：在静态 Rust 二进制内新增跨环境独占文件锁 `feather _lock [-n] <lockfile> <cmd...>` 与进程核验 `feather _pid-is <pid> <role> [moddir]`，彻底取代 `service.sh` 中对外部 `flock`、高位 FD 与 `tr '\000' ' ' < /proc/$pid/cmdline` 的依赖（一并消除覆盖升级停进程时 Android `toybox tr` 遇 `ESRCH` 引发 100% CPU 卡死安装器的隐患）；手动执行 `service.sh start/restart` 与 `feather start/restart` 时自动将 `enable=0` 恢复为 `1`（开机 `boot`/`ensure` 保持尊重 `enable=0`）；WebUI 顶部状态胶囊与状态栏新增一键「恢复启用」入口。
+- **修复卸载模块未清理配置目录 `/data/adb/feather/`**：
+  - `module/uninstall.sh` 在停守护进程、回放还原日志并卸载 `cvchg.ko` 后，带路径防误删护栏彻底清理 `$DATA`（`/data/adb/feather/`），避免重装模块后自动继承旧配置。
+- **修复自定义温度墙（如 49℃）触发降功率后，回温至安全区间（如 43℃ @ 80% 电量）功率卡死 ~10W 不恢复**：
+  - `rust/cvchg.rs`：放宽 `cv_only` 解锁电压迟滞（`setpoint-15mV`，回温低流时 3 次即解锁，解决 80% 电量轻载 `~4505mV` 永久卡在 `cv_only` 的死锁）；温控外环新增明显回温快恢复档（较目标低 `≥2.0℃` 时放宽至 `+80mA/s`、容忍 `slope60<=5` 并解除低电流 Anti-Windup 误拦截）；恒压 PID 新增回温安全区允许上调并保证 UFCS 50mA 步进不被截断；`TIMER_RESET` 新增温控后卡低流自愈触发（60s 后主动重协商，不再需要拔插线）。
+  - `rust/charge.rs`：兼容限流模式降温至 `<= charge_resume_temp` 时不再被温控曲线锁在低挡，`set_pct(100)` 完整撤销 `battery/current_now` 限流投票，且基准电流优先读取 `oplus_chg/common/adapter_power` 避开 500mA `usb/current_max` 误判。
+- **新增充电期「还原频率与参数」全链路安全防护**：
+  - **WebUI 二次分流确认**：检测到正在执行 UFCS/PPS 快充闭环、兼容限流、过压保护或插线加载 `cvchg.ko` 时，点击「还原频率与参数」弹出底部确认弹层，提供「仅还原调度，保留当前充电」（新增 `restore-sched` / `/restore-sched`，暂停调度与 ADPF 但不中断当前充电会话，可一键恢复）与「全部停用并软移交原厂充电」双路径。
+  - **后端安全软移交**：`release_session()` 严格按 `mmi_restore()`（防打断 2s `TIMER_RESET`）→ 先归还 `VOT_NODES` 给原厂 → 再清零 4 处内核钩子顺序执行；插线期 `restore` 仅归零钩子 `0000` 旁路并延后至拔线/退出时再 `rmmod cvchg`；若正处于 `FAILSAFE` 电芯过压锁存且插线高压（`≥4200mV`），`restore` 强制保留 `CHG_DISABLE=1`（同时避免 `journal::restore_all` 误撤）直至拔线或电芯回落安全电压，杜绝裸奔。
+- **ColorOS 17 水生风格 WebUI 全面翻新**：
+  - 采用 CSS `@layer`、Squircle 超椭圆卡片、随场景流动的 Hero 光晕与数值托盘、柔色图标瓷砖、悬浮液态玻璃胶囊底栏、自适应滑条进度轨道、`color-scheme` 深浅色精准联动及完整无障碍焦点与降动效支持；设置页补齐「ADPF 闭环遥测」快捷入口；延续零 `innerHTML` 与严格 CSP。
+
 ## v3.0.0 · 2026-12-16
 
 将 Google ADPF（Android Dynamic Performance Framework）核心范式全面改造为 FeatherTune 主调度引擎（纯静态 Rust 用户态，默认开启 `adpf_enable=1`，零第三方依赖、伪回锁安全），并通过独立安全与性能代码审计（全部 4 P0 + 8 P1 + 6 P2 修复）与一加 15 ColorOS 17 真机系统调用实测。

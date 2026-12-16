@@ -240,14 +240,19 @@ fn pct_for_temp(temp: i64) -> i32 {
 }
 
 fn base_ma() -> i64 {
-    if st().chg.base_ma > 0 {
+    if st().chg.base_ma >= 1500 {
         return st().chg.base_ma;
     }
+    // 优先读取一加适配器功率推算，避免 usb/current_max 仅报 500mA 时误按 500mA 算限流
+    let ap_mw = rdnum(&format!("{}/class/oplus_chg/common/adapter_power", st().p.sys));
+    if ap_mw >= 15_000 {
+        return (ap_mw / 11).clamp(1500, 10900);
+    }
     let ua = rdnum(&ps("usb/current_max"));
-    if ua > 0 {
+    if ua >= 1_500_000 {
         ua / 1000
     } else {
-        3000
+        st().chg.base_ma.max(3000)
     }
 }
 
@@ -256,6 +261,12 @@ fn set_pct(pct: i32) {
         return;
     }
     let n = st().chg.cur.clone();
+    // 回到 100% 且使用 charger v2 (current_now) 时，直接彻底取消投票并清 journal，保证完整恢复原厂满功率
+    if n.kind == 2 && pct >= 100 {
+        release_cur();
+        st().chg.last_pct = 100;
+        return;
+    }
     let release_val = if n.kind == 2 {
         "0".to_string()
     } else if let Some(orig) = journal::orig_of(&n.path) {
@@ -366,7 +377,13 @@ pub fn charge_tick(charging: bool, screen: bool) {
     if v2_screen_on {
         return;
     }
-    let mut pct = if soc >= st().c.charge_knee_soc as i64 { pct_for_temp(temp) } else { 100 };
+    // 温度已回落至安全恢复线（<= charge_resume_temp）时彻底放开为 100% 取消限流投票，
+    // 避免 49℃ 触发温度墙降功率后降回 43℃ 仍被 charge_curve 42℃ 档压在低功率
+    let mut pct = if soc >= st().c.charge_knee_soc as i64 && temp > st().c.charge_resume_temp as i64 {
+        pct_for_temp(temp)
+    } else {
+        100
+    };
     pct = pct.min(gear_pct(g));
     set_pct(pct);
 }

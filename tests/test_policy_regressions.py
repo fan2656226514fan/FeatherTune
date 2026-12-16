@@ -300,6 +300,165 @@ class PolicyRegressions(unittest.TestCase):
         self.assertEqual(self.uclamp("background"), "max")
         self.assertFalse((self.data / ".restore.journal").exists())
 
+    def test_lock_helper_and_service_restart_re_enables_after_restore(self):
+        lockf = self.data / ".test.lock"
+        # 1. feather _lock 独占锁 + -n 非阻塞冲突返回 75
+        holder = subprocess.Popen(
+            [str(self.binary), "_lock", str(lockf), "sh", "-c", "sleep 1.2"],
+            env=self.env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            wait_for(lambda: subprocess.run(
+                [str(self.binary), "_lock", "-n", str(lockf), "true"],
+                env=self.env,
+                capture_output=True,
+                timeout=3,
+            ).returncode == 75, 2.0, "non-blocking _lock returns 75 while held")
+        finally:
+            holder.wait(timeout=4)
+        r_ok = subprocess.run(
+            [str(self.binary), "_lock", "-n", str(lockf), "true"],
+            env=self.env,
+            capture_output=True,
+            timeout=3,
+        )
+        self.assertEqual(r_ok.returncode, 0)
+
+        # 1b. feather _pid-is 不使用 toybox tr：能精准识别自有进程、拒绝无关/已退出 PID，且 service.sh 不再含 tr /proc 管道
+        svc_src = (ROOT / "module/service.sh").read_text(encoding="utf-8")
+        svc_code = "\n".join(l for l in svc_src.splitlines() if not l.lstrip().startswith("#"))
+        self.assertNotIn("tr '\\000'", svc_code, "service.sh 严禁使用 toybox tr 读取 /proc/cmdline")
+        self.assertEqual(
+            subprocess.run([str(self.binary), "_pid-is", str(os.getpid()), "daemon", str(self.moddir)], env=self.env, timeout=3).returncode,
+            1,
+        )
+        self.assertEqual(
+            subprocess.run([str(self.binary), "_pid-is", "999999", "daemon", str(self.moddir)], env=self.env, timeout=3).returncode,
+            1,
+        )
+
+        # 2. 完整模拟：通过 service.sh start 启动，restore 写入 enable=0 后，
+        #    service.sh restart 不再报 flock EBADF 且自动恢复 enable=1 并拉起 daily 调度
+        self.fg(1111, 5555)
+        getprop = self.root / "bin/getprop"
+        getprop.write_text('#!/bin/sh\n[ "$1" = "sys.boot_completed" ] && echo 1\nexit 0\n', encoding="utf-8")
+        getprop.chmod(0o755)
+
+        shutil.copy(ROOT / "module/service.sh", self.moddir / "service.sh")
+        (self.moddir / "service.sh").chmod(0o755)
+        (self.moddir / "bin").mkdir(exist_ok=True)
+        shutil.copy(self.binary, self.moddir / "bin/feather")
+        (self.moddir / "bin/feather").chmod(0o755)
+        shutil.copytree(ROOT / "module/etc", self.moddir / "etc", dirs_exist_ok=True)
+
+        try:
+            r_start = subprocess.run(
+                ["sh", str(self.moddir / "service.sh"), "start"],
+                env=self.env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_start.returncode, 0, r_start.stdout + r_start.stderr)
+            wait_for(lambda: (self.data / "control.sock").exists(), 5, "service.sh start socket")
+            wait_for(lambda: self.status().get("profile") == "daily", 5, "daily profile after service.sh start")
+            wait_for(lambda: self.caps()[0] == "2611200", 4, "daily cap before restore")
+
+            self.assertIn("ok=restored", self.cmd("restore"))
+            wait_for(lambda: self.status().get("profile") == "off", 3, "off after restore")
+            self.assertIn("enable=0", (self.data / "config.ini").read_text(encoding="utf-8"))
+
+            r_rst = subprocess.run(
+                ["sh", str(self.moddir / "service.sh"), "restart"],
+                env=self.env,
+                capture_output=True,
+                text=True,
+                timeout=12,
+            )
+            self.assertEqual(r_rst.returncode, 0, r_rst.stdout + r_rst.stderr)
+            self.assertNotIn("Bad file descriptor", r_rst.stdout + r_rst.stderr)
+            self.assertIn("enable=1", (self.data / "config.ini").read_text(encoding="utf-8"))
+            wait_for(lambda: (self.data / "control.sock").exists() and self.status().get("profile") == "daily", 6, "daily resumed after service.sh restart")
+            wait_for(lambda: self.caps()[0] == "2611200", 4, "daily cap re-applied after restart")
+        finally:
+            subprocess.run(
+                ["sh", str(self.moddir / "service.sh"), "stop"],
+                env=self.env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+
+    def test_uninstall_removes_data_dir_and_keeps_safety_guard(self):
+        shutil.copy(ROOT / "module/service.sh", self.moddir / "service.sh")
+        shutil.copy(ROOT / "module/uninstall.sh", self.moddir / "uninstall.sh")
+        (self.moddir / "bin").mkdir(exist_ok=True)
+        shutil.copy(self.binary, self.moddir / "bin/feather")
+        (self.moddir / "bin/feather").chmod(0o755)
+        (self.data / "webui.token").write_text("deadbeef\n", encoding="utf-8")
+        r = subprocess.run(
+            ["sh", str(self.moddir / "uninstall.sh")],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(self.data.exists(), "uninstall.sh 必须彻底清理 $DATA 目录")
+        uninstall_src = (ROOT / "module/uninstall.sh").read_text(encoding="utf-8")
+        self.assertIn('"/data/adb"', uninstall_src)
+
+    def test_restore_sched_releases_cpu_keeps_charging_and_resumes(self):
+        ps = self.fake / "sys/class/power_supply/battery"
+        usb = self.fake / "sys/class/power_supply/usb"
+        self.fg(1111, 5555)
+        self.start("daily")
+        self.cmd("set charge_ctrl 1")
+        (usb / "online").write_text("1\n")
+        (ps / "capacity").write_text("50\n")
+        (ps / "temp").write_text("500\n")
+        (ps / "status").write_text("Charging\n")
+        wait_for(lambda: self.caps()[0] == "2611200", 4, "daily cap")
+        wait_for(lambda: (ps / "constant_charge_current_max").read_text().strip() == "4500000", 4, "charge limit active")
+
+        # 仅还原调度：CPU/uclamp 必须立即放开并持续保持 sched_off，但充电控制不被打断
+        self.assertIn("ok=restored_sched", self.cmd("restore-sched"))
+        self.assertEqual(self.status().get("profile"), "sched_off")
+        self.assertEqual(self.caps(), ("3628800", "4608000"))
+        self.assertEqual(self.uclamp("background"), "max")
+        self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "4500000")
+
+        time.sleep(2.2)
+        self.assertEqual(self.status().get("profile"), "sched_off", "周期 tick 不应擅自重新接管已暂停的调度")
+        self.assertEqual(self.caps(), ("3628800", "4608000"))
+        self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "4500000")
+
+        # 一键恢复启用 -> 立即回到 daily
+        self.cmd("set enable 1")
+        wait_for(lambda: self.status().get("profile") == "daily", 3, "daily resumed")
+        wait_for(lambda: self.caps()[0] == "2611200", 3, "daily cap resumed")
+
+    def test_legacy_charge_ctrl_49c_to_43c_restores_full_power(self):
+        ps = self.fake / "sys/class/power_supply/battery"
+        usb = self.fake / "sys/class/power_supply/usb"
+        self.fg(1111, 5555)
+        self.start("daily")
+        self.cmd("set charge_ctrl 1")
+        self.cmd("set charge_temp_wall 49")
+        self.cmd("set charge_resume_temp 45")
+        (usb / "online").write_text("1\n")
+        (ps / "capacity").write_text("80\n")
+        (ps / "temp").write_text("490\n")
+        (ps / "status").write_text("Charging\n")
+        wait_for(lambda: int(self.status().get("chg_last_pct", "100")) < 100, 4, "49C throttled")
+
+        # 降温回 43°C（<= charge_resume_temp=45）：应直接恢复 100%，不被 42:66 温控曲线卡死
+        (ps / "temp").write_text("430\n")
+        wait_for(lambda: self.status().get("chg_last_pct") == "100", 4, "43C recovers to 100%")
+        self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "6000000")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

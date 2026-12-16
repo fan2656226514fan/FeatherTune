@@ -1371,11 +1371,11 @@ fn apply_votes(now: u64) {
 
 // ------------------------------------------------------------ 外部事件与主入口 ----
 fn is_enabled_for_scene() -> Option<(&'static str, AdpfProfile)> {
-    if st().c.enable == 0 || st().c.adpf_enable == 0 || !st().rt.screen {
+    if st().c.enable == 0 || st().c.adpf_enable == 0 || st().rt.sched_paused || !st().rt.screen {
         return None;
     }
     let cur = st().rt.cur.clone();
-    if cur.is_empty() || cur == "off" || cur == "sleep" {
+    if cur.is_empty() || cur == "off" || cur == "sched_off" || cur == "sleep" {
         return None;
     }
     let game_adpf = cur == "game" && st().c.game_mode == "adpf";

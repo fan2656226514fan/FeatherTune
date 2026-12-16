@@ -344,6 +344,7 @@ pub fn http_handle(stream: TcpStream) {
         "/doctor" => "doctor".into(),
         "/apply" => "apply".into(),
         "/restore" => "restore".into(),
+        "/restore-sched" => "restore-sched".into(),
         "/labels" => "labels".into(),
         "/apps" => "apps".into(),
         "/adpf" => "adpf".into(),

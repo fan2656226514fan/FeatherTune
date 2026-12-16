@@ -119,7 +119,7 @@ pub fn decide(screen: bool) -> (String, String) {
 
 /// 迟滞：进游戏/亮屏要快，出游戏/熄屏要稳
 fn hysteresis_ms(cur: &str, want: &str) -> u64 {
-    let instant = cur.is_empty() || cur == "off" || st().c.mode != "auto" || want == "game" || cur == "sleep";
+    let instant = cur.is_empty() || cur == "off" || cur == "sched_off" || st().c.mode != "auto" || want == "game" || cur == "sleep";
     if instant {
         0
     } else if cur == "game" || want == "sleep" {
@@ -192,7 +192,7 @@ pub fn apply_profile(name: &str) {
 /// 根据场景 + 交互状态计算并写入上限（只在值变化时写）
 pub fn update_caps(now: Instant) {
     let name = st().rt.cur.clone();
-    if name.is_empty() || name == "off" {
+    if name.is_empty() || name == "off" || name == "sched_off" || st().rt.sched_paused {
         return;
     }
     let sp = spec(&name);
@@ -210,8 +210,28 @@ pub fn update_caps(now: Instant) {
     logv(&format!("caps: {} perf={}% prime={}%{}", name, pp, pr, if lift { "（交互放开）" } else { "" }));
 }
 
+/// 仅还原调度相关改动（CPU 上限/地板、ADPF 线程 uclamp、cgroup、boost、hmbird、I/O），
+/// 不中断当前正在进行的充电闭环或过压/高温充电保护；并保持调度暂停直至用户恢复启用或切换场景。
+pub fn restore_sched_only() {
+    crate::adpf::restore_all();
+    tune::uclamp_restore();
+    tune::boost_restore();
+    hmbird::restore();
+    freq::release_all();
+    tune::io_tune(false);
+    st().rt.sched_paused = true;
+    st().rt.cur = "sched_off".into();
+    st().rt.reason = "restore-sched".into();
+    st().rt.interactive = false;
+    st().rt.touch_down = false;
+    st().rt.burst_until = None;
+    st().rt.cap_pct = (100, 100);
+    logmsg("restore-sched: 已还原全部调度与频率修改并暂停调度（保留当前充电会话）");
+}
+
 /// 完整还原（停用、退出、restore 命令）
 pub fn restore_all() {
+    st().rt.sched_paused = false;
     crate::adpf::restore_all();
     tune::uclamp_restore();
     tune::boost_restore();
@@ -220,7 +240,11 @@ pub fn restore_all() {
     tune::io_tune(false);
     crate::cvchg::cvchg_restore_all();
     charge::charge_restore();
-    let left = crate::journal::restore_all();
+    let left = if crate::cvchg::is_failsafe_guard_active() {
+        crate::journal::restore_where(|p| !p.contains("/CHG_DISABLE/"))
+    } else {
+        crate::journal::restore_all()
+    };
     if left > 0 {
         logv(&format!("restore: 额外还原 {} 项", left));
     }
@@ -230,7 +254,7 @@ pub fn restore_all() {
 
 // ------------------------------------------------------------ 事件处理 ----
 pub fn on_touch(now: Instant, down: Option<bool>) {
-    if st().c.touch_aware == 0 {
+    if st().c.enable == 0 || st().c.touch_aware == 0 || st().rt.sched_paused {
         return;
     }
     st().rt.touch_last = Some(now);
@@ -300,6 +324,12 @@ pub fn evaluate(now: Instant, force: bool) -> Option<Instant> {
         if st().rt.cur != "off" {
             restore_all();
             st().rt.cur = "off".into();
+        }
+        return None;
+    }
+    if st().rt.sched_paused {
+        if st().rt.cur != "sched_off" {
+            restore_sched_only();
         }
         return None;
     }

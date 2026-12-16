@@ -497,6 +497,83 @@ class CvChgTests(unittest.TestCase):
         self.assertEqual(self.kparam("warm_hook"), "0")
         self.assertEqual(self.kparam("pdo_hook"), "0")
 
+    def test_13_thermal_49c_to_43c_80soc_recovers_power(self):
+        """After thermal derating & cv_only at 80% SOC, cooling back to 43C (vbat=4505mV) unlatches cv_only and ramps power back up."""
+        # Simulate a ~30W (3400mA cap) charging session at 80% SOC matching the user's real 49C -> 43C scenario
+        write_text(self.fake.sys / "class/oplus_chg/common/adapter_power", "33000\n")
+        write_text(self.fake.sys / "class/oplus_chg/common/cpa_power", "33000\n")
+        self.start_daemon()
+        self.cli("set", "cvchg_thermal_target", "480")
+        self.fake.set_sample(vbat_mv=4320, ibat_ma=-3100, soc=80, temp01=440, online=1, chgtype=15, vbus_mv=9200)
+        self.cli("set", "cvchg_enable", "1")
+        self.assertEqual(self.kv("status")["cvchg_engaged"], "1")
+
+        # Hit thermal wall (49.5C) + high-current voltage polarization (4535mV >= vbat_cv_only=4530mV)
+        # so both cv_only latches and thermal/PID drive ceiling + target down toward 10W floor.
+        for ib in (-2800, -2000, -1400, -1000):
+            self.fake.set_sample(vbat_mv=4535, ibat_ma=ib, soc=80, temp01=495, online=1, chgtype=15, vbus_mv=9200)
+            time.sleep(0.55)
+        st_hot = self.kv("status")
+        self.assertEqual(st_hot["cvchg_phase"], "cv_only", f"expected cv_only at 4535mV: {st_hot}")
+        ceil_hot = int(st_hot["cvchg_ceiling_ma"])
+        tgt_hot = int(st_hot["cvchg_target_ma"])
+
+        # Cool back down to 43.0C at 80% SOC, light-load vbat=4505mV (< setpoint-15=4515mV, previously deadlocked!).
+        # Pulse tiny vbat jitter (4505/4504) so gauge_fresh triggers every cycle as on real BQ/SGM fuel gauge.
+        for step in range(8):
+            vb = 4505 if step % 2 == 0 else 4504
+            self.fake.set_sample(vbat_mv=vb, ibat_ma=-1000 - step * 10, soc=80, temp01=430, online=1, chgtype=15, vbus_mv=9200)
+            time.sleep(0.55)
+
+        st_cool = self.kv("status")
+        self.assertEqual(st_cool["cvchg_phase"], "engaged", f"cv_only must unlatch after cooling to 43C @ 4505mV: {st_cool}")
+        self.assertGreater(
+            int(st_cool["cvchg_ceiling_ma"]),
+            ceil_hot,
+            f"thermal ceiling must recover when cooled to 43C: hot={ceil_hot} cool={st_cool['cvchg_ceiling_ma']}",
+        )
+        self.assertGreater(
+            int(st_cool["cvchg_target_ma"]),
+            tgt_hot + 150,
+            f"target_current must climb out of 10W stall when cooled to 43C: hot={tgt_hot} cool={st_cool['cvchg_target_ma']}",
+        )
+
+    def test_14_restore_while_charging_soft_handover_and_failsafe_guard(self):
+        """Calling restore during FAILSAFE overvoltage releases hooks/votables in safe order while retaining CHG_DISABLE=1 until unplugged."""
+        self.start_daemon()
+        self.cli("set", "cvchg_enable", "1")
+        self.assertEqual(self.kv("status")["cvchg_engaged"], "1")
+
+        # Trigger instant FAILSAFE latch (>= 4575mV)
+        self.fake.set_sample(vbat_mv=4580, ibat_ma=-2000, soc=92, temp01=390, online=1, chgtype=15, vbus_mv=9200)
+        self.cli("apply")
+        self.assertEqual(self.kv("status")["cvchg_phase"], "failsafe")
+        self.assertEqual(self.vot_active("CHG_DISABLE"), "1")
+
+        # User clicks "restore" while charger is still plugged and battery is still >= 4200mV (4480mV)
+        self.fake.set_sample(vbat_mv=4480, ibat_ma=0, soc=92, temp01=385, online=1, chgtype=15, vbus_mv=9200)
+        out = self.cli("restore")
+        self.assertIn("ok=restored", out)
+        st_rst = self.kv("status")
+        self.assertEqual(st_rst["profile"], "off")
+        self.assertEqual(st_rst["cvchg_phase"], "failsafe")
+        # All charging control votables and kernel hooks cleared, EXCEPT CHG_DISABLE=1 overvoltage shield
+        self.assertEqual(self.vot_active("UFCS_CURR"), "0")
+        self.assertEqual(self.vot_active("COOL_DOWN"), "0")
+        self.assertEqual(self.vot_active("FV_MAX"), "0")
+        self.assertEqual(self.kparam("ladder_hook"), "0")
+        self.assertEqual(self.kparam("warm_hook"), "0")
+        self.assertEqual(self.kparam("pdo_hook"), "0")
+        self.assertEqual(self.vot_active("CHG_DISABLE"), "1")
+        self.assertEqual(self.vot_val("CHG_DISABLE"), "1")
+
+        # Once user unplugs cable (usb/online=0), disabled-state monitor releases CHG_DISABLE=0 cleanly
+        self.fake.set_sample(vbat_mv=4450, ibat_ma=0, soc=92, temp01=380, online=0, chgtype=0, vbus_mv=0)
+        time.sleep(1.5)
+        st_unplug = self.kv("status")
+        self.assertEqual(st_unplug["cvchg_phase"], "off")
+        self.assertEqual(self.vot_active("CHG_DISABLE"), "0")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

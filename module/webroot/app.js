@@ -188,6 +188,7 @@ function httpMap(cmd) {
   if (cmd === 'charge') return '/charge';
   if (cmd === 'apply')  return '/apply';
   if (cmd === 'restore') return '/restore';
+  if (cmd === 'restore-sched') return '/restore-sched';
   if (cmd === 'pkg list') return '/games';
   if (cmd === 'apps') return '/apps';
   if (cmd === 'labels') return '/labels';
@@ -390,7 +391,7 @@ const fmtMHz = (khz) => {
   return n >= 1000000 ? (n / 1000000).toFixed(2) + 'G' : Math.round(n / 1000) + 'M';
 };
 const PROFILE_CN = { daily: '均衡', battery: '省电', game: '游戏', perf: '满速', sleep: '熄屏',
-  camera: '相机', custom: '自定义', off: '已停用', stopped: '已停止', starting: '启动中' };
+  camera: '相机', custom: '自定义', sched_off: '调度暂停', off: '已停用', stopped: '已停止', starting: '启动中' };
 const TRANSPORT_CN = { exec: '内核接口', http: '本机端口', 'ksu-http': '内核直连', demo: '演示', '': '未连接' };
 function transportLabel() {
   if (TRANSPORT === 'http' && KSU_HTTP) return TRANSPORT_CN['ksu-http'];
@@ -402,7 +403,20 @@ let state = {};
 /* -------------------------------------------------------------------- 主题 */
 function applyTheme(mode) {
   document.documentElement.setAttribute('data-theme', mode);
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if (meta) meta.setAttribute('content', mode === 'light' ? 'light' : mode === 'dark' ? 'dark' : 'light dark');
   try { localStorage.setItem('ft-theme', mode); } catch (e) {}
+}
+function syncSliderTrack(el) {
+  if (!el || !el.style || typeof el.style.setProperty !== 'function') return;
+  const min = parseFloat(el.min || '0');
+  const max = parseFloat(el.max || '100');
+  const val = parseFloat(el.value || '0');
+  el.style.setProperty('--attr-min', String(min));
+  el.style.setProperty('--attr-max', String(max));
+  el.style.setProperty('--control-value', String(val));
+  const pct = max > min ? Math.max(0, Math.min(100, (val - min) / (max - min) * 100)) : 0;
+  el.style.setProperty('--p', pct.toFixed(1) + '%');
 }
 $('#themeBtn').addEventListener('click', () => {
   const cur = document.documentElement.getAttribute('data-theme') || 'auto';
@@ -502,12 +516,29 @@ async function refresh() {
 
 function render() {
   const p = state.profile || state.mode || 'daily';
+  const disabled = state.cfg_enable === '0' || p === 'off';
+  const schedPaused = !disabled && p === 'sched_off';
+  const needResume = disabled || schedPaused;
+  const hero = $('#hero');
+  if (hero && hero.dataset) hero.dataset.scene = disabled ? 'off' : p;
   $('#profileName').textContent = PROFILE_CN[p] || p;
 
   const running = (state.runner || 'running') === 'running';
   const pill = $('#runPill');
-  pill.classList.toggle('off', !running);
-  pill.querySelector('span').textContent = running ? '运行中' : '已停止';
+  pill.classList.toggle('off', !running || needResume);
+  pill.classList.toggle('actionable', needResume);
+  pill.querySelector('span').textContent = !running
+    ? '已停止'
+    : (disabled ? '已停用 · 恢复' : (schedPaused ? '调度暂停 · 恢复' : '运行中'));
+  const rchip = $('#resumeChip');
+  if (rchip) {
+    rchip.classList.toggle('hidden', !(running && needResume));
+    rchip.textContent = schedPaused ? '调度已暂停（充电保留中）· 点此恢复调度' : '模块已停用 · 点此一键恢复启用';
+  }
+  if ($('#restartTitle')) $('#restartTitle').textContent = disabled ? '恢复启用并重启' : (schedPaused ? '恢复调度并重启' : '重启守护进程');
+  if ($('#restartSub')) $('#restartSub').textContent = disabled
+    ? '模块当前已停用，点击立即恢复启用并重启守护进程'
+    : (schedPaused ? '仅暂停了调度（充电保留中），点击恢复调度或重启守护进程' : '改动异常或已停用时可一键恢复启用');
 
   // 机型/系统版本一律来自系统属性（marketname → model → device），不再硬编码「OnePlus 15」
   const model = state.market || state.model || state.device || '未知机型';
@@ -603,7 +634,10 @@ function render() {
     cvEl.classList.toggle('on', ph === 'engaged' || ph === 'cv_only');
     const thTgt = parseInt(state.cfg_cvchg_thermal_target || '450', 10);
     const cvSlider = $('#cvThermal');
-    if (cvSlider && document.activeElement !== cvSlider) cvSlider.value = thTgt;
+    if (cvSlider && document.activeElement !== cvSlider) {
+      cvSlider.value = thTgt;
+      syncSliderTrack(cvSlider);
+    }
     if ($('#cvThVal')) $('#cvThVal').textContent = (thTgt / 10).toFixed(1) + '℃';
     const kmodOn = state.cvchg_kmod === '1';
     const kmodEn = state.cfg_cvchg_kmod_enable === '1';
@@ -716,7 +750,7 @@ function render() {
   const slider = $('#intensity');
   if (document.activeElement !== slider) slider.value = iv;
   $('#intVal').textContent = slider.value;
-  slider.style.setProperty('--p', slider.value + '%');
+  syncSliderTrack(slider);
   renderSceneTable(parseInt(slider.value, 10), p);
 }
 
@@ -786,7 +820,7 @@ $$('#modeSeg button').forEach((b) => {
 const intEl = $('#intensity');
 intEl.addEventListener('input', () => {
   $('#intVal').textContent = intEl.value;
-  intEl.style.setProperty('--p', intEl.value + '%');
+  syncSliderTrack(intEl);
   renderSceneTable(parseInt(intEl.value, 10), state.profile || 'daily');
 });
 intEl.addEventListener('change', async () => {
@@ -797,7 +831,9 @@ intEl.addEventListener('change', async () => {
 
 const cvThEl = $('#cvThermal');
 if (cvThEl) {
+  syncSliderTrack(cvThEl);
   cvThEl.addEventListener('input', () => {
+    syncSliderTrack(cvThEl);
     if ($('#cvThVal')) $('#cvThVal').textContent = (parseInt(cvThEl.value, 10) / 10).toFixed(1) + '℃';
   });
   cvThEl.addEventListener('change', async () => {
@@ -1146,7 +1182,9 @@ $('#sheetMode').addEventListener('click', (e) => {
 
 ['sPerf', 'sPrime', 'sFloor'].forEach((id) => {
   const el = document.getElementById(id);
+  syncSliderTrack(el);
   el.addEventListener('input', () => {
+    syncSliderTrack(el);
     document.getElementById(id === 'sPerf' ? 'vPerf' : id === 'sPrime' ? 'vPrime' : 'vFloor').textContent = el.value + '%';
   });
 });
@@ -1183,6 +1221,12 @@ async function showOutput(title, txt) {
   box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
+$('#btnAdpf')?.addEventListener('click', async () => {
+  showOutput('读取中…', '…');
+  const r = await api('adpf');
+  showOutput('ADPF 闭环遥测', r || '（通道不可用）');
+});
+
 $('#btnDoctor').addEventListener('click', async () => {
   showOutput('读取中…', '…');
   const r = await api('doctor');
@@ -1195,18 +1239,86 @@ $('#btnLog').addEventListener('click', async () => {
   showOutput('最近 60 行', r || '（通道不可用）');
 });
 
+async function resumeEnabled() {
+  if (!await mutate('set enable 1')) return;
+  toast('已恢复启用模块');
+  setTimeout(refresh, 500);
+}
+$('#resumeChip')?.addEventListener('click', resumeEnabled);
+$('#runPill')?.addEventListener('click', () => {
+  if (state.cfg_enable === '0' || state.profile === 'off' || state.profile === 'sched_off') resumeEnabled();
+});
+
 $('#btnRestart').addEventListener('click', async () => {
-  if (!hasKsuExec()) { toast('纯浏览器端口模式下不支持重启，请用命令行'); return; }
+  if (!hasKsuExec()) {
+    // 纯浏览器端口模式下若只是被 restore / restore-sched 停用或暂停，直接恢复 enable=1 即可
+    if (state.cfg_enable === '0' || state.profile === 'off' || state.profile === 'sched_off') {
+      await resumeEnabled();
+      return;
+    }
+    toast('纯浏览器端口模式下不支持重启，请用命令行');
+    return;
+  }
   const r = await execApi('restart');
   if (r === null || /^err=/m.test(r)) { operationFailed(r); return; }
-  toast('守护进程已重启');
+  toast('守护进程已重启并恢复启用');
   setTimeout(refresh, 1500);
 });
 
+function isChargingControlActive() {
+  const ph = state.cvchg_phase || '';
+  const cvActive = state.cvchg_engaged === '1' || ph === 'engaged' || ph === 'cv_only' || ph === 'failsafe';
+  const chgPct = parseInt(state.chg_last_pct || '-1', 10);
+  const legacyActive = state.chg_suspend === '1' || (chgPct >= 0 && chgPct < 100);
+  const pluggedKmod = state.charging === '1' && state.cvchg_kmod === '1';
+  return cvActive || legacyActive || pluggedKmod;
+}
+
+function openRestoreSheet() {
+  const sheet = $('#restoreSheet');
+  if (!sheet) return false;
+  const msgEl = $('#restoreSheetMsg');
+  if (msgEl) {
+    if (state.cvchg_phase === 'failsafe') {
+      msgEl.textContent = '当前正处于电芯过压 FAILSAFE 锁存保护！若选择全部停用，模块将释放调流与内核钩子，但强制保留 CHG_DISABLE=1 直至拔线或电芯回落至安全电压，绝不裸奔。';
+    } else {
+      const w10 = parseInt(state.chg_w || '0', 10);
+      const proto = state.cvchg_proto && state.cvchg_proto !== '-' ? state.cvchg_proto + ' ' : '';
+      const pwr = w10 > 0 ? `${(w10 / 10).toFixed(1)}W` : '充电中';
+      msgEl.textContent = `检测到当前处于快充受控会话（${proto}${pwr}）。推荐仅还原调度与频率参数以保持充电稳定；若全部停用，将先平滑交还电流/电压给原厂再归零钩子，cvchg.ko 延后至拔线后卸载。`;
+    }
+  }
+  sheet.classList.remove('hidden');
+  return true;
+}
+
 $('#btnRestore').addEventListener('click', async () => {
+  if (isChargingControlActive() && openRestoreSheet()) return;
   if (!await mutate('restore')) return;
   toast('已还原频率与参数');
   setTimeout(refresh, 800);
+});
+
+$('#btnRestoreSched')?.addEventListener('click', async () => {
+  $('#restoreSheet')?.classList.add('hidden');
+  if (!await mutate('restore-sched')) return;
+  toast('已仅还原调度，当前充电会话保留');
+  setTimeout(refresh, 600);
+});
+
+$('#btnRestoreAll')?.addEventListener('click', async () => {
+  $('#restoreSheet')?.classList.add('hidden');
+  if (!await mutate('restore')) return;
+  toast('已安全软移交原厂充电并停用模块');
+  setTimeout(refresh, 800);
+});
+
+$('#btnRestoreCancel')?.addEventListener('click', () => {
+  $('#restoreSheet')?.classList.add('hidden');
+});
+
+$('#restoreSheet')?.addEventListener('click', (e) => {
+  if (e.target.id === 'restoreSheet') $('#restoreSheet').classList.add('hidden');
 });
 
 $('#btnRetry')?.addEventListener('click', async () => {

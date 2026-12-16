@@ -257,6 +257,22 @@ class WebBridgeTests(unittest.TestCase):
         self.assertEqual((self.data / 'webui.token').read_text().strip(), self.token)
         self.assertEqual(stat.S_IMODE((self.data / 'webui.token').stat().st_mode), 0o600)
 
+    def test_10_restore_sched_requires_token_and_resumes(self):
+        status, _, body = self.request('/restore-sched')
+        self.assertEqual(status, 403)
+        self.assertIn('err=unauthorized', body)
+        status, _, body = self.request('/restore-sched', {'X-Feather-Token': self.token})
+        self.assertEqual(status, 200)
+        self.assertIn('ok=restored_sched', body)
+        status, _, st_body = self.request('/status', {'X-Feather-Token': self.token})
+        self.assertEqual(status, 200)
+        self.assertIn('profile=sched_off', st_body)
+        status, _, _ = self.request('/set?k=enable&v=1', {'X-Feather-Token': self.token})
+        self.assertEqual(status, 200)
+        status, _, st_body2 = self.request('/status', {'X-Feather-Token': self.token})
+        self.assertEqual(status, 200)
+        self.assertNotIn('profile=sched_off', st_body2)
+
 
 JS_TEST = r'''
 const assert = require('node:assert/strict');
@@ -267,9 +283,15 @@ function make(hash = '', store = new Map()) {
   let serial = 0;
   function makeEl(tag, key) {
     const attrs = new Map();
+    const cls = new Set();
     const n = { tagName: String(tag || 'div').toUpperCase(), value: '50', checked: true, hidden: true,
       dataset: {}, listeners: {}, children: [], className: '', parentNode: null, isConnected: true,
-      classList: { add(){}, remove(){}, toggle(){} }, style: { setProperty(){} },
+      classList: {
+        add(c){cls.add(c);},
+        remove(c){cls.delete(c);},
+        contains(c){return cls.has(c);},
+        toggle(c, f){if (f === undefined) { if (cls.has(c)) cls.delete(c); else cls.add(c); } else if (f) cls.add(c); else cls.delete(c);}
+      }, style: { setProperty(){} },
       addEventListener(type, fn){this.listeners[type] = fn;},
       appendChild(c){c.parentNode = this; this.children.push(c); return c;},
       querySelectorAll(){return [];}, querySelector(){return node((key || tag) + '/child');},
@@ -449,8 +471,30 @@ function make(hash = '', store = new Map()) {
   assert.equal(f.nodes.get('#stAdpf').textContent, '轻抖 · daily');
   assert(f.nodes.get('#stAdpfSub').textContent.includes('uclamp.min 320'));
   assert.equal(f.run("httpMap('adpf')"), '/adpf');
+  assert.equal(f.run("httpMap('restore-sched')"), '/restore-sched');
 
-  console.log('PASS WebUI fragment/session token, authenticated fetch, no false success, string callbacks, errors/timeouts/cleanup, shell quoting, KSU io/bootstrap fast-path and DOM XSS safety');
+  // 回归 6：ColorOS 17 主题同步 <meta name="color-scheme"> 与充电期安全还原二次确认弹层
+  f.run("applyTheme('dark');");
+  assert.equal(f.nodes.get('meta[name="color-scheme"]').getAttribute('content'), 'dark');
+  f.run("applyTheme('light');");
+  assert.equal(f.nodes.get('meta[name="color-scheme"]').getAttribute('content'), 'light');
+  f.run("applyTheme('auto');");
+  assert.equal(f.nodes.get('meta[name="color-scheme"]').getAttribute('content'), 'light dark');
+
+  const g = make('#token=' + tok64);
+  g.run("TRANSPORT='http'; state={profile:'daily',runner:'running',cfg_enable:'1',cvchg_engaged:'1',cvchg_phase:'engaged',cvchg_proto:'UFCS',chg_w:'520'};");
+  g.nodes.get('#restoreSheet').classList.add('hidden');
+  await g.nodes.get('#btnRestore').listeners.click();
+  assert.equal(g.nodes.get('#restoreSheet').classList.contains('hidden'), false);
+  assert.equal(g.requests.length, 0);
+  await g.nodes.get('#btnRestoreSched').listeners.click();
+  assert.equal(g.nodes.get('#restoreSheet').classList.contains('hidden'), true);
+  assert(g.requests.some(r => r.url.endsWith('/restore-sched')));
+  g.run("state={profile:'sched_off',runner:'running',cfg_enable:'1'}; render();");
+  assert.equal(g.nodes.get('#profileName').textContent, '调度暂停');
+  assert.equal(g.nodes.get('#resumeChip').classList.contains('hidden'), false);
+
+  console.log('PASS WebUI fragment/session token, authenticated fetch, no false success, string callbacks, errors/timeouts/cleanup, shell quoting, KSU io/bootstrap fast-path, ColorOS 17 restore guard and DOM XSS safety');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 '''
 

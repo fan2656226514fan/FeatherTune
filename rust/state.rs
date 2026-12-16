@@ -10,8 +10,8 @@
 use std::fs::File;
 use std::time::Instant;
 
-pub const APP_VER: &str = "v3.0.0";
-pub const APP_VC: i32 = 30000;
+pub const APP_VER: &str = "v3.0.1";
+pub const APP_VC: i32 = 30001;
 pub const MAX_POL: usize = 8;
 pub const MAX_RULES: usize = 64;
 pub const MAX_SEEN: usize = 4096;
@@ -285,6 +285,7 @@ pub struct Runtime {
     pub last_status: String,
     pub cap_pct: (i32, i32),
     pub reason: String,
+    pub sched_paused: bool,
     pub cfg_changed: bool,
     pub state_sig: u64,
     pub state_written: Option<Instant>,
