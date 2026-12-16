@@ -335,19 +335,17 @@ fn housekeeping(tick: u64, now: Instant, hsock: &mut Option<std::net::TcpListene
     if cvchg::next_wake(now).map(|t| now >= t).unwrap_or(true) {
         cvchg::cvchg_tick(now);
     }
-    let charging_now = if st().c.charge_ctrl != 0 || st().chg.active || st().chg.suspended {
-        let s = charge::battery_status();
-        st().rt.last_status = s.clone();
-        s.contains("Charging")
-    } else {
-        st().rt.last_status.contains("Charging")
-    };
+    let live_status = charge::battery_status();
+    if !live_status.is_empty() {
+        st().rt.last_status = live_status.clone();
+    }
+    let charging_now = st().rt.last_status == "Charging" && charge::usb_online() != Some(false);
     // 主动 input_suspend=1 后电池 status 会变成 Not charging/Discharging；
     // 只要供电线仍在线（usb/online != 0），就视作仍在充电控制会话内，防止 suspend 振荡。
     let plugged_suspended = st().chg.suspended && charge::usb_online() != Some(false);
     let effective_charging = charging_now || plugged_suspended;
     charge::charge_tick(effective_charging, st().rt.screen);
-    chglog::tick(effective_charging);
+    chglog::tick();
     if charging_now && tick % 5 == 0 {
         charge::power_sample(true, st().rt.screen);
     } else if !effective_charging && st().chg.peak_w10 != 0 {

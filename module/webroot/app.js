@@ -584,10 +584,10 @@ function render() {
     setText($('#resumeChipText') || rchip, rtxt);
   }
 
-  // 充电流体云胶囊（位于概览/调度等非充电页且正在充电时弹出，一键直达曲线）
+  // 充电流体云胶囊（严格以 daemon 实时 charging / cvchg_engaged 为准，绝不把未插电放电功耗误判为充电）
   const w10 = parseInt(state.chg_w || '0', 10);
   const wStr = (w10 / 10).toFixed(1);
-  const isChg = state.charging === '1' || state.cvchg_engaged === '1' || w10 >= 15;
+  const isChg = state.charging === '1' || state.cvchg_engaged === '1';
   const chgCloud = $('#chargeCloud');
   if (chgCloud) {
     const showCloud = isChg && activeTab !== 'charge';
@@ -726,11 +726,13 @@ function render() {
   if (chgHero && chgHero.dataset) chgHero.dataset.active = isChg ? '1' : '0';
   setText($('#chgPowerBig'), isChg ? wStr : '0.0');
   setText($('#chgVolt'), mv > 0 ? (mv / 1000).toFixed(3) + 'V' : '—');
-  setText($('#chgAmp'), isChg || ma !== 0 ? Math.abs(ma) + 'mA' : '—');
+  setText($('#chgAmp'), isChg && ma !== 0 ? Math.abs(ma) + 'mA' : '—');
   setText($('#chgTempLive'), state.temp ? state.temp + '℃' : '—');
   const ceilMa = parseInt(state.cvchg_ceiling_ma || '0', 10);
   setText($('#chgCeilLive'), ceilMa > 0 ? ceilMa + 'mA' : `${cells}S`);
-  const protoRaw = state.cvchg_proto && state.cvchg_proto !== '-' ? state.cvchg_proto : (isChg ? '充电中' : '未插线');
+  const protoRaw = isChg
+    ? (state.cvchg_proto && state.cvchg_proto !== '-' ? state.cvchg_proto : '充电中')
+    : (state.chg_status === 'Full' ? '已充满' : '未插线');
   setText($('#chgProtoPill'), PROTO_MAP[protoRaw] || protoRaw);
 
   const cvEl = $('#cvState');
@@ -1519,8 +1521,7 @@ function showTab(name) {
     dock.style.setProperty('--dock-idx', String(idx));
   }
   if ($('#chargeCloud')) {
-    const w10 = parseInt(state.chg_w || '0', 10);
-    const isChg = state.charging === '1' || state.cvchg_engaged === '1' || w10 >= 15;
+    const isChg = state.charging === '1' || state.cvchg_engaged === '1';
     $('#chargeCloud').classList.toggle('hidden', !(isChg && name !== 'charge'));
   }
   if (name === 'charge') {

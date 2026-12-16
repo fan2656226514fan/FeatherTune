@@ -6,7 +6,7 @@
 
 Zero-dependency Rust Daemon · Google ADPF Per-Task UClamp PID & Thermal Headroom · Event-Driven (`poll` + `inotify` + `evdev`) · Multi-Protocol CV & Velocity-PI Charging · Live Charging Curve Recorder · ColorOS 17 Living Flow WebUI
 
-[![Version](https://img.shields.io/badge/version-v3.1.0-2563eb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v3.1.1-2563eb.svg)](CHANGELOG.md)
 [![Language](https://img.shields.io/badge/Rust-0_external_crates-dea584.svg)](Cargo.toml)
 [![Target](https://img.shields.io/badge/target-AArch64_static--pie-10b981.svg)](tools/build_arm64.sh)
 [![Android](https://img.shields.io/badge/Android-15--17_(SDK_35--37)-3ddc84.svg)](docs/USAGE.md)
@@ -17,7 +17,7 @@ Zero-dependency Rust Daemon · Google ADPF Per-Task UClamp PID & Thermal Headroo
 </div>
 
 > [!NOTE]
-> **当前版本：v3.1.0**。从零按最新 **ColorOS 17 Living Flow（光场水生）** 风格全面重构 WebUI 布局与组件（5 栏悬浮胶囊底栏、流体云胶囊、2×2 Bento 仪表盘、GPU 滑动分段器与粗胶囊滑条），新增移植自 `op13-cvchg` 的 **全协议充电曲线记录引擎**（`rust/chglog.rs`，3s 采样/内存缓冲/梯形积分 Ah·Wh·EST_FCC/极值保真降采样）与 **120Hz 双缓冲 `<canvas>` 多维交互曲线**，并通过零滚动模糊、DOM 差量更新、`content-visibility: auto` 与分片渲染确保浏览与滑查全程顺滑不掉帧。已完成独立代码审计、x86_64 与 AArch64 (`qemu-aarch64-static`) 自动化回归以及一加 15 ColorOS 17（`6.12.69-android16-6`）真机实测。
+> **当前版本：v3.1.1**。在 v3.1.0 **ColorOS 17 Living Flow（光场水生）** 全新重构 WebUI 与 `op13-cvchg` 120Hz 双缓冲充电曲线中心基础上，修复充电记录与状态展示未严格区分充电与放电功耗的问题（以实时 `usb/online` + `battery/status` + 电流方向三道门禁杜绝未插电或净放电误记录）。已完成独立代码审计、x86_64（127 项）与 AArch64 (`qemu-aarch64-static`，89 项) 共 **216 项**自动化回归以及一加 15 ColorOS 17（`6.12.69-android16-6`）真机实测。
 
 ---
 
@@ -160,7 +160,7 @@ v3.0 将 Google ADPF 的核心范式沉淀为主调度引擎（详述与审计�
 - **硬件拓扑**：运行时自动探测 cpufreq policy、频点表、核心容量与屏幕刷新率，不硬编码机型
 
 ### 安装步骤
-1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v3.1.0.zip`（已装 `v2.1.2+` 可直接在 ROOT 管理器内在线更新），刷入并重启。
+1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v3.1.1.zip`（已装 `v2.1.2+` 可直接在 ROOT 管理器内在线更新），刷入并重启。
    - 覆盖升级会无损保留用户配置，自动备份旧配置（`config.ini.v2.bak`）并补全 `v3.0` ADPF 配置段与新版游戏名单。
 2. **打开 WebUI**：
    - **KernelSU / SukiSU / APatch**：直接在模块列表点击「WebUI」。
@@ -211,7 +211,7 @@ FeatherTune/
 │   └── cfg.rs / cmd.rs / topo.rs / state.rs / util.rs
 ├── kmod/                # 独立 GPL-2.0 可逆内核辅助模块 cvchg.c 与 ColorOS 17 6.12 符号 CRC 表
 ├── module/              # 可刷入模块文件（service/customize/uninstall/action/webroot/etc/bin）
-├── tests/               # 假 Android 树 + 端到端(61) / 策略(18) / ADPF(12) / 控充与曲线(15) / WebUI 桥(12) / 打包(8)回归测试
+├── tests/               # 假 Android 树 + 端到端(61) / 策略(18) / ADPF(12) / 控充与曲线(16) / WebUI 桥(12) / 打包(8)回归测试
 ├── tools/               # ARM64 交叉编译、cvchg.ko 构建与 5 项离线门禁校验、全量发布验证脚本
 ├── docs/                # 重构设计、控充移植、代码审计、验证记录与使用/构建文档
 └── build.py             # LF 归一化、ELF/.ko 校验、Unix 权限打包与源码归档
@@ -221,7 +221,7 @@ FeatherTune/
 需要 `rustc`（含 `aarch64-unknown-linux-gnu` target）、`aarch64-linux-gnu-gcc`、`qemu-aarch64-static`、`python3`、`node`：
 
 ```bash
-# 全量验证（check + x86 126 项回归 + 编译静态 ARM64 + qemu-aarch64 88 项回归 + cvchg.ko 5 项门禁 + 哈希校验）
+# 全量验证（check + x86 127 项回归 + 编译静态 ARM64 + qemu-aarch64 89 项回归 + cvchg.ko 5 项门禁 + 哈希校验）
 bash tools/validate_release.sh
 
 # 单独校验 cvchg.ko（vermagic / this_module 0x640 / 双 MODVERSIONS CRC / 严格 kCFI / PAC+BTI）

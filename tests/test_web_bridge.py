@@ -536,6 +536,13 @@ function make(hash = '', store = new Map()) {
   assert.equal(parsed.points.length, 1);
   assert.equal(parsed.points[0].power, 42);
 
+  // 回归 8：未插电时即使 chg_w 非零（防止旧数据/功耗混淆）绝不误判为充电中
+  g.run("showTab('home'); state={profile:'daily',runner:'running',cfg_enable:'1',charging:'0',cvchg_engaged:'0',chg_w:'85',chg_status:'Discharging',chg_mv:'4100',chg_ma:'0'}; render();");
+  assert.equal(g.nodes.get('#chargeCloud').classList.contains('hidden'), true);
+  assert.equal(g.nodes.get('#bentoWatt').textContent, '未充电');
+  assert.equal(g.nodes.get('#chgPowerBig').textContent, '0.0');
+  assert.equal(g.nodes.get('#chgProtoPill').textContent, '未插线');
+
   console.log('PASS WebUI fragment/session token, authenticated fetch, no false success, string callbacks, errors/timeouts/cleanup, shell quoting, KSU io/bootstrap fast-path, ColorOS 17 restore guard, chglog curve and DOM XSS safety');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 '''

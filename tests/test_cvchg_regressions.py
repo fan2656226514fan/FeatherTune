@@ -636,6 +636,57 @@ class CvChgTests(unittest.TestCase):
         self.assertIn(f"ok=deleted:{hist_file}", self.cli("chglog", "del", hist_file))
         self.assertFalse((hist_dir / hist_file).exists())
 
+    def test_16_unplugged_or_discharging_never_records_chglog_or_fake_charging(self):
+        """Unplugged system power draw (even with stale battery_log_content) or plugged net-discharge MUST report charging=0/chg_w=0 and NEVER record chglog."""
+        ps = self.fake.sys / "class/power_supply"
+        # 1. Unplugged high power consumption (10W discharge) + stale battery_log_content still claiming wired_online=1
+        write_text(ps / "usb/online", "0\n")
+        write_text(ps / "battery/status", "Discharging\n")
+        write_text(ps / "battery/current_now", "1200000\n")
+        write_text(
+            self.fake.sys / "class/oplus_chg/battery/battery_log_content",
+            "4100,-3500,60,60,350,350,1,15,9200,3000\n",
+        )
+        self.start_daemon()
+        time.sleep(1.4)
+        st0 = self.kv("status")
+        self.assertEqual(st0["charging"], "0")
+        self.assertEqual(st0["chg_w"], "0")
+        self.assertEqual(st0["chg_ma"], "0")
+        self.assertEqual(st0["chglog_active"], "")
+        self.assertEqual(st0["chglog_rows"], "0")
+        lst0 = self.cli("chglog", "list")
+        self.assertNotIn("CSV=", lst0, f"unplugged discharge must NOT create CSV: {lst0}")
+
+        # 2. Plugged in (usb/online=1, status=Charging) BUT battery is net discharging (ibat_raw=+850mA > 50)
+        write_text(ps / "usb/online", "1\n")
+        write_text(ps / "battery/status", "Charging\n")
+        write_text(
+            self.fake.sys / "class/oplus_chg/battery/battery_log_content",
+            "4050,850,59,59,360,360,1,6,5000,1000\n",
+        )
+        time.sleep(1.4)
+        st1 = self.kv("status")
+        self.assertEqual(st1["charging"], "0")
+        self.assertEqual(st1["chg_w"], "0")
+        self.assertNotIn("CSV=", self.cli("chglog", "list"), "net discharging must NOT create charging CSV")
+
+        # 3. Genuine charging begins (usb/online=1, ibat_raw=-4500mA) -> records cleanly; unplug immediately stops charging status
+        self.fake.set_sample(vbat_mv=4200, ibat_ma=-4500, soc=60, temp01=360, online=1, chgtype=15, vbus_mv=9200)
+        write_text(ps / "battery/status", "Charging\n")
+        time.sleep(1.4)
+        st2 = self.kv("status")
+        self.assertEqual(st2["charging"], "1")
+        self.assertGreater(int(st2["chg_w"]), 300)
+        self.assertIn("CSV=", self.cli("chglog", "list"))
+
+        write_text(ps / "usb/online", "0\n")
+        write_text(ps / "battery/status", "Discharging\n")
+        time.sleep(1.2)
+        st3 = self.kv("status")
+        self.assertEqual(st3["charging"], "0")
+        self.assertEqual(st3["chg_w"], "0")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

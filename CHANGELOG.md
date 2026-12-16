@@ -2,6 +2,17 @@
 
 版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，ADPF 主调度设计见 [ADPF_v3.md](docs/ADPF_v3.md)，v2 重构依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)。
 
+## v3.1.1 · 2026-12-16
+
+修复充电记录与状态展示未严格区分「充电」与「放电功耗」导致未插电时误记录功耗曲线的问题：
+
+- **后端三道严格充电门禁**（[`rust/chglog.rs`](rust/chglog.rs)、[`rust/cmd.rs`](rust/cmd.rs)、[`rust/main.rs`](rust/main.rs)）：
+  - `chglog.rs` 强制以实时 `/sys/class/power_supply/{usb,ac,wireless,dc}/online` 与精确 `battery/status == "Charging"` 交叉校验 `oplus_chg/battery/battery_log_content`（拦截拔线后一加日志节点短时滞留旧快照，并拦截 `vbus < 3500mV` 噪点与插线净放电场景）；移除 `charging_hint` 绕过路径，未插线或净放电期间绝不新建会话或写入放电样本。
+  - `main.rs` 每轮 housekeeping 实时刷新 `battery/status`（消除旧版最长 10–20 秒状态滞后）；`cmd.rs` `core_status()` 实时判定 `charging`，非充电态强制输出 `charging=0`、`chg_w=0`、`chg_ma=0`，彻底隔离放电功耗。
+- **前端移除功率绝对值误判**（[`module/webroot/app.js`](module/webroot/app.js)）：
+  - 移除 `|| w10 >= 15` 判定，严格仅以 `state.charging === '1' || state.cvchg_engaged === '1'` 识别充电态，未插电时流体云自动隐藏、电量卡显示「未充电」、充电页显示「未插线 / 0.0W」。
+- **专项回归验证**：[`tests/test_cvchg_regressions.py`](tests/test_cvchg_regressions.py) 新增第 16 项（模拟未插电 10W 放电叠加陈旧 `battery_log_content`、插线净放电与拔线即停），[`tests/test_web_bridge.py`](tests/test_web_bridge.py) 新增第 8 项前端防误判断言。
+
 ## v3.1.0 · 2026-12-16
 
 彻底放弃旧版布局，从零按最新 **ColorOS 17 Living Flow（光场水生）** 设计体系重构整个 WebUI 架构与组件，移植 [`op13-cvchg`](https://github.com/aapplle/op13-cvchg) 的多维充电曲线记录与分析能力，并面向 Android WebView 做全链路 120Hz 防卡顿优化：

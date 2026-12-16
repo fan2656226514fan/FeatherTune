@@ -164,11 +164,26 @@ pub struct LiveTelemetry {
     pub discharging: bool,
 }
 
-/// 读一次实时遥测
+/// 读一次实时遥测（强制以实时 usb/online 与 battery/status 交叉校验，杜绝陈旧快照与放电功耗误判）
 fn read_live_telemetry() -> Option<LiveTelemetry> {
-    if let Some(t) = crate::cvchg::sample_for_log() {
+    let usb_on = charge::usb_online();
+    let status = charge::battery_status();
+    let phys_unplugged = usb_on == Some(false);
+    let status_discharging = status == "Discharging";
+    let status_charging = status == "Charging";
+
+    if let Some(mut t) = crate::cvchg::sample_for_log() {
+        // 一加 battery_log_content 在拔线瞬间可能短暂滞留旧快照：一旦 usb/online=0、status=Discharging 或 VBUS 噪点立即否决
+        if phys_unplugged || status_discharging || (t.vbus_mv > 0 && t.vbus_mv < 3500 && !st().cv.engaged) {
+            t.online = false;
+            t.discharging = true;
+            t.ibat_ma = 0;
+        } else if t.discharging {
+            t.ibat_ma = 0;
+        }
         return Some(t);
     }
+
     let (uv, raw_i) = charge::chg_read_power();
     let vbat_mv = charge::voltage_mv(uv);
     if vbat_mv <= 0 {
@@ -181,28 +196,30 @@ fn read_live_telemetry() -> Option<LiveTelemetry> {
     } else {
         0
     };
-    let usb_on = charge::usb_online();
-    let status = charge::battery_status();
-    let online = usb_on == Some(true) || status.contains("Charging") || status.contains("Full");
+    // 存在 usb/ac/wireless/dc online 节点时严格以其为准，避免 Full/Not charging 在拔线态误判
+    let online = match usb_on {
+        Some(v) => v,
+        None => status_charging,
+    };
+    let discharging = !online || status_discharging || (!status_charging && !st().chg.suspended);
     let raw_ma = charge::current_ma(raw_i);
-    let discharging = status.contains("Discharging");
-    let ibat_ma = if discharging { 0 } else { raw_ma.abs() };
+    let ibat_ma = if online && status_charging && !discharging { raw_ma.abs() } else { 0 };
     let vbus_raw = rdnum(&format!("{}/class/power_supply/usb/voltage_now", st().p.sys));
     let vbus_max = rdnum(&format!("{}/class/power_supply/usb/voltage_max", st().p.sys));
-    let vbus_mv = if vbus_raw > 0 {
+    let vbus_mv = if !online {
+        0
+    } else if vbus_raw > 0 {
         charge::voltage_mv(vbus_raw)
     } else if vbus_max > 0 {
         charge::voltage_mv(vbus_max)
-    } else if online {
-        5000
     } else {
-        0
+        5000
     };
     Some(LiveTelemetry { soc, vbat_mv, ibat_ma, temp01, vbus_mv, chgtype: 0, online, discharging })
 }
 
 /// 周期采样入口（由 main.rs housekeeping 驱动，每 1~2 秒调用一次，内部按 3s 节流并缓冲落盘）
-pub fn tick(charging_hint: bool) {
+pub fn tick() {
     if !st().daemon {
         return;
     }
@@ -211,16 +228,19 @@ pub fn tick(charging_hint: bool) {
     };
     let (soc, vbat_mv, ibat_ma, temp01, vbus_mv, chgtype, online, discharging) =
         (t.soc, t.vbat_mv, t.ibat_ma, t.temp01, t.vbus_mv, t.chgtype, t.online, t.discharging);
-    let in_session = online && ((!discharging && ibat_ma >= 50) || charging_hint || st().cv.engaged || st().chg.suspended);
+    // 严格充电门禁：必须外接供电在线、非放电、且有真实充入电流（>=50mA）或闭环接管中
+    let active_charging = online && !discharging && (ibat_ma >= 50 || st().cv.engaged);
     let cur_s = now_s();
     let cur_ms = now_epoch_ms();
 
-    if !in_session {
+    if !active_charging {
         if !st().chglog.active_file.is_empty() {
             flush();
+            // 线已拔出 15s（或插线但持续停充/净放电超过 60s）即结束当前会话，期间绝不写入任何放电样本
+            let grace = if !online { UNPLUG_GRACE_S } else { 60 };
             if st().chglog.unplug_since_s == 0 {
                 st().chglog.unplug_since_s = cur_s;
-            } else if cur_s - st().chglog.unplug_since_s >= UNPLUG_GRACE_S {
+            } else if cur_s - st().chglog.unplug_since_s >= grace {
                 st().chglog.active_file.clear();
                 st().chglog.rows_written = 0;
                 st().chglog.unplug_since_s = 0;
