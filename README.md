@@ -6,7 +6,7 @@
 
 Zero-dependency Rust Daemon · Google ADPF Per-Task UClamp PID & Thermal Headroom · Event-Driven (`poll` + `inotify` + `evdev`) · Multi-Protocol CV & Velocity-PI Charging · Live Charging Curve Recorder · ColorOS 17 Living Flow WebUI
 
-[![Version](https://img.shields.io/badge/version-v3.1.3-2563eb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v3.1.4-2563eb.svg)](CHANGELOG.md)
 [![Language](https://img.shields.io/badge/Rust-0_external_crates-dea584.svg)](Cargo.toml)
 [![Target](https://img.shields.io/badge/target-AArch64_static--pie-10b981.svg)](tools/build_arm64.sh)
 [![Android](https://img.shields.io/badge/Android-15--17_(SDK_35--37)-3ddc84.svg)](docs/USAGE.md)
@@ -17,7 +17,7 @@ Zero-dependency Rust Daemon · Google ADPF Per-Task UClamp PID & Thermal Headroo
 </div>
 
 > [!NOTE]
-> **当前版本：v3.1.3**。在 **ColorOS 17 Living Flow（光场水生）** WebUI、`op13-cvchg` 120Hz 双缓冲充电曲线与内核 `NETLINK_KOBJECT_UEVENT` 实时电源监听基础上，新增 3 项默认关闭的**纯内存一次性渲染/原生 ADPF 属性开关**（`debug.sf.enable_adpf_cpu_hint`、`debug.hwui.use_hint_manager`、`debug.adreno.disable_backend_affinity`，经 `post-fs-data.sh` 与 `resetprop -n` 仅内存注入并接入 `.prop.journal`，还原与卸载彻底恢复零残留），并针对 **虚幻引擎（UE4/UE5）** 细化 ADPF 线程分层与音频线程显式豁免。已完成独立代码审计、x86_64（129 项）与 AArch64 (`qemu-aarch64-static`，90 项) 共 **219 项**自动化回归、`cargo test` 单元测试及一加 15 ColorOS 17 真机实测。
+> **当前版本：v3.1.4**。基于一加 15 ColorOS 17 实机快充日志与 `oplus_chg_v2.ko` 反汇编，重构 **UFCS `TIMER_RESET` 防误触与低温自愈机制**（消除 75–82W 稳态误断充导致的亮屏快充弹窗、`0.0W` V 字跌落及 45℃ 误断跌回 18W QC2 锁死），并引入 **温度 × 电压耦合动态恒压保护**（`≥45/47/48.5℃` 同步收紧恒压点与 `FV_MAX` `-15/-30/-45mV` 并带 `1.0℃` 滞回恢复，电压优先防抖消除恒压锯齿），同时在 WebUI「充电」页开放「UFCS 掉档自动重协商」与「壳温 45℃ 墙保护（`shell_back`）」开关。已完成独立代码审计、Rust 单元测试、x86_64 与 AArch64 (`qemu-aarch64-static`) 全量回归测试及一加 15 ColorOS 17 真机验证。
 
 ---
 
@@ -160,7 +160,7 @@ v3.0 将 Google ADPF 的核心范式沉淀为主调度引擎（详述与审计�
 - **硬件拓扑**：运行时自动探测 cpufreq policy、频点表、核心容量与屏幕刷新率，不硬编码机型
 
 ### 安装步骤
-1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v3.1.3.zip`（已装 `v2.1.2+` 可直接在 ROOT 管理器内在线更新），刷入并重启。
+1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v3.1.4.zip`（已装 `v2.1.2+` 可直接在 ROOT 管理器内在线更新），刷入并重启。
    - 覆盖升级会无损保留用户配置，自动备份旧配置（`config.ini.v2.bak`）并补全 `v3.0` ADPF 配置段与新版游戏名单。
 2. **打开 WebUI**：
    - **KernelSU / SukiSU / APatch**：直接在模块列表点击「WebUI」。

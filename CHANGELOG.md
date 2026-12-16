@@ -2,6 +2,23 @@
 
 版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，ADPF 主调度设计见 [ADPF_v3.md](docs/ADPF_v3.md)，v2 重构依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)。
 
+## v3.1.4 · 2026-12-16
+
+基于一加 15 ColorOS 17 实机快充日志、充电曲线与 `oplus_chg_v2.ko` 反汇编，彻底修复 UFCS 快充期 **每 ~156 秒误触 `TIMER_RESET` 导致锁屏亮屏弹快充动画、`0.0W` V 字掉功率、以及 45℃ 误断重握手撞上内核 `oplus_spec,ufcs_high_temp` 准入墙跌至 18W QC2 永不恢复** 的连锁问题，并引入 **温度 × 电压耦合动态恒压保护**：
+
+- **UFCS `TIMER_RESET` 全链路重构与误触根治**（[`rust/cvchg.rs`](rust/cvchg.rs)）：
+  - **跳过冷冲峰**：接管与重协商后前 45 秒不刷新 `adapter_peak_ibat`，避免把 15 秒冷启动冲峰（~10900mA）当作稳态基准去误判健康的 75–82W（8800–9170mA）稳态平台；
+  - **相对占比 + 8 拍防抖 + 亮灭屏静默期**：仅当实测电流相对目标与稳态峰值双双深度塌陷（熄屏 `≤68%/72%`、亮屏 `≤58%/62%` 且绝对缺口 `≥2200mA`）并持续 8 拍、且距最近亮灭屏切换 `≥15s` 时才判定适配器降档；重协商后 45 秒评估稳态收益，连续 2 次无显著增益（`< +600mA`）自动熔断；
+  - **`<43.5℃` 与电压 `<eff.stop` 双刚性门禁**：温度 `≥43.5℃` 绝不中断 UFCS（规避重进 `oplus_ufcs_switch_run_flow` 撞上原厂 `45.0℃` 准入上限投 `BATT_TEMP_VOTER=1` 跌回 `QC2`），电芯电压逼近 `4.50V` 时同样禁止重握手；
+  - **退档 `QC2/PD` 与协议掉档（如 120W → 55W）低温自愈**：会话级追踪原 UFCS 协议与峰值功率上限（拔线清空），若因意外跌回 `QC2/QC3/PD/DCP` 或功率上限塌陷，在降温至 `≤42.0℃` 且电芯电压安全（`< setpoint - 50mV`）时自动发起受控重握手恢复快充（限 2 次，免拔插线）。
+- **温度 × 电压耦合动态恒压保护与电压优先防抖**（[`rust/cvchg.rs`](rust/cvchg.rs)）：
+  - 新增 `calc_tv_derate()`：电池温度达 `45.0℃ / 47.0℃ / 48.5℃` 时同步平滑收紧有效恒压点与 `FV_MAX`（`-15 / -30 / -45 mV`，保护高温高压硅碳电芯），带 `1.0℃` 降温滞回平滑恢复，同时保持硬件过压红线 `failsafe / instant_fs` 与阶梯表锚点稳定不误停充；
+  - 修复恒压段 `CV_UNLATCH` 误解锁反冲撞 `HARD_RED 4541mV`：正常恒压降流恢复严格 `40mV` 滞回（6 拍），仅真实温控降流后回落至安全低温区（`≤44.0℃`）低电流才放宽至 `setpoint - 20mV`（3 拍），全程遵循「电压优先、安全第一」。
+- **WebUI 充电页与协议表对齐**（[`module/webroot/index.html`](module/webroot/index.html)、[`module/webroot/app.js`](module/webroot/app.js)）：
+  - 对齐一加 15 `oplus_wired_chg_type_text` 协议枚举（补齐 `QC2`/`QC3`/`VOOC`/`DCP`/`CDP`）；
+  - 暴露「UFCS 掉档自动重协商」与「壳温 45℃ 墙保护（`shell_back`，默认关闭，≥50℃/拔线/退出自动归零）」开关，并实时展示温压耦合恒压衰减读数。
+- **回归测试**：[`rust/cvchg.rs`](rust/cvchg.rs) 新增 4 项原生单元测试，[`tests/test_cvchg_regressions.py`](tests/test_cvchg_regressions.py) 新增第 17、18 项温压耦合滞回、`CV_ONLY` 零误解锁、`shell_back` 保护与 `QC2` 协议识别回归。
+
 ## v3.1.3 · 2026-12-16
 
 新增 3 项可选的**纯内存一次性渲染与原生 ADPF 属性调优**（默认全关，严格白名单、不写 `persist.*`、不改分区、还原与卸载 100% 自动恢复）：

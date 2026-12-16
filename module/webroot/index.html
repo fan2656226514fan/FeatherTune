@@ -317,11 +317,25 @@
         </div>
         <label class="cos-switch"><input type="checkbox" data-key="cvchg_kmod_enable" checked><i></i></label>
       </div>
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">UFCS 掉档自动重协商</span>
+          <span class="row-sub" id="cvTrSub">仅在 &lt;43.5℃ 且稳态功率塌陷或退档至 QC2/PD 降温后自动重握手（防亮屏弹窗与 45℃ 误断）</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="cvchg_timer_reset" checked><i></i></label>
+      </div>
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">壳温 45℃ 墙保护（shell_back）</span>
+          <span class="row-sub" id="cvShellSub">默认关闭；目标 &gt;45℃ 时可选开启，防止机身壳温触发原厂限流（≥50℃/拔线/退出自动归零）</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="cvchg_shell_inject"><i></i></label>
+      </div>
       <div class="slider-block">
         <div class="slider-top">
           <div>
             <span class="row-title">闭环目标温度</span>
-            <span class="row-sub">速度型 PI 外环稳态目标（35.0–49.0℃，降温 ≥2℃ 自动加速回升）</span>
+            <span class="row-sub">速度型 PI 外环稳态目标（35.0–49.0℃，≥45℃ 同步收紧恒压点，降温自动恢复）</span>
           </div>
           <b class="slider-val" id="cvThVal">45.0℃</b>
         </div>
@@ -535,7 +549,7 @@
     <section class="surface about-card">
       <div class="about-top">
         <b>羽量调校 · FeatherTune</b>
-        <span class="badge on">v3.1.3</span>
+        <span class="badge on">v3.1.4</span>
       </div>
       <p class="hint">面向 Snapdragon SM8850（一加 15 等）的 Google ADPF 范式主调度、多协议恒压控充与全协议充电曲线记录模块。零第三方 Rust 静态守护进程、持久化 fail-closed 还原日志、ColorOS 17 Living Flow 全新交互界面。</p>
       <p class="hint">兼容 Android 15–17 · KernelSU / SukiSU / Magisk / APatch · 元模块环境<br>控制通道：内核直连 / <code>http://127.0.0.1:7891/</code></p>

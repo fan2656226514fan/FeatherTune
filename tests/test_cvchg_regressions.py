@@ -710,6 +710,97 @@ class CvChgTests(unittest.TestCase):
         self.assertEqual(st3["charging"], "0")
         self.assertEqual(st3["chg_w"], "0")
 
+    def test_17_thermal_voltage_coupled_derate_and_hysteresis_recovery(self):
+        """High temperature (>=45/47/48.5C) dynamically tightens CV setpoint & FV_MAX without tripping FAILSAFE or mmi reset, and recovers smoothly with 1.0C hysteresis."""
+        self.start_daemon()
+        self.cli("set", "cvchg_thermal_target", "480")
+        self.cli("set", "cvchg_enable", "1")
+        st0 = self.kv("status")
+        self.assertEqual(st0["cvchg_engaged"], "1")
+        self.assertEqual(st0["cvchg_tv_derate_mv"], "0")
+        self.assertEqual(st0["cvchg_setpoint_mv"], "4530")
+        self.assertEqual(st0["cvchg_failsafe_mv"], "4550")
+        self.assertEqual(self.vot_val("FV_MAX"), "4535")
+
+        # 45.2C steady high power (reproduces real OP15 22:54:43 point): -15mV coupled derate, ZERO mmi=0 pulse!
+        self.fake.set_sample(vbat_mv=4396, ibat_ma=-9168, soc=52, temp01=452, online=1, chgtype=15, vbus_mv=8977)
+        self.cli("apply")
+        st45 = self.kv("status")
+        self.assertEqual(st45["cvchg_tv_derate_mv"], "15")
+        self.assertEqual(st45["cvchg_setpoint_mv"], "4515")
+        self.assertEqual(st45["cvchg_failsafe_mv"], "4550")
+        self.assertEqual(self.vot_val("FV_MAX"), "4520")
+        self.assertEqual(read_text(self.fake.sys / "class/oplus_chg/battery/mmi_charging_enable"), "1")
+
+        # 47.2C -> -30mV (4500mV / FV_MAX 4505mV)
+        self.fake.set_sample(vbat_mv=4420, ibat_ma=-7200, soc=55, temp01=472, online=1, chgtype=15, vbus_mv=9000)
+        self.cli("apply")
+        st47 = self.kv("status")
+        self.assertEqual(st47["cvchg_tv_derate_mv"], "30")
+        self.assertEqual(st47["cvchg_setpoint_mv"], "4500")
+        self.assertEqual(self.vot_val("FV_MAX"), "4505")
+
+        # 48.6C -> -45mV (4485mV / FV_MAX 4490mV)
+        self.fake.set_sample(vbat_mv=4430, ibat_ma=-5500, soc=57, temp01=486, online=1, chgtype=15, vbus_mv=9000)
+        self.cli("apply")
+        st48 = self.kv("status")
+        self.assertEqual(st48["cvchg_tv_derate_mv"], "45")
+        self.assertEqual(st48["cvchg_setpoint_mv"], "4485")
+        self.assertEqual(self.vot_val("FV_MAX"), "4490")
+        self.assertEqual(st48["cvchg_failsafe_mv"], "4550")
+
+        # Cool to 44.5C -> hysteresis holds -15mV (4515mV); cool to 44.0C -> restores 0mV (4530mV / FV_MAX 4535mV)
+        self.fake.set_sample(vbat_mv=4400, ibat_ma=-5000, soc=58, temp01=445, online=1, chgtype=15, vbus_mv=9000)
+        self.cli("apply")
+        st_hyst = self.kv("status")
+        self.assertEqual(st_hyst["cvchg_tv_derate_mv"], "15")
+        self.assertEqual(st_hyst["cvchg_setpoint_mv"], "4515")
+
+        self.fake.set_sample(vbat_mv=4400, ibat_ma=-5000, soc=58, temp01=440, online=1, chgtype=15, vbus_mv=9000)
+        self.cli("apply")
+        st_rec = self.kv("status")
+        self.assertEqual(st_rec["cvchg_tv_derate_mv"], "0")
+        self.assertEqual(st_rec["cvchg_setpoint_mv"], "4530")
+        self.assertEqual(self.vot_val("FV_MAX"), "4535")
+
+    def test_18_normal_cv_phase_no_false_unlatch_and_shell_inject_and_qc2_label(self):
+        """Normal CV taper at 4510mV (without prior thermal derating) stays smoothly in cv_only; shell_back inject toggles/restores safely; type=11 reports QC2."""
+        self.start_daemon()
+        self.cli("set", "cvchg_thermal_target", "480")
+        self.fake.set_sample(vbat_mv=4531, ibat_ma=-6200, soc=74, temp01=385, online=1, chgtype=15, vbus_mv=9160)
+        self.cli("set", "cvchg_enable", "1")
+        st0 = self.kv("status")
+        self.assertEqual(st0["cvchg_phase"], "cv_only")
+
+        # Reproduces real OP15 23:01:11-23:04:42: normal CV dips to 4510mV must NOT falsely unlatch CV_ONLY!
+        for step in range(8):
+            vb = 4510 if step % 2 == 0 else 4511
+            self.fake.set_sample(vbat_mv=vb, ibat_ma=-5800 + step * 50, soc=74, temp01=384, online=1, chgtype=15, vbus_mv=9130)
+            self.cli("apply")
+        st_cv = self.kv("status")
+        self.assertEqual(st_cv["cvchg_phase"], "cv_only", f"normal CV taper must stay latched at 4510mV: {st_cv}")
+        self.assertEqual(read_text(self.fake.sys / "class/oplus_chg/battery/mmi_charging_enable"), "1")
+
+        # Enable shell_back injection while engaged & <50C -> writes 36000; disabling immediately clears back to 0
+        self.cli("set", "cvchg_shell_inject", "1")
+        self.cli("apply")
+        st_sh = self.kv("status")
+        self.assertEqual(st_sh["cfg_cvchg_shell_inject"], "1")
+        self.assertEqual(st_sh["cvchg_shell_on"], "1")
+        self.assertEqual(read_text(self.fake.sys / "class/thermal/thermal_zone66/emul_temp"), "36000")
+
+        self.cli("set", "cvchg_shell_inject", "0")
+        st_sh_off = self.kv("status")
+        self.assertEqual(st_sh_off["cvchg_shell_on"], "0")
+        self.assertEqual(read_text(self.fake.sys / "class/thermal/thermal_zone66/emul_temp"), "0")
+
+        # Protocol fallback to QC2 (charge_type=11) reports QC2 cleanly and yields control
+        self.fake.set_sample(vbat_mv=4120, ibat_ma=-1800, soc=55, temp01=360, online=1, chgtype=11, vbus_mv=8780)
+        self.cli("apply")
+        st_qc = self.kv("status")
+        self.assertEqual(st_qc["cvchg_proto"], "QC2")
+        self.assertEqual(st_qc["cvchg_engaged"], "0")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

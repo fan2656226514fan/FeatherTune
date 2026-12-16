@@ -32,8 +32,10 @@ const MOCK_STATE = {
   cfg_thread_opt: '1', cfg_screen_off: '1', cfg_kill_boost: '0', cfg_touch_aware: '1',
   cfg_io: '0', cfg_launch_boost: '1', cfg_adpf_enable: '1',
   cfg_cvchg_enable: '1', cfg_cvchg_kmod_enable: '1', cfg_cvchg_thermal_target: '450',
+  cfg_cvchg_timer_reset: '1', cfg_cvchg_shell_inject: '0',
   cvchg_phase: 'engaged', cvchg_engaged: '1', cvchg_proto: 'UFCS',
   cvchg_target_ma: '6800', cvchg_ceiling_ma: '7200', cvchg_setpoint_mv: '4530',
+  cvchg_tv_derate_mv: '0', cvchg_shell_on: '0', cvchg_tr_count: '0',
   cvchg_th_pred: '412', cvchg_kmod: '1', cvchg_nodes_ok: '1', cvchg_hooks: '1011',
   charging: '1', cells: '2', chg_mv: '4280', chg_ma: '6750', chg_w: '578',
   chg_peak: '764', chg_peak_on: '612', chg_peak_off: '764', chg_node: 'hidl',
@@ -422,9 +424,10 @@ function fmtCsvFileLabel(bn) {
   return `${m[2]}-${m[3]} ${m[4]}:${m[5]}`;
 }
 const PROTO_MAP = {
-  '0': '标准充电', '1': 'SDP', '2': 'CDP', '3': 'DCP', '4': 'QC', '5': 'QC3',
-  '6': 'PD', '7': 'VOOC', '8': 'PPS', '14': 'SVOOC', '15': 'UFCS',
-  UFCS: 'UFCS', PPS: 'PPS', SVOOC: 'SVOOC', PD: 'PD'
+  '0': '标准充电', '1': 'SDP', '2': 'DCP', '3': 'CDP', '4': 'ACA', '5': 'Type-C',
+  '6': 'PD', '7': 'PD-DRP', '8': 'PPS', '9': 'PD-SDP', '10': 'OCP',
+  '11': 'QC2', '12': 'QC3', '13': 'VOOC', '14': 'SVOOC', '15': 'UFCS',
+  UFCS: 'UFCS', PPS: 'PPS', SVOOC: 'SVOOC', VOOC: 'VOOC', PD: 'PD', QC2: 'QC2', QC3: 'QC3', DCP: 'DCP', SDP: 'SDP'
 };
 const PROFILE_CN = {
   daily: '均衡', battery: '省电', game: '游戏', perf: '满速', sleep: '熄屏',
@@ -718,6 +721,7 @@ function render() {
     launch_boost: state.cfg_launch_boost, io_tune: state.cfg_io,
     touch_aware: state.cfg_touch_aware, charge_ctrl: state.cfg_charge_ctrl,
     cvchg_enable: state.cfg_cvchg_enable, cvchg_kmod_enable: state.cfg_cvchg_kmod_enable,
+    cvchg_timer_reset: state.cfg_cvchg_timer_reset, cvchg_shell_inject: state.cfg_cvchg_shell_inject,
     prop_sf_adpf: state.cfg_prop_sf_adpf, prop_hwui_hint: state.cfg_prop_hwui_hint,
     prop_adreno_no_aff: state.cfg_prop_adreno_no_aff
   };
@@ -844,14 +848,31 @@ function render() {
         : kmodErr ? `cvchg.ko 加载失败（已退纯用户态）：${kmodErr}`
         : 'cvchg.ko 未加载（等待探测或已退纯用户态）');
     }
+    if ($('#cvTrSub')) {
+      const trOn = state.cfg_cvchg_timer_reset !== '0';
+      const trCnt = parseInt(state.cvchg_tr_count || '0', 10);
+      setText($('#cvTrSub'), trOn
+        ? `仅在 <43.5℃ 且电压安全时针对真掉档/退档至 QC2 重握手${trCnt > 0 ? ' · 本次已触发 ' + trCnt + ' 次' : ''}`
+        : '已关闭（全程不主动断开重协商，杜绝任何重握手脉冲）');
+    }
+    if ($('#cvShellSub')) {
+      const shCfg = state.cfg_cvchg_shell_inject === '1';
+      const shLive = state.cvchg_shell_on === '1';
+      setText($('#cvShellSub'), shLive
+        ? 'shell_back 壳温注入生效中（受控期防 45℃ 壳温限流，≥50℃/拔线自动归零）'
+        : shCfg
+          ? '已开启，将在 UFCS/PPS 接管且电池 <50℃ 时按需介入（真实电芯温度绝不伪造）'
+          : '默认关闭；目标 >45℃ 时可选开启，防止机身壳温触发原厂限流（≥50℃/拔线/退出自动归零）');
+    }
     if ($('#cvSub')) {
       const tgtMa = parseInt(state.cvchg_target_ma || '0', 10);
       const predT = parseInt(state.cvchg_th_pred || '0', 10);
       const spMv = parseInt(state.cvchg_setpoint_mv || '0', 10);
+      const tvDer = parseInt(state.cvchg_tv_derate_mv || '0', 10);
       setText($('#cvSub'), !en
         ? 'UFCS/PPS 恒压加速 + 速度型 PI 闭环控温（SVOOC 与旁路自动交还原厂，≥50℃ 强退）'
         : (ph === 'engaged' || ph === 'cv_only')
-          ? `${state.cvchg_proto || '快充'} 目标 ${tgtMa}mA · 温限 ${ceilMa}mA · 恒压 ${spMv}mV${predT > 0 ? ' · 预测 ' + (predT / 10).toFixed(1) + '℃' : ''}`
+          ? `${state.cvchg_proto || '快充'} 目标 ${tgtMa}mA · 温限 ${ceilMa}mA · 恒压 ${spMv}mV${tvDer > 0 ? ' (-' + tvDer + 'mV 温压保护)' : ''}${predT > 0 ? ' · 预测 ' + (predT / 10).toFixed(1) + '℃' : ''}`
           : ph === 'bypass' ? '当前为原厂 SVOOC / PD 或旁路充电，已自动让渡原厂'
           : ph === 'high_temp' ? '温度 ≥50℃ 已安全交还原厂，降至 ≤48℃ 自动恢复'
           : ph === 'failsafe' ? '电芯电压触红线，已锁存 CHG_DISABLE=1 保护直至拔线/回落'
