@@ -10,8 +10,8 @@
 use std::fs::File;
 use std::time::Instant;
 
-pub const APP_VER: &str = "v3.1.2";
-pub const APP_VC: i32 = 30102;
+pub const APP_VER: &str = "v3.1.3";
+pub const APP_VC: i32 = 30103;
 pub const MAX_POL: usize = 8;
 pub const MAX_RULES: usize = 64;
 pub const MAX_SEEN: usize = 4096;
@@ -156,6 +156,10 @@ pub struct Cfg {
     pub adpf_boost_launch: i32,
     pub adpf_sf_enable: i32,
     pub adpf_thermal_headroom: i32,
+    // 纯内存一次性渲染/原生 ADPF 属性开关（默认全部关闭，不写 persist.*，还原与卸载自动清零）
+    pub prop_sf_adpf: i32,
+    pub prop_hwui_hint: i32,
+    pub prop_adreno_no_aff: i32,
 }
 
 impl Default for Cfg {
@@ -218,6 +222,9 @@ impl Default for Cfg {
             adpf_boost_launch: 512,
             adpf_sf_enable: 1,
             adpf_thermal_headroom: 1,
+            prop_sf_adpf: 0,
+            prop_hwui_hint: 0,
+            prop_adreno_no_aff: 0,
         }
     }
 }
@@ -416,6 +423,7 @@ pub struct State {
     pub chglog: crate::chglog::ChgLogState,
     pub cv: crate::cvchg::CvChgState,
     pub adpf: crate::adpf::AdpfState,
+    pub props: crate::props::PropState,
 
     pub apps: Vec<AppRule>,
     pub labels: Vec<Label>,
@@ -469,6 +477,7 @@ impl State {
             chglog: crate::chglog::ChgLogState::default(),
             cv: crate::cvchg::CvChgState { last_written_ma: -1, gauge_last_ibat: -1, ..Default::default() },
             adpf: crate::adpf::AdpfState::fresh(),
+            props: crate::props::PropState::default(),
             apps: Vec::new(),
             labels: Vec::new(),
             games: Vec::new(),

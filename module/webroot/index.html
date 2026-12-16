@@ -424,6 +424,35 @@
         <label class="cos-switch"><input type="checkbox" data-key="io_tune"><i></i></label>
       </div>
     </section>
+
+    <div class="sec-hd"><span>渲染与原生 ADPF 属性（一次性内存态）</span></div>
+    <section class="surface list-card">
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">SurfaceFlinger 原生 ADPF 提示</span>
+          <span class="row-sub" id="propSfSub">debug.sf.enable_adpf_cpu_hint · 默认关闭（开启后经 post-fs-data 注入，重启生效）</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="prop_sf_adpf"><i></i></label>
+      </div>
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">HWUI 应用渲染 HintManager</span>
+          <span class="row-sub" id="propHwuiSub">debug.hwui.use_hint_manager · 默认关闭（新开应用立即生效）</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="prop_hwui_hint"><i></i></label>
+      </div>
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">Adreno 取消后端核心亲和</span>
+          <span class="row-sub" id="propAdrenoSub">debug.adreno.disable_backend_affinity · 默认关闭（交由调度器自由迁移，可能略增功耗）</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="prop_adreno_no_aff"><i></i></label>
+      </div>
+    </section>
+    <div class="surface tip-banner">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 10v6M12 7h.01"/></svg>
+      <p>以上 3 项均通过纯内存 <code>resetprop -n</code> 一次性注入（绝不改系统分区、不写 <code>persist.*</code>），点击「还原频率与参数」或卸载模块后自动删回原厂状态。</p>
+    </div>
   </section>
 
   <!-- ================= Tab 4：应用策略 ================= -->
@@ -506,7 +535,7 @@
     <section class="surface about-card">
       <div class="about-top">
         <b>羽量调校 · FeatherTune</b>
-        <span class="badge on">v3.1.2</span>
+        <span class="badge on">v3.1.3</span>
       </div>
       <p class="hint">面向 Snapdragon SM8850（一加 15 等）的 Google ADPF 范式主调度、多协议恒压控充与全协议充电曲线记录模块。零第三方 Rust 静态守护进程、持久化 fail-closed 还原日志、ColorOS 17 Living Flow 全新交互界面。</p>
       <p class="hint">兼容 Android 15–17 · KernelSU / SukiSU / Magisk / APatch · 元模块环境<br>控制通道：内核直连 / <code>http://127.0.0.1:7891/</code></p>

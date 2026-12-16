@@ -1,7 +1,7 @@
 id=feather_tune
 name=羽量调校 · FeatherTune
-version=v3.1.2
-versionCode=30102
+version=v3.1.3
+versionCode=30103
 author=FeatherTune
 description=Android 15–17 arm64 Google ADPF 范式主调度与多协议恒压控充（v3.0）。线程级 uclamp 非对称 PID + 热裕量闭环、防踩原生 ADPF、游戏默认交还风驰（可选 ADPF 接管）；内置一加 15/13 UFCS/PPS 恒压加速与可逆 cvchg.ko，全改动可追溯还原。无需 system 挂载，可与元模块共存。
 updateJson=https://raw.githubusercontent.com/mingzun09/FeatherTune/main/update.json

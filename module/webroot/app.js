@@ -717,7 +717,9 @@ function render() {
     screen_off_saver: state.cfg_screen_off, kill_boost: state.cfg_kill_boost,
     launch_boost: state.cfg_launch_boost, io_tune: state.cfg_io,
     touch_aware: state.cfg_touch_aware, charge_ctrl: state.cfg_charge_ctrl,
-    cvchg_enable: state.cfg_cvchg_enable, cvchg_kmod_enable: state.cfg_cvchg_kmod_enable
+    cvchg_enable: state.cfg_cvchg_enable, cvchg_kmod_enable: state.cfg_cvchg_kmod_enable,
+    prop_sf_adpf: state.cfg_prop_sf_adpf, prop_hwui_hint: state.cfg_prop_hwui_hint,
+    prop_adreno_no_aff: state.cfg_prop_adreno_no_aff
   };
   $$('.cos-switch input').forEach((el) => {
     const k = el.dataset.key;
@@ -726,6 +728,28 @@ function render() {
       if (el.checked !== v) el.checked = v;
     }
   });
+
+  // 纯内存一次性属性实时读回状态
+  const sfLive = state.prop_sf_live || '';
+  const hwuiLive = state.prop_hwui_live || '';
+  const adrenoLive = state.prop_adreno_live || '';
+  setText($('#propSfSub'), state.cfg_prop_sf_adpf === '1'
+    ? (sfLive === 'true'
+      ? (state.prop_sf_boot === '1'
+        ? 'debug.sf.enable_adpf_cpu_hint=true · 已在开机前注入生效'
+        : 'debug.sf.enable_adpf_cpu_hint=true · 已写内存，重启后 SurfaceFlinger 生效')
+      : 'debug.sf.enable_adpf_cpu_hint · 等待写入（模块停用或缺少 resetprop）')
+    : `debug.sf.enable_adpf_cpu_hint · ${sfLive ? '当前=' + sfLive + '（原厂）' : '未设置（默认关闭）'}`);
+  setText($('#propHwuiSub'), state.cfg_prop_hwui_hint === '1'
+    ? (hwuiLive === 'true'
+      ? 'debug.hwui.use_hint_manager=true · 已写入内存，新开应用立即生效'
+      : 'debug.hwui.use_hint_manager · 等待写入')
+    : `debug.hwui.use_hint_manager · ${hwuiLive ? '当前=' + hwuiLive + '（原厂）' : '未设置（默认关闭）'}`);
+  setText($('#propAdrenoSub'), state.cfg_prop_adreno_no_aff === '1'
+    ? (adrenoLive === 'true'
+      ? 'debug.adreno.disable_backend_affinity=true · 已写入内存，新开应用/游戏生效'
+      : 'debug.adreno.disable_backend_affinity · 等待写入')
+    : `debug.adreno.disable_backend_affinity · ${adrenoLive ? '当前=' + adrenoLive + '（原厂）' : '未设置（默认关闭，可能略增功耗）'}`);
 
   // ADPF 主调度闭环
   const adpfEl = $('#stAdpf');

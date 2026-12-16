@@ -416,6 +416,53 @@ class AdpfTests(unittest.TestCase):
         self.cli("set", "adpf_sf_enable", "0")
         self.assertEqual(self.fake.get_mock_uclamp(900, 900)[:2], (0, 1024))
 
+    def test_13_ue5_thread_classification_and_audio_worker_exemption(self):
+        """UE4/UE5 critical threads (RHISubmissionTh/RHIInterruptThr/ForegroundWorke/TaskGraphHP) get MIN boost; BackgroundWorke/AsyncLoadingThr/PoolThread/HTTPThread get MAX clamp; AudioWorker/FMOD_Worker are exempt."""
+        self.fake.add_proc(
+            3500,
+            "com.kurogame.mingchao",
+            0,
+            [
+                (3500, "main", 0),
+                (3501, "GameThread", 0),
+                (3502, "RenderThread 1", 0),
+                (3503, "RHIThread", 0),
+                (3504, "RHISubmissionTh", 0),
+                (3505, "RHIInterruptThr", 0),
+                (3506, "ForegroundWorke", 0),
+                (3507, "TaskGraphHP", 0),
+                (3508, "BackgroundWorke", 0),
+                (3509, "AsyncLoadingThr", 0),
+                (3510, "PoolThread 0", 0),
+                (3511, "HTTPThread", 0),
+                (3512, "AudioWorker", 0),
+                (3513, "FMOD_Worker", 0),
+            ],
+        )
+        wr(self.fake.data / "games.conf", "com.kurogame.mingchao\n")
+        self.start_daemon()
+        self.cli("set", "game_mode", "adpf")
+        self.fake.set_top_app([900, 3500])
+        self.cli("apply")
+        time.sleep(0.2)
+
+        # All UE5 critical rendering threads receive MIN-axis boost (>0) and NEVER get MAX-clamped (1024)
+        for tid in (3501, 3502, 3503, 3504, 3505, 3506, 3507):
+            mn, mx, _ = self.fake.get_mock_uclamp(3500, tid)
+            self.assertGreater(mn, 0, f"UE5 critical tid={tid} should get MIN boost")
+            self.assertEqual(mx, 1024, f"UE5 critical tid={tid} must never be MAX-clamped")
+
+        # UE5 background streaming/pool/HTTP workers get MAX-axis power-efficiency clamp (<1024) and MIN==0
+        for tid in (3508, 3509, 3510, 3511):
+            mn, mx, _ = self.fake.get_mock_uclamp(3500, tid)
+            self.assertEqual(mn, 0, f"UE5 worker tid={tid} must not get MIN boost")
+            self.assertLess(mx, 1024, f"UE5 worker tid={tid} should be MAX-clamped")
+
+        # AudioWorker / FMOD_Worker MUST be strictly exempt even though comm contains "Worker"
+        for tid in (3512, 3513):
+            mn, mx, _ = self.fake.get_mock_uclamp(3500, tid)
+            self.assertEqual((mn, mx), (0, 1024), f"Audio worker tid={tid} must remain strictly exempt")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -112,6 +112,7 @@ pub fn core_status() -> String {
     kv("cfg_log_level", c.log_level.to_string());
     kv("version", APP_VER.to_string());
     o.push_str(&crate::adpf::status_lines());
+    o.push_str(&crate::props::status_lines());
     o.push_str(&crate::cvchg::status_lines());
     o
 }
@@ -285,6 +286,7 @@ fn cmd_doctor() -> String {
     charge_init();
     o.push_str(&format!("charge ctrl={} node={} kind={} suspend_node={}\n", st().c.charge_ctrl, if st().chg.cur.valid { st().chg.cur.path.clone() } else { "-".into() }, chg_kind_name(st().chg.cur.kind), if st().chg.suspend.valid { st().chg.suspend.path.clone() } else { "-".into() }));
     o.push_str(&crate::adpf::doctor_lines());
+    o.push_str(&crate::props::doctor_lines());
     o.push_str(&crate::cvchg::doctor_lines());
     let pid = rdnum(&st().p.pid);
     o.push_str(&format!("daemon pid={} alive={}\n", pid.max(0), b(pid_alive(pid))));
@@ -507,6 +509,7 @@ fn apply_now() -> String {
     crate::cvchg::on_config_changed();
     let now = Instant::now();
     policy::evaluate(now, true);
+    crate::props::sync(false);
     crate::adpf::tick(now);
     crate::cvchg::cvchg_tick(now);
     state_write(true);

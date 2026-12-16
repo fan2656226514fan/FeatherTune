@@ -74,6 +74,9 @@ const KEYS: &[(&str, Kind)] = &[
     ("adpf_boost_launch", Kind::Int(0, 1024)),
     ("adpf_sf_enable", Kind::Bool),
     ("adpf_thermal_headroom", Kind::Bool),
+    ("prop_sf_adpf", Kind::Bool),
+    ("prop_hwui_hint", Kind::Bool),
+    ("prop_adreno_no_aff", Kind::Bool),
 ];
 
 fn int_ok(v: &str, lo: i64, hi: i64) -> bool {
@@ -165,6 +168,9 @@ fn clamp_cfg(c: &mut Cfg) {
     c.adpf_boost_launch = c.adpf_boost_launch.clamp(0, 1024);
     c.adpf_sf_enable = if c.adpf_sf_enable != 0 { 1 } else { 0 };
     c.adpf_thermal_headroom = if c.adpf_thermal_headroom != 0 { 1 } else { 0 };
+    c.prop_sf_adpf = if c.prop_sf_adpf != 0 { 1 } else { 0 };
+    c.prop_hwui_hint = if c.prop_hwui_hint != 0 { 1 } else { 0 };
+    c.prop_adreno_no_aff = if c.prop_adreno_no_aff != 0 { 1 } else { 0 };
     if !["auto", "daily", "battery", "game", "perf", "sleep"].contains(&c.mode.as_str()) {
         c.mode = "auto".into();
     }
@@ -252,6 +258,9 @@ pub fn cfg_load() -> bool {
                 "adpf_boost_launch" => c.adpf_boost_launch = b(512),
                 "adpf_sf_enable" => c.adpf_sf_enable = b(1),
                 "adpf_thermal_headroom" => c.adpf_thermal_headroom = b(1),
+                "prop_sf_adpf" => c.prop_sf_adpf = b(0),
+                "prop_hwui_hint" => c.prop_hwui_hint = b(0),
+                "prop_adreno_no_aff" => c.prop_adreno_no_aff = b(0),
                 // v1.x 已移除的功能：温度伪装（安全风险）、游戏 cpuset（风驰下无效）、GPU 空操作
                 "accel_ctrl" | "accel_tbat" | "accel_stop_temp" | "accel_resume_temp" | "accel_gentle"
                 | "accel_gauge" | "game_bg_cpus" | "gpu_tune"

@@ -459,6 +459,115 @@ class PolicyRegressions(unittest.TestCase):
         wait_for(lambda: self.status().get("chg_last_pct") == "100", 4, "43C recovers to 100%")
         self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "6000000")
 
+    def test_ephemeral_props_boot_toggle_restore_and_uninstall(self):
+        """Memory-only resetprop -n lifecycle: boot-props adoption, orig restore, -d unset delete, SIGKILL journal-restore, never -p/persist.*."""
+        prop_db = self.root / "fake_props.db"
+        prop_db.write_text("debug.hwui.use_hint_manager=false\n", encoding="utf-8")
+        fake_rp = self.root / "bin/resetprop"
+        fake_rp.write_text(
+            f"""#!/usr/bin/env python3
+import pathlib, sys
+db = pathlib.Path({str(prop_db)!r})
+args = sys.argv[1:]
+if "-p" in args or "--persistent" in args:
+    sys.stderr.write("forbidden persistent flag\\n")
+    sys.exit(99)
+non_flag = [a for a in args if not a.startswith("-")]
+if any(a.startswith("persist.") for a in non_flag):
+    sys.stderr.write("forbidden persist prop\\n")
+    sys.exit(98)
+kv = {{}}
+if db.exists():
+    for l in db.read_text(encoding="utf-8").splitlines():
+        if "=" in l:
+            k, v = l.split("=", 1)
+            kv[k] = v
+if "-d" in args or "--delete" in args:
+    kv.pop(non_flag[0], None)
+    db.write_text("".join(f"{{k}}={{v}}\\n" for k, v in sorted(kv.items())), encoding="utf-8")
+    sys.exit(0)
+if len(non_flag) == 1:
+    if non_flag[0] in kv:
+        print(kv[non_flag[0]])
+        sys.exit(0)
+    sys.exit(1)
+if len(non_flag) == 2:
+    kv[non_flag[0]] = non_flag[1]
+    db.write_text("".join(f"{{k}}={{v}}\\n" for k, v in sorted(kv.items())), encoding="utf-8")
+    sys.exit(0)
+sys.exit(2)
+""",
+            encoding="utf-8",
+        )
+        fake_rp.chmod(0o755)
+
+        def read_db():
+            out = {}
+            for l in prop_db.read_text(encoding="utf-8").splitlines():
+                if "=" in l:
+                    k, v = l.split("=", 1)
+                    out[k] = v
+            return out
+
+        env = dict(self.env, FEATHER_RESETPROP=str(fake_rp))
+        # 1. Configure prop_sf_adpf=1 and prop_hwui_hint=1, simulate post-fs-data.sh early boot injection
+        conf = (self.data / "config.ini").read_text(encoding="utf-8")
+        conf += "\nprop_sf_adpf=1\nprop_hwui_hint=1\nprop_adreno_no_aff=0\n"
+        (self.data / "config.ini").write_text(conf, encoding="utf-8")
+        shutil.copy(ROOT / "module/post-fs-data.sh", self.moddir / "post-fs-data.sh")
+        (self.moddir / "post-fs-data.sh").chmod(0o755)
+        (self.moddir / "bin").mkdir(exist_ok=True)
+        shutil.copy(self.binary, self.moddir / "bin/feather")
+        (self.moddir / "bin/feather").chmod(0o755)
+
+        r_boot = subprocess.run(["sh", str(self.moddir / "post-fs-data.sh")], env=env, capture_output=True, text=True, timeout=8)
+        self.assertEqual(r_boot.returncode, 0, r_boot.stdout + r_boot.stderr)
+        d0 = read_db()
+        self.assertEqual(d0.get("debug.sf.enable_adpf_cpu_hint"), "true")
+        self.assertEqual(d0.get("debug.hwui.use_hint_manager"), "true")
+        self.assertNotIn("debug.adreno.disable_backend_affinity", d0)
+        self.assertTrue((self.data / ".prop.journal").exists())
+
+        # 2. Start daemon: must adopt boot journal cleanly (prop_sf_boot=1) without wiping early boot props
+        self.env = env
+        self.fg(1111, 5555)
+        self.start("daily")
+        st0 = self.status()
+        self.assertEqual(st0.get("prop_sf_boot"), "1")
+        self.assertEqual(st0.get("prop_sf_live"), "true")
+        self.assertEqual(st0.get("prop_hwui_live"), "true")
+        self.assertEqual(st0.get("prop_journal"), "2")
+
+        # 3. Turn OFF prop_hwui_hint -> restores EXACT original value "false"; turn ON prop_adreno_no_aff -> sets "true"
+        self.cmd("set prop_hwui_hint 0")
+        self.cmd("set prop_adreno_no_aff 1")
+        d1 = read_db()
+        self.assertEqual(d1.get("debug.hwui.use_hint_manager"), "false")
+        self.assertEqual(d1.get("debug.adreno.disable_backend_affinity"), "true")
+        self.assertEqual(d1.get("debug.sf.enable_adpf_cpu_hint"), "true")
+
+        # 4. restore-sched deletes originally-unset props cleanly and clears .prop.journal
+        self.assertIn("ok=restored_sched", self.cmd("restore-sched"))
+        d2 = read_db()
+        self.assertNotIn("debug.sf.enable_adpf_cpu_hint", d2)
+        self.assertNotIn("debug.adreno.disable_backend_affinity", d2)
+        self.assertEqual(d2.get("debug.hwui.use_hint_manager"), "false")
+        self.assertFalse((self.data / ".prop.journal").exists())
+
+        # 5. Re-enable, SIGKILL daemon, and run journal-restore (simulating crash/uninstall) -> 100% restored
+        self.cmd("set enable 1")
+        wait_for(lambda: read_db().get("debug.adreno.disable_backend_affinity") == "true", 3, "props re-applied")
+        self.daemon.kill()
+        self.daemon.wait(timeout=4)
+        self.daemon = None
+        r_jr = subprocess.run([str(self.binary), "journal-restore"], env=env, capture_output=True, text=True, timeout=8)
+        self.assertEqual(r_jr.returncode, 0, r_jr.stdout + r_jr.stderr)
+        d3 = read_db()
+        self.assertNotIn("debug.sf.enable_adpf_cpu_hint", d3)
+        self.assertNotIn("debug.adreno.disable_backend_affinity", d3)
+        self.assertEqual(d3.get("debug.hwui.use_hint_manager"), "false")
+        self.assertFalse((self.data / ".prop.journal").exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -996,8 +996,24 @@ fn update_thermal_headroom(now: u64, gap_ms: u64) -> i32 {
 }
 
 // ------------------------------------------------------------ 线程角色识别 ----
+fn is_exempt_comm(comm: &str) -> bool {
+    const EXEMPT: [&str; 10] = [
+        "Audio",
+        "AAudio",
+        "oboe",
+        "FMOD",
+        "Wwise",
+        "AkSound",
+        "MediaCodec",
+        "ExoPlayer",
+        "CodecLooper",
+        "Binder",
+    ];
+    EXEMPT.iter().any(|k| comm.starts_with(k) || comm.contains(k))
+}
+
 fn is_critical_comm(comm: &str) -> bool {
-    const CRIT: [&str; 17] = [
+    const CRIT: [&str; 21] = [
         "RenderThread",
         "hwuiTask",
         "GPU completion",
@@ -1005,6 +1021,10 @@ fn is_critical_comm(comm: &str) -> bool {
         "UnityGfx",
         "GameThread",
         "RHIThread",
+        "RHISubmissionTh",
+        "RHIInterruptThr",
+        "ForegroundWorke",
+        "TaskGraphHP",
         "VulkanThread",
         "GLThread",
         "Compositor",
@@ -1019,9 +1039,12 @@ fn is_critical_comm(comm: &str) -> bool {
     CRIT.iter().any(|k| comm.starts_with(k) || comm.contains(k))
 }
 
-/// 仅压缩纯后台/吞吐型非关键子线程；绝不压 AudioTrack/AudioOut/MediaCodec/ExoPlayer/Binder 同步 IPC！
+/// 仅压缩纯后台/吞吐型非关键子线程；显式豁免音频（含 AudioWorker/FMOD/Wwise）、解码与 Binder 同步 IPC！
 fn is_worker_comm(comm: &str) -> bool {
-    const WORK: [&str; 15] = [
+    if is_exempt_comm(comm) {
+        return false;
+    }
+    const WORK: [&str; 21] = [
         "AsyncTask",
         "OkHttp",
         "HeapTaskDaemon",
@@ -1037,6 +1060,12 @@ fn is_worker_comm(comm: &str) -> bool {
         "IOThread",
         "Worker",
         "Cronet",
+        "BackgroundWorke",
+        "AsyncLoading",
+        "ShaderCompile",
+        "PoolThread",
+        "HTTPThread",
+        "HttpManager",
     ];
     WORK.iter().any(|k| comm.starts_with(k) || comm.contains(k))
 }
@@ -1096,7 +1125,7 @@ fn scan_threads(fg_pid: i64, now: u64, force: bool, scan_gap_ms: u64) {
     st().adpf.fg_pid = fg_pid;
     st().adpf.scan_last_ms = now;
 
-    let mut crits: Vec<(i64, i32, u64)> = Vec::with_capacity(12);
+    let mut crits: Vec<(i64, i32, u64)> = Vec::with_capacity(16);
     let mut workers: Vec<(i64, i32, u64)> = Vec::with_capacity(24);
     let own = unsafe { getpid() } as i64;
 
@@ -1106,7 +1135,7 @@ fn scan_threads(fg_pid: i64, now: u64, force: bool, scan_gap_ms: u64) {
             for e in rd.flatten().take(512) {
                 let Ok(tid) = e.file_name().to_string_lossy().parse::<i32>() else { continue };
                 if tid as i64 == fg_pid {
-                    if crits.len() < 8 {
+                    if crits.len() < 12 {
                         if let Some(st_t) = read_task_starttime(fg_pid, tid) {
                             crits.push((fg_pid, tid, st_t));
                         }
@@ -1115,7 +1144,7 @@ fn scan_threads(fg_pid: i64, now: u64, force: bool, scan_gap_ms: u64) {
                 }
                 let comm = rdline(&format!("{}/{}/comm", tdir, tid)).unwrap_or_default();
                 if is_critical_comm(&comm) {
-                    if crits.len() < 8 {
+                    if crits.len() < 12 {
                         if let Some(st_t) = read_task_starttime(fg_pid, tid) {
                             crits.push((fg_pid, tid, st_t));
                         }

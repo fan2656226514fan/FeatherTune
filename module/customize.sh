@@ -9,7 +9,7 @@ if ! command -v abort >/dev/null 2>&1; then
   return 1
 fi
 [ -n "${MODPATH:-}" ] || abort "MODPATH 为空，安装环境异常"
-ui_print "- 羽量调校 FeatherTune v3.1.2"
+ui_print "- 羽量调校 FeatherTune v3.1.3"
 ABI=$(getprop ro.product.cpu.abi 2>/dev/null)
 SDK=$(getprop ro.build.version.sdk 2>/dev/null)
 [ "$ABI" = "arm64-v8a" ] || abort "仅支持 arm64-v8a；当前 ABI: ${ABI:-unknown}"
@@ -114,6 +114,17 @@ if [ -f "$CONF" ] && ! grep -Eq '^[[:space:]]*adpf_enable[[:space:]]*=' "$CONF";
     grep -Eq '^[[:space:]]*adpf_thermal_headroom[[:space:]]*=' "$CONF" || echo "adpf_thermal_headroom=1"
   } >> "$CONF"
   ui_print "- 已补全 v3.0 ADPF 主调度闭环配置段（备份: config.ini.v2.bak）"
+fi
+# v3.0/v3.1.x → v3.1.3 无损补全纯内存一次性属性配置段（默认全关，保留用户已有键值）
+if [ -f "$CONF" ] && ! grep -Eq '^[[:space:]]*prop_sf_adpf[[:space:]]*=' "$CONF"; then
+  {
+    echo ""
+    echo "# --- v3.1.3 新增：纯内存一次性渲染/原生 ADPF 属性（默认全关，还原/卸载自动清零）---"
+    echo "prop_sf_adpf=0"
+    grep -Eq '^[[:space:]]*prop_hwui_hint[[:space:]]*=' "$CONF" || echo "prop_hwui_hint=0"
+    grep -Eq '^[[:space:]]*prop_adreno_no_aff[[:space:]]*=' "$CONF" || echo "prop_adreno_no_aff=0"
+  } >> "$CONF"
+  ui_print "- 已补全 v3.1.3 纯内存一次性属性配置段（默认全关）"
 fi
 # 合并新版游戏名单（只追加缺失的包名，不删除用户条目）
 if [ -f "$DATA/games.conf" ] && [ -f "$MODPATH/etc/games.conf" ]; then

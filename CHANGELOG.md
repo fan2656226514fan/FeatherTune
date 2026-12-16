@@ -2,6 +2,23 @@
 
 版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，ADPF 主调度设计见 [ADPF_v3.md](docs/ADPF_v3.md)，v2 重构依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)。
 
+## v3.1.3 · 2026-12-16
+
+新增 3 项可选的**纯内存一次性渲染与原生 ADPF 属性调优**（默认全关，严格白名单、不写 `persist.*`、不改分区、还原与卸载 100% 自动恢复）：
+
+- **纯内存一次性属性引擎**（[`rust/props.rs`](rust/props.rs) + [`module/post-fs-data.sh`](module/post-fs-data.sh)）：
+  - 仅白名单支持 3 项经一加 15 ColorOS 17 实机 `getprop` 核对原厂未开启且具备真实作用的属性：
+    - `prop_sf_adpf` → `debug.sf.enable_adpf_cpu_hint=true`（SurfaceFlinger 原生 ADPF 提示，经 `post-fs-data.sh` 开机早期注入生效）
+    - `prop_hwui_hint` → `debug.hwui.use_hint_manager=true`（应用层 HWUI 原生 ADPF HintManager，新开应用立即生效）
+    - `prop_adreno_no_aff` → `debug.adreno.disable_backend_affinity=true`（Adreno 取消后端核心亲和，新开应用/游戏生效）
+  - 全部通过内存态 `resetprop -n` 写入 `/dev/__properties__`（绝不使用 `-p` 或触碰任何分区），写入前先记入绑定 `boot_id` 的 Fail-Closed 日志 `$DATA/.prop.journal`（区分原值与 `__UNSET__`）；关闭开关、点击「还原频率与参数」（含 `restore-sched`）、守护退出或卸载回放 `journal-restore` 时精准还原原值或经 `resetprop -n -d` 彻底删除。
+  - `customize.sh` 覆盖升级无损补全 3 项配置键（默认 `0`）；`module/webroot/`「调度」页新增独立卡片与实时读回状态展示。
+- **ADPF 主调度针对虚幻引擎（UE4/UE5）线程细化增强**（[`rust/adpf.rs`](rust/adpf.rs)）：
+  - 关键渲染链补齐 Linux 15 字符 `comm` 截断名：`RHISubmissionTh`、`RHIInterruptThr`、`ForegroundWorke`、`TaskGraphHP`，并将前台关键线程容量上限从 8 扩至 12（完整覆盖 UE5 渲染提交与高优任务图链）；
+  - 后台能效压顶补齐 `BackgroundWorke`、`AsyncLoading`（含 `AsyncLoadingThr` / `FAsyncLoading`）、`ShaderCompile`、`PoolThread`、`HTTPThread`、`HttpManager`；
+  - 新增显式豁免表 `is_exempt_comm()` 保护 `Audio`/`FMOD`/`Wwise`/`AkSound`/`AAudio`/`oboe`/`MediaCodec`/`ExoPlayer`/`Binder`，杜绝 `AudioWorker`/`FMOD_Worker` 被误压。
+- **回归验证**：[`tests/test_policy_regressions.py`](tests/test_policy_regressions.py) 新增属性全生命周期回归，[`tests/test_adpf_regressions.py`](tests/test_adpf_regressions.py) 新增第 13 项 UE5 线程分层与音频豁免回归。
+
 ## v3.1.2 · 2026-12-16
 
 接入 Linux 内核 `NETLINK_KOBJECT_UEVENT` 实时电源插拔监听，修复连接电脑 USB（5V/0.5A 亮屏净耗或 `battery_log_content` 尚未刷新）时 WebUI 误显示「未充电 / 未插线」的问题，并升级充电脉冲流光动效与主场景卡片视觉：

@@ -214,6 +214,7 @@ pub fn update_caps(now: Instant) {
 /// 不中断当前正在进行的充电闭环或过压/高温充电保护；并保持调度暂停直至用户恢复启用或切换场景。
 pub fn restore_sched_only() {
     crate::adpf::restore_all();
+    crate::props::restore_all();
     tune::uclamp_restore();
     tune::boost_restore();
     hmbird::restore();
@@ -233,6 +234,7 @@ pub fn restore_sched_only() {
 pub fn restore_all() {
     st().rt.sched_paused = false;
     crate::adpf::restore_all();
+    crate::props::restore_all();
     tune::uclamp_restore();
     tune::boost_restore();
     hmbird::restore();

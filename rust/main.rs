@@ -25,6 +25,7 @@ mod input;
 mod journal;
 mod net;
 mod policy;
+mod props;
 mod state;
 mod topo;
 mod tune;
@@ -117,9 +118,11 @@ fn run_daemon() -> i32 {
     init_common();
     init_tz();
     cfg::read_buildprops();
-    // 任何修改之前先回放上次遗留的还原日志
+    // 接管同次开机 post-fs-data.sh 可能写入的属性日志，再回放其它遗留日志
+    props::adopt_boot_journal();
     journal::replay_leftover();
     if stop_marked() || STOP.load(Ordering::SeqCst) {
+        props::restore_all();
         logmsg("daemon: 启动时已存在停止标记，不触碰硬件节点直接退出");
         cmd::write_stopped_state("stopped");
         drop(lock_file);
@@ -158,6 +161,7 @@ fn run_daemon() -> i32 {
     refresh_battery();
     let start_now = Instant::now();
     let mut hyst_due = policy::evaluate(start_now, true);
+    props::sync(false);
     adpf::tick(start_now);
     cvchg::cvchg_tick(start_now);
     cmd::state_write(true);
@@ -247,6 +251,7 @@ fn run_daemon() -> i32 {
                         }
                         if fl.cfg && reload_cfg() {
                             cvchg::on_config_changed();
+                            props::sync(false);
                             hyst_due = policy::evaluate(now, false);
                         }
                         if fl.fg || fl.screen {
@@ -324,6 +329,7 @@ fn run_daemon() -> i32 {
             }
             if reload_cfg() {
                 cvchg::on_config_changed();
+                props::sync(false);
             }
             if tick % 10 == 1 {
                 refresh_battery();
@@ -611,6 +617,7 @@ fn cli_main() -> i32 {
     match argv[1].as_str() {
         "_lock" => return do_lock(&argv[2..]),
         "_pid-is" => return do_pid_is(&argv[2..]),
+        "boot-props" => return props::boot_props_cli(),
         "run" => return run_daemon(),
         "start" => {
             cfg::cfg_load();

@@ -6,7 +6,7 @@
 
 Zero-dependency Rust Daemon · Google ADPF Per-Task UClamp PID & Thermal Headroom · Event-Driven (`poll` + `inotify` + `evdev`) · Multi-Protocol CV & Velocity-PI Charging · Live Charging Curve Recorder · ColorOS 17 Living Flow WebUI
 
-[![Version](https://img.shields.io/badge/version-v3.1.2-2563eb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v3.1.3-2563eb.svg)](CHANGELOG.md)
 [![Language](https://img.shields.io/badge/Rust-0_external_crates-dea584.svg)](Cargo.toml)
 [![Target](https://img.shields.io/badge/target-AArch64_static--pie-10b981.svg)](tools/build_arm64.sh)
 [![Android](https://img.shields.io/badge/Android-15--17_(SDK_35--37)-3ddc84.svg)](docs/USAGE.md)
@@ -17,7 +17,7 @@ Zero-dependency Rust Daemon · Google ADPF Per-Task UClamp PID & Thermal Headroo
 </div>
 
 > [!NOTE]
-> **当前版本：v3.1.2**。在 **ColorOS 17 Living Flow（光场水生）** WebUI 与 `op13-cvchg` 120Hz 双缓冲充电曲线中心基础上，新增内核 `NETLINK_KOBJECT_UEVENT`（`rust/uevent.rs`）毫秒级电源插拔事件监听与「未插电 / 插电充电 / 插电慢充净耗」统一三态真源模型（精准支持电脑 USB 慢充显示且绝不把未插电功耗混入充电记录），并为充电卡片加入流动能量脉冲/液态光波背景动画、为主调度卡加入随场景变换的动态光环徽章与双簇实时频率条。已完成独立代码审计、x86_64（127 项）与 AArch64 (`qemu-aarch64-static`，89 项) 共 **216 项**自动化回归及 `cargo test` 单元测试。
+> **当前版本：v3.1.3**。在 **ColorOS 17 Living Flow（光场水生）** WebUI、`op13-cvchg` 120Hz 双缓冲充电曲线与内核 `NETLINK_KOBJECT_UEVENT` 实时电源监听基础上，新增 3 项默认关闭的**纯内存一次性渲染/原生 ADPF 属性开关**（`debug.sf.enable_adpf_cpu_hint`、`debug.hwui.use_hint_manager`、`debug.adreno.disable_backend_affinity`，经 `post-fs-data.sh` 与 `resetprop -n` 仅内存注入并接入 `.prop.journal`，还原与卸载彻底恢复零残留），并针对 **虚幻引擎（UE4/UE5）** 细化 ADPF 线程分层与音频线程显式豁免。已完成独立代码审计、x86_64（129 项）与 AArch64 (`qemu-aarch64-static`，90 项) 共 **219 项**自动化回归、`cargo test` 单元测试及一加 15 ColorOS 17 真机实测。
 
 ---
 
@@ -160,7 +160,7 @@ v3.0 将 Google ADPF 的核心范式沉淀为主调度引擎（详述与审计�
 - **硬件拓扑**：运行时自动探测 cpufreq policy、频点表、核心容量与屏幕刷新率，不硬编码机型
 
 ### 安装步骤
-1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v3.1.2.zip`（已装 `v2.1.2+` 可直接在 ROOT 管理器内在线更新），刷入并重启。
+1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v3.1.3.zip`（已装 `v2.1.2+` 可直接在 ROOT 管理器内在线更新），刷入并重启。
    - 覆盖升级会无损保留用户配置，自动备份旧配置（`config.ini.v2.bak`）并补全 `v3.0` ADPF 配置段与新版游戏名单。
 2. **打开 WebUI**：
    - **KernelSU / SukiSU / APatch**：直接在模块列表点击「WebUI」。
@@ -192,10 +192,11 @@ su -c "sh $CTL restore"                # 安全软移交原厂充电、还原全
 ### 目录结构
 ```text
 FeatherTune/
-├── rust/                # 21 个模块化 Rust 源码（零外部 crate）
+├── rust/                # 22 个模块化 Rust 源码（零外部 crate）
 │   ├── main.rs          # 单线程 poll 事件循环与 CLI 入口
 │   ├── adpf.rs          # Google ADPF 范式主调度（单轴 sched_setattr、非对称 PID、热裕量、.adpf.journal）
 │   ├── policy.rs        # 场景状态机、迟滞、交互窗口与空闲护栏
+│   ├── props.rs         # 纯内存一次性渲染/ADPF 属性白名单管理（resetprop -n + .prop.journal）
 │   ├── freq.rs          # cpufreq 上限/地板与 freq_qos 语义处理
 │   ├── fg.rs            # top-app cgroup + oom_score_adj 前台识别
 │   ├── events.rs        # inotify 事件监视
@@ -212,7 +213,7 @@ FeatherTune/
 │   └── cfg.rs / cmd.rs / topo.rs / state.rs / util.rs
 ├── kmod/                # 独立 GPL-2.0 可逆内核辅助模块 cvchg.c 与 ColorOS 17 6.12 符号 CRC 表
 ├── module/              # 可刷入模块文件（service/customize/uninstall/action/webroot/etc/bin）
-├── tests/               # 假 Android 树 + 端到端(61) / 策略(18) / ADPF(12) / 控充与曲线(16) / WebUI 桥(12) / 打包(8)回归测试
+├── tests/               # 假 Android 树 + 端到端(61) / 策略(19) / ADPF(13) / 控充与曲线(16) / WebUI 桥(12) / 打包(8)回归测试
 ├── tools/               # ARM64 交叉编译、cvchg.ko 构建与 5 项离线门禁校验、全量发布验证脚本
 ├── docs/                # 重构设计、控充移植、代码审计、验证记录与使用/构建文档
 └── build.py             # LF 归一化、ELF/.ko 校验、Unix 权限打包与源码归档
@@ -222,7 +223,7 @@ FeatherTune/
 需要 `rustc`（含 `aarch64-unknown-linux-gnu` target）、`aarch64-linux-gnu-gcc`、`qemu-aarch64-static`、`python3`、`node`：
 
 ```bash
-# 全量验证（check + x86 127 项回归 + 编译静态 ARM64 + qemu-aarch64 89 项回归 + cvchg.ko 5 项门禁 + 哈希校验）
+# 全量验证（check + x86 129 项回归 + 编译静态 ARM64 + qemu-aarch64 90 项回归 + cvchg.ko 5 项门禁 + 哈希校验）
 bash tools/validate_release.sh
 
 # 单独校验 cvchg.ko（vermagic / this_module 0x640 / 双 MODVERSIONS CRC / 严格 kCFI / PAC+BTI）
