@@ -574,6 +574,68 @@ class CvChgTests(unittest.TestCase):
         self.assertEqual(st_unplug["cvchg_phase"], "off")
         self.assertEqual(self.vot_active("CHG_DISABLE"), "0")
 
+    def test_15_chglog_records_analyzes_downsamples_and_guards_delete(self):
+        """Charging session logger records stock & cvchg charging, computes Ah/Wh/FCC KPIs, downsamples >180 rows, and blocks deleting active/invalid files."""
+        self.start_daemon()
+        # Even with cvchg_enable=0 (stock charging), active charging is recorded automatically
+        time.sleep(1.3)
+        lst = self.cli("chglog", "list")
+        self.assertIn("RESULT=ok", lst)
+        csv_lines = [l for l in lst.splitlines() if l.startswith("CSV=")]
+        self.assertGreaterEqual(len(csv_lines), 1, f"expected active chglog CSV: {lst}")
+        act_file = csv_lines[0].split("=", 1)[1].split("|")[0]
+        self.assertTrue(act_file.startswith("chg_") and act_file.endswith(".csv"))
+
+        # Active session cannot be deleted; path traversal is rejected (CLI returns exit 1 on err=*)
+        r_inuse = subprocess.run([self.bin, "chglog", "del", act_file], env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(r_inuse.returncode, 1)
+        self.assertIn("err=csv_in_use", r_inuse.stdout)
+        r_bad = subprocess.run([self.bin, "chglog", "del", "../config.ini"], env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(r_bad.returncode, 1)
+        self.assertIn("err=bad_file", r_bad.stdout)
+
+        # Enable cvchg to record an ENGAGE event and a second sample
+        self.fake.set_sample(vbat_mv=4260, ibat_ma=-6200, soc=57, temp01=385, online=1, chgtype=15, vbus_mv=9200)
+        self.cli("set", "cvchg_enable", "1")
+        time.sleep(1.3)
+        rd = self.cli("chglog", "read", "latest")
+        self.assertIn("RESULT=ok", rd)
+        self.assertIn("---BEGIN---", rd)
+        self.assertIn("CELL_SERIES=2", rd)
+        self.assertIn("PROTO=15", rd)
+
+        # Synthetic 240-row historical session verifies trapezoidal Ah/Wh, EST_FCC_AH and <=195-point fidelity downsampling
+        hist_file = "chg_20260101_120000.csv"
+        hist_dir = self.fake.data / "chglogs"
+        hist_dir.mkdir(parents=True, exist_ok=True)
+        lines = ["ts,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note"]
+        base_ts = 1767268800
+        for i in range(240):
+            soc = 20 + int(i * 60 / 239)
+            vbat = 3950 + int(i * 550 / 239)
+            ibat = 6000 if i < 180 else 2500
+            temp = 320 + int(i * 110 / 239)
+            note = "ENGAGE" if i == 0 else ("CV_ONLY" if i == 180 else "PID")
+            lines.append(f"{base_ts + i * 5},{soc},{vbat},{ibat},{temp},9200,15,{ibat},{note}")
+        (hist_dir / hist_file).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        hist_out = self.cli("chglog", "read", hist_file)
+        head_txt, body_txt = hist_out.split("---BEGIN---\n", 1)
+        hkv = dict(l.split("=", 1) for l in head_txt.splitlines() if "=" in l)
+        self.assertEqual(hkv["ROWS"], "240")
+        self.assertEqual(hkv["START_SOC"], "20")
+        self.assertEqual(hkv["END_SOC"], "80")
+        self.assertNotEqual(hkv["EST_FCC_AH"], "NA")
+        self.assertGreater(float(hkv["CHARGE_WH"]), 10.0)
+        self.assertEqual(hkv["CV_ONLY_SOC"], "65")
+        out_rows = [l for l in body_txt.splitlines() if l.strip()]
+        self.assertLessEqual(len(out_rows), 195)
+        self.assertGreaterEqual(len(out_rows), 160)
+
+        # Historical non-active file can be deleted cleanly
+        self.assertIn(f"ok=deleted:{hist_file}", self.cli("chglog", "del", hist_file))
+        self.assertFalse((hist_dir / hist_file).exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

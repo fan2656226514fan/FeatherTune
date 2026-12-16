@@ -4,9 +4,9 @@
 
 **面向 Snapdragon SM8850（一加 15 等）的 Google ADPF 范式主调度与多协议恒压控充模块**
 
-Zero-dependency Rust Daemon · Google ADPF Per-Task UClamp PID & Thermal Headroom · Event-Driven (`poll` + `inotify` + `evdev`) · Multi-Protocol CV & Velocity-PI Charging · Fail-Closed Restore Journal · ColorOS 17 WebUI
+Zero-dependency Rust Daemon · Google ADPF Per-Task UClamp PID & Thermal Headroom · Event-Driven (`poll` + `inotify` + `evdev`) · Multi-Protocol CV & Velocity-PI Charging · Live Charging Curve Recorder · ColorOS 17 Living Flow WebUI
 
-[![Version](https://img.shields.io/badge/version-v3.0.1-2563eb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v3.1.0-2563eb.svg)](CHANGELOG.md)
 [![Language](https://img.shields.io/badge/Rust-0_external_crates-dea584.svg)](Cargo.toml)
 [![Target](https://img.shields.io/badge/target-AArch64_static--pie-10b981.svg)](tools/build_arm64.sh)
 [![Android](https://img.shields.io/badge/Android-15--17_(SDK_35--37)-3ddc84.svg)](docs/USAGE.md)
@@ -17,7 +17,7 @@ Zero-dependency Rust Daemon · Google ADPF Per-Task UClamp PID & Thermal Headroo
 </div>
 
 > [!NOTE]
-> **当前版本：v3.0.1**。在 v3.0 Google ADPF 范式主调度闭环（`rust/adpf.rs`，默认开启 `adpf_enable=1`）基础上，新增内建 `feather _lock` / `_pid-is` 彻底修复还原后重启 `flock: Bad file descriptor`、停用无法恢复与覆盖升级时 `toybox tr` 读 `/proc` 死循环卡死的问题；补齐卸载脚本 `/data/adb/feather/` 清理；打通充电触温墙回温后（如 49℃→43℃ @ 80% 电量）功率卡 10W 不恢复的 4 重死锁；新增充电期安全软移交（含 `FAILSAFE` 过压保护锁存与 WebUI「仅还原调度 / 全部停用」二次分流确认）；并以 **ColorOS 17 水生风格**全面翻新 WebUI。已完成独立代码审计、x86_64（124 项）与 AArch64 (`qemu-aarch64-static`，87 项) 共 **211 项**自动化回归，以及一加 15 ColorOS 17（`6.12.69-android16-6`）真机实测（长周期游戏功耗与高功率满充 ABBA 曲线尚待对照）。
+> **当前版本：v3.1.0**。从零按最新 **ColorOS 17 Living Flow（光场水生）** 风格全面重构 WebUI 布局与组件（5 栏悬浮胶囊底栏、流体云胶囊、2×2 Bento 仪表盘、GPU 滑动分段器与粗胶囊滑条），新增移植自 `op13-cvchg` 的 **全协议充电曲线记录引擎**（`rust/chglog.rs`，3s 采样/内存缓冲/梯形积分 Ah·Wh·EST_FCC/极值保真降采样）与 **120Hz 双缓冲 `<canvas>` 多维交互曲线**，并通过零滚动模糊、DOM 差量更新、`content-visibility: auto` 与分片渲染确保浏览与滑查全程顺滑不掉帧。已完成独立代码审计、x86_64 与 AArch64 (`qemu-aarch64-static`) 自动化回归以及一加 15 ColorOS 17（`6.12.69-android16-6`）真机实测。
 
 ---
 
@@ -114,6 +114,7 @@ v3.0 将 Google ADPF 的核心范式沉淀为主调度引擎（详述与审计�
 | **速度型 PI 温控外环** | 30 秒滑动窗口斜率预测 + 非对称死区 + $I^2 R$ 电流缩放 + Anti-Windup；显著回温区（低于目标 ≥2.0℃）快速解封天花板、`cv_only` 迟滞解锁（`setpoint-15mV`）并按需自愈低功率重协商（免拔插线）；电池温度 `≥50.0℃` 强制释放全部强控与钩子（`≤48.0℃` 恢复） |
 | **可逆内核模块 `cvchg.ko`** | 当 `enable=1`、`cvchg_kmod_enable=1` 且检测到一加充电节点时**启动即预加载**（4 处 kprobe 钩子默认全 `0` 旁路待命，仅在 UFCS/PPS 接管期按需激活）；失败自动 30s 退避重试（最多 3 次）并向 WebUI/`doctor` 透出真实报错，无 `.ko` 或内核不匹配时平滑退回纯用户态（PPS 上限 `≤4480mV`）；插线期停用/还原仅先归还 votable 再清零钩子旁路，延后至拔线或守护退出时安全 `rmmod` |
 | **崩溃兜底与充电期安全还原** | 所有 `oplus-votable`（含 `0444` 节点）与钩子写入均记入 `.restore.journal`，`SIGKILL` 强杀或卸载均可完整归还原厂；充电中点击还原提供「仅还原调度（`restore-sched`）/ 软移交全部停用」双路径，若处 `FAILSAFE` 过压期强制保留 `CHG_DISABLE=1` 直至拔线或电芯回落安全电压 |
+| **全协议充电曲线记录（`chglog.rs`）** | 移植自 `op13-cvchg`，自动记录每次充电（含原厂 SVOOC/PD 与 UFCS/PPS 闭环）的 9 列 CSV（3s 采样、内存缓冲 30s 落盘、保留最近 20 会话），服务端计算梯形积分 Ah/Wh/等效容量与极值保真降采样，独立「充电」页提供 120Hz 双缓冲 Canvas 多维交互曲线（功率/电流/温度/SOC/单芯电压）与历史会话管理 |
 
 详述、实机反汇编分析与 5 项离线 `.ko` 门禁见 [docs/CVCHG_OP15.md](docs/CVCHG_OP15.md)。
 
@@ -159,7 +160,7 @@ v3.0 将 Google ADPF 的核心范式沉淀为主调度引擎（详述与审计�
 - **硬件拓扑**：运行时自动探测 cpufreq policy、频点表、核心容量与屏幕刷新率，不硬编码机型
 
 ### 安装步骤
-1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v3.0.1.zip`（已装 `v2.1.2+` 可直接在 ROOT 管理器内在线更新），刷入并重启。
+1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v3.1.0.zip`（已装 `v2.1.2+` 可直接在 ROOT 管理器内在线更新），刷入并重启。
    - 覆盖升级会无损保留用户配置，自动备份旧配置（`config.ini.v2.bak`）并补全 `v3.0` ADPF 配置段与新版游戏名单。
 2. **打开 WebUI**：
    - **KernelSU / SukiSU / APatch**：直接在模块列表点击「WebUI」。
@@ -174,6 +175,7 @@ su -c "sh $CTL status"                 # 查看实时场景、上限、ADPF 闭�
 su -c "sh $CTL adpf"                   # 查看 ADPF 热裕量、uclamp.min/worker_max、syscall 与原生保帧计数
 su -c "sh $CTL doctor"                 # 全量环境诊断（拓扑、ADPF、WALT、hmbird、uclamp、cvchg DT/kprobe）
 su -c "sh $CTL charge"                 # 查看电池功率、设备树标定与 cvchg.ko 7/7 kprobe 健康码
+su -c "sh $CTL chglog list"            # 列出已保存的充电曲线 CSV 会话（支持 read <file|latest> / del <file>）
 su -c "sh $CTL mode auto"              # 切换模式：auto | daily | battery | game | perf
 su -c "sh $CTL set intensity 50"       # 调整空闲省电强度（0~100，默认 50）
 su -c "sh $CTL set cvchg_enable 1"     # 开启多协议恒压与温控闭环（0=关闭并交还原厂）
@@ -190,7 +192,7 @@ su -c "sh $CTL restore"                # 安全软移交原厂充电、还原全
 ### 目录结构
 ```text
 FeatherTune/
-├── rust/                # 19 个模块化 Rust 源码（零外部 crate）
+├── rust/                # 20 个模块化 Rust 源码（零外部 crate）
 │   ├── main.rs          # 单线程 poll 事件循环与 CLI 入口
 │   ├── adpf.rs          # Google ADPF 范式主调度（单轴 sched_setattr、非对称 PID、热裕量、.adpf.journal）
 │   ├── policy.rs        # 场景状态机、迟滞、交互窗口与空闲护栏
@@ -202,13 +204,14 @@ FeatherTune/
 │   ├── tune.rs          # cgroup uclamp.max / 静态 boost / I/O
 │   ├── journal.rs       # boot_id 绑定的 fail-closed 还原日志（支持 0444 procfs）
 │   ├── cvchg.rs         # UFCS/PPS 恒压 PID + 速度型 PI 温控闭环（DT 自动标定 & cvchg.ko 生命周期）
+│   ├── chglog.rs        # 全协议充电会话 9 列 CSV 曲线记录、梯形积分分析与极值保真降采样
 │   ├── charge.rs        # 电池遥测归一化与兼容降流保护（默认关闭）
 │   ├── net.rs           # 0600 UNIX socket + 令牌认证回环 HTTP
 │   ├── icon.rs          # 参数数组 + 异步子进程 APK 图标提取
 │   └── cfg.rs / cmd.rs / topo.rs / state.rs / util.rs
 ├── kmod/                # 独立 GPL-2.0 可逆内核辅助模块 cvchg.c 与 ColorOS 17 6.12 符号 CRC 表
 ├── module/              # 可刷入模块文件（service/customize/uninstall/action/webroot/etc/bin）
-├── tests/               # 假 Android 树 + 端到端(61) / 策略(18) / ADPF(12) / 控充(14) / WebUI 桥(11) / 打包(8)回归测试
+├── tests/               # 假 Android 树 + 端到端(61) / 策略(18) / ADPF(12) / 控充与曲线(15) / WebUI 桥(12) / 打包(8)回归测试
 ├── tools/               # ARM64 交叉编译、cvchg.ko 构建与 5 项离线门禁校验、全量发布验证脚本
 ├── docs/                # 重构设计、控充移植、代码审计、验证记录与使用/构建文档
 └── build.py             # LF 归一化、ELF/.ko 校验、Unix 权限打包与源码归档
@@ -218,7 +221,7 @@ FeatherTune/
 需要 `rustc`（含 `aarch64-unknown-linux-gnu` target）、`aarch64-linux-gnu-gcc`、`qemu-aarch64-static`、`python3`、`node`：
 
 ```bash
-# 全量验证（check + x86 124 项回归 + 编译静态 ARM64 + qemu-aarch64 87 项回归 + cvchg.ko 5 项门禁 + 哈希校验）
+# 全量验证（check + x86 126 项回归 + 编译静态 ARM64 + qemu-aarch64 88 项回归 + cvchg.ko 5 项门禁 + 哈希校验）
 bash tools/validate_release.sh
 
 # 单独校验 cvchg.ko（vermagic / this_module 0x640 / 双 MODVERSIONS CRC / 严格 kCFI / PAC+BTI）

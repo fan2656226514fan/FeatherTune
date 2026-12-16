@@ -1,366 +1,594 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN" data-theme="auto">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' ksu: blob: data: http://127.0.0.1:7891; connect-src 'self' http://127.0.0.1:7891; object-src 'none'; base-uri 'none'; form-action 'none';">
-<title>羽量调校</title>
 <link rel="icon" href="data:,">
+<title>羽量调校 · FeatherTune</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<div class="app">
-
-  <!-- ================= 顶部 ================= -->
+<div class="shell">
+  <!-- ================= ColorOS 17 顶部光场标题栏 ================= -->
   <header class="topbar">
-    <div class="topbar-txt">
-      <h1>羽量调校</h1>
-      <p id="subtitle">FeatherTune · 正在读取设备…</p>
+    <div class="topbar-main">
+      <div class="title-row">
+        <h1>羽量调校</h1>
+        <span class="ver-badge">v3.1</span>
+      </div>
+      <p class="subtitle" id="subtitle">FeatherTune · 正在读取设备…</p>
     </div>
-    <button class="icon-btn" id="themeBtn" aria-label="切换浅色与深色主题">
-      <svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9Z"/></svg>
-    </button>
+    <div class="topbar-actions">
+      <span class="conn-pill" id="statusline">未连接</span>
+      <button class="icon-fab" id="themeBtn" type="button" aria-label="切换深浅色主题">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
+      </button>
+    </div>
   </header>
 
-  <div id="mockbar" class="mockbar hidden">演示模式：未检测到 KernelSU 接口，数据为示例</div>
-
-  <div class="chips">
-    <span class="chip" id="statusline">未连接</span>
-    <button class="chip warn hidden" id="resumeChip" type="button">已停用 · 点此恢复启用</button>
+  <!-- ================= ColorOS 17 流体云状态胶囊 ================= -->
+  <div class="cloud-stack">
+    <button class="fluid-cloud warn hidden" id="resumeChip" type="button">
+      <span class="cloud-dot"></span>
+      <span class="cloud-text" id="resumeChipText">模块已停用 · 点此一键恢复启用</span>
+      <svg class="cloud-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+    </button>
+    <button class="fluid-cloud chg hidden" id="chargeCloud" type="button">
+      <span class="cloud-bolt" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></svg>
+      </span>
+      <span class="cloud-text" id="chargeCloudText">充电中 · 点击查看实时曲线</span>
+      <svg class="cloud-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+    </button>
   </div>
 
-  <div class="card blocker hidden" id="blocker">
+  <!-- ================= 通道异常提示卡 ================= -->
+  <section class="surface blocker hidden" id="blocker" role="alert">
     <div class="blocker-head">
-      <svg viewBox="0 0 24 24"><path d="M12 3 2 21h20L12 3Z"/><path d="M12 10v5M12 18h.01"/></svg>
-      <b>连接不上守护进程</b>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/></svg>
+      <b>无法连接到羽量调校守护进程</b>
     </div>
-    <p class="hint" id="blockerMsg">—</p>
-    <ul class="blocker-list">
-      <li>KernelSU Next / SukiSU / MMRL：设置 → 超级用户 → 允许 WebUI 调用 shell（高级 API）</li>
-      <li>禁用 exec 的管理器：点模块“操作”打开授权浏览器界面；直接访问本机端口只可查看</li>
-      <li>确认模块已安装并重启过；或执行 <code>su -c 'sh /data/adb/modules/feather_tune/bin/ctl.sh status'</code></li>
-    </ul>
-    <button class="text-btn" id="btnRetry" type="button">重新连接</button>
-  </div>
-
-  <!-- ================= 概览 ================= -->
-  <section class="tab" id="tab-home">
-    <div class="hero card" id="hero" data-scene="daily">
-      <div class="hero-top">
-        <div>
-          <span class="hero-label">当前场景</span>
-          <div class="hero-name" id="profileName">读取中</div>
-        </div>
-        <button class="pill off" id="runPill" type="button"><i class="dot"></i><span>未连接</span></button>
-      </div>
-      <div class="hero-stats">
-        <div class="hs"><b id="capPerf">—</b><span>性能簇上限</span></div>
-        <div class="hs"><b id="capPrime">—</b><span>超大核上限</span></div>
-        <div class="hs"><b id="govText">—</b><span>调速器</span></div>
-      </div>
-    </div>
-
-    <div class="metrics">
-      <div class="metric card">
-        <span class="mi-badge batt"><svg viewBox="0 0 24 24"><rect x="2" y="7" width="17" height="10" rx="3"/><path d="M21 10v4"/></svg></span>
-        <b id="mBattery">—</b><span>电量</span>
-      </div>
-      <div class="metric card">
-        <span class="mi-badge temp"><svg viewBox="0 0 24 24"><path d="M14 14V5a2 2 0 0 0-4 0v9a4 4 0 1 0 4 0Z"/></svg></span>
-        <b id="mTemp">—</b><span>电池温度</span>
-      </div>
-      <div class="metric card">
-        <span class="mi-badge fg"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8"/></svg></span>
-        <b id="mFg">—</b><span id="mFgSub">前台应用</span>
-      </div>
-    </div>
-
-    <div class="section-title">快捷操作</div>
-    <div class="group card">
-      <div class="row">
-        <div class="row-main"><span class="row-title">ADPF 主调度闭环</span><span class="row-sub" id="adpfSub">线程级 uclamp 非对称 PID + 热裕量闭环（防踩原生 ADPF）</span></div>
-        <label class="switch"><input type="checkbox" data-key="adpf_enable"><i></i></label>
-      </div>
-      <div class="row">
-        <div class="row-main"><span class="row-title">自动识别游戏</span><span class="row-sub">命中名单即切游戏场景</span></div>
-        <label class="switch"><input type="checkbox" data-key="auto_game"><i></i></label>
-      </div>
-      <div class="row">
-        <div class="row-main"><span class="row-title">熄屏省电</span><span class="row-sub">熄屏 3 秒后只裁掉高频段，电源键/亮屏立即退出</span></div>
-        <label class="switch"><input type="checkbox" data-key="screen_off_saver"><i></i></label>
-      </div>
-      <div class="row">
-        <div class="row-main"><span class="row-title">触控感知上限</span><span class="row-sub">手指在屏幕上时放开上限，离手后收紧</span></div>
-        <label class="switch"><input type="checkbox" data-key="touch_aware"><i></i></label>
-      </div>
-      <div class="row">
-        <div class="row-main"><span class="row-title">线程归位</span><span class="row-sub">仅「激进」游戏档按规则处理，官方档不绑核</span></div>
-        <label class="switch"><input type="checkbox" data-key="thread_opt"><i></i></label>
-      </div>
-    </div>
-
-    <div class="section-title">充电</div>
-    <div class="group card">
-      <div class="row">
-        <div class="row-main"><span class="row-title">多协议恒压与温控闭环</span><span class="row-sub">UFCS/PPS 恒压加速 + 速度型 PI 闭环控温（SVOOC 与旁路充电自动交还原厂，≥50℃ 强制归还）</span></div>
-        <label class="switch"><input type="checkbox" data-key="cvchg_enable"><i></i></label>
-      </div>
-      <div class="row">
-        <div class="row-main"><span class="row-title">内核可逆钩子协同</span><span class="row-sub" id="cvKmodSub">cvchg.ko 阶梯/WARM/PDO 辅助（默认全关，仅接管期激活）</span></div>
-        <label class="switch"><input type="checkbox" data-key="cvchg_kmod_enable"><i></i></label>
-      </div>
-      <div class="row">
-        <div class="row-main"><span class="row-title">闭环目标温度</span><span class="row-sub">速度型 PI 外环稳态目标（35.0–49.0℃）</span></div>
-        <span class="val on" id="cvThVal">45.0℃</span>
-      </div>
-      <div class="slider-pad">
-        <input type="range" id="cvThermal" min="350" max="490" step="5" value="450" aria-label="闭环目标温度">
-      </div>
-      <div class="row">
-        <div class="row-main"><span class="row-title">闭环控充状态</span><span class="row-sub" id="cvSub">—</span></div>
-        <span class="val" id="cvState">—</span>
-      </div>
-      <div class="row">
-        <div class="row-main"><span class="row-title">充电限流（兼容模式）</span><span class="row-sub">只降不升，默认关闭；多协议闭环接管时自动让渡</span></div>
-        <label class="switch"><input type="checkbox" data-key="charge_ctrl"><i></i></label>
-      </div>
-      <div class="row">
-        <div class="row-main"><span class="row-title">当前限流策略</span><span class="row-sub" id="chgSub">—</span></div>
-        <span class="val" id="chgState">—</span>
-      </div>
-      <div class="row">
-        <div class="row-main"><span class="row-title">充电功率</span><span class="row-sub" id="chgPowerSub">—</span></div>
-        <span class="val" id="chgPower">—</span>
-      </div>
-    </div>
-
-    <div class="section-title">运行状态</div>
-    <div class="group card">
-      <div class="row">
-        <div class="row-main"><span class="row-title">守护进程</span></div>
-        <span class="val" id="stRunner">—</span>
-      </div>
-      <div class="row">
-        <div class="row-main"><span class="row-title">ADPF 闭环引擎</span><span class="row-sub" id="stAdpfSub">按线程 uclamp.min / worker 能效压顶 / 热裕量</span></div>
-        <span class="val" id="stAdpf">—</span>
-      </div>
-      <div class="row">
-        <div class="row-main"><span class="row-title">风驰协同</span><span class="row-sub">默认保留厂商策略，实验参数需真机对照</span></div>
-        <span class="val" id="stHm">—</span>
-      </div>
-      <div class="row">
-        <div class="row-main"><span class="row-title">已关闭厂商 boost</span><span class="row-sub">默认保留厂商触控加速</span></div>
-        <span class="val" id="stBoost">—</span>
-      </div>
-      <div class="row">
-        <div class="row-main"><span class="row-title">WebUI 通道</span><span class="row-sub">内核直连 / 内核接口 / 本机端口</span></div>
-        <span class="val" id="stTransport">—</span>
-      </div>
-    </div>
-
-    <div class="card note">
-      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8h.01M11 12h1v4h1"/></svg>
-      <p>游戏场景默认「官方」：模块清理自己的全部修改（上限、uclamp、boost），频率与任务放置完全交给系统/风驰，避免两套逻辑互相打架。</p>
-    </div>
+    <p class="hint" id="blockerMsg">未检测到可用的命令通道。</p>
+    <ol class="blocker-list">
+      <li>确认模块已启用且设备已重启过一次</li>
+      <li>KernelSU / SukiSU / APatch：检查是否允许 WebUI 调用 shell</li>
+      <li>Magisk 或禁用 WebUI shell 的环境：点击模块「操作」按钮打开带令牌的 <code>http://127.0.0.1:7891/</code></li>
+    </ol>
+    <button class="cos-btn primary full" id="btnRetry" type="button">重新连接</button>
   </section>
 
-  <!-- ================= 场景 ================= -->
-  <section class="tab hidden" id="tab-scene">
-    <div class="segwrap">
-      <div class="seg" id="modeSeg">
-        <button data-mode="auto" class="on" type="button">自动</button>
-        <button data-mode="daily" type="button">日常</button>
+  <!-- ================= Tab 1：概览（ColorOS 17 Bento 仪表盘） ================= -->
+  <main class="view" id="tab-home">
+    <!-- 流光场景 Hero 卡 -->
+    <section class="surface hero-card" id="hero" data-scene="daily">
+      <div class="hero-ambient" aria-hidden="true"></div>
+      <div class="hero-top">
+        <div class="hero-id">
+          <span class="eyebrow">当前调度场景</span>
+          <div class="hero-title" id="profileName">读取中</div>
+        </div>
+        <button class="status-pill" id="runPill" type="button">
+          <i class="pulse-dot"></i><span>未连接</span>
+        </button>
+      </div>
+
+      <!-- Hero 内置快捷模式胶囊条 -->
+      <div class="hero-modes" id="heroModeBar" role="group" aria-label="快捷切换调度模式">
+        <button type="button" data-qmode="auto" class="on">自动</button>
+        <button type="button" data-qmode="daily">均衡</button>
+        <button type="button" data-qmode="battery">省电</button>
+        <button type="button" data-qmode="game">游戏</button>
+        <button type="button" data-qmode="perf">满速</button>
+      </div>
+
+      <!-- 内嵌三格实时频率托盘 -->
+      <div class="hero-tray">
+        <div class="tray-cell">
+          <b id="capPerf">—</b>
+          <span>性能簇上限</span>
+        </div>
+        <div class="tray-cell">
+          <b id="capPrime">—</b>
+          <span>超大核上限</span>
+        </div>
+        <div class="tray-cell">
+          <b id="govText">—</b>
+          <span>调速器</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2×2 Bento 核心遥测瓷砖 -->
+    <section class="bento-grid" aria-label="实时状态卡片">
+      <button class="surface bento-tile tile-batt" id="tileChargeJump" type="button">
+        <div class="tile-head">
+          <span class="tile-ico batt"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="7" width="16" height="10" rx="2.5"/><path d="M21 10v4"/></svg></span>
+          <span class="tile-badge" id="bentoWatt">未充电</span>
+        </div>
+        <div class="tile-val" id="mBattery">—</div>
+        <div class="tile-meter"><i id="bentoBattBar"></i></div>
+        <div class="tile-foot"><span>电池与快充</span><span class="tile-link">曲线 ›</span></div>
+      </button>
+
+      <div class="surface bento-tile tile-temp">
+        <div class="tile-head">
+          <span class="tile-ico temp"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 14.8V5a2 2 0 0 0-4 0v9.8a4 4 0 1 0 4 0Z"/></svg></span>
+          <span class="tile-badge" id="bentoTempTag">正常</span>
+        </div>
+        <div class="tile-val" id="mTemp">—</div>
+        <div class="tile-meter"><i id="bentoTempBar"></i></div>
+        <div class="tile-foot"><span>电池温度</span><span id="bentoCells">2S 电芯</span></div>
+      </div>
+
+      <div class="surface bento-tile tile-adpf">
+        <div class="tile-head">
+          <span class="tile-ico adpf"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 15.5 9.5 10l4 3.5L20 7"/><path d="M16 7h4v4"/></svg></span>
+          <span class="tile-badge" id="bentoHrBadge">热裕量 —</span>
+        </div>
+        <div class="tile-val sm" id="stAdpf">读取中</div>
+        <div class="tile-meter"><i id="bentoHrBar"></i></div>
+        <div class="tile-foot"><span class="ellipsis" id="stAdpfSub">ADPF 线程闭环</span></div>
+      </div>
+
+      <div class="surface bento-tile tile-fg">
+        <div class="tile-head">
+          <span class="tile-ico fg"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="12" rx="3"/><path d="M8 20h8"/></svg></span>
+          <span class="tile-badge" id="stHm">风驰 —</span>
+        </div>
+        <div class="tile-val fg-val" id="mFg">—</div>
+        <div class="tile-foot"><span class="ellipsis" id="mFgSub">前台应用</span></div>
+      </div>
+    </section>
+
+    <!-- 高频开关卡片 -->
+    <div class="sec-hd"><span>核心策略</span></div>
+    <section class="surface list-card">
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">ADPF 主调度闭环</span>
+          <span class="row-sub" id="adpfSub">单轴 uclamp PID + 热裕量外环，与系统原生防踩协同</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="adpf_enable" checked><i></i></label>
+      </div>
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">自动识别游戏</span>
+          <span class="row-sub">命中游戏名单自动切换游戏调度策略</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="auto_game" checked><i></i></label>
+      </div>
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">熄屏省电</span>
+          <span class="row-sub">熄屏 3 秒收紧高频段，亮屏或按电源键即刻退出</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="screen_off_saver" checked><i></i></label>
+      </div>
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">触控感知上限</span>
+          <span class="row-sub">手指触屏与滑动期间放开上限，离手平滑收紧</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="touch_aware" checked><i></i></label>
+      </div>
+    </section>
+
+    <!-- 运行态三胶囊概览 -->
+    <div class="sec-hd"><span>守护状态</span></div>
+    <section class="surface health-strip">
+      <div class="health-item"><span>守护进程</span><b class="badge" id="stRunner">—</b></div>
+      <div class="health-item"><span>厂商加速</span><b class="badge" id="stBoost">—</b></div>
+      <div class="health-item"><span>控制通道</span><b class="badge" id="stTransport">—</b></div>
+    </section>
+  </main>
+
+  <!-- ================= Tab 2：充电与实时曲线中心（op13-cvchg 曲线移植） ================= -->
+  <section class="view hidden" id="tab-charge">
+    <!-- 充电实时光场 Hero 卡 -->
+    <section class="surface chg-hero" id="chgHero" data-active="0">
+      <div class="chg-hero-top">
+        <div>
+          <span class="eyebrow">实时充电功率</span>
+          <div class="watt-readout">
+            <b id="chgPowerBig">0.0</b><span>W</span>
+          </div>
+        </div>
+        <div class="chg-pills">
+          <span class="proto-pill" id="chgProtoPill">待机</span>
+          <span class="badge" id="cvState">已关闭</span>
+        </div>
+      </div>
+
+      <div class="chg-quad">
+        <div class="quad-cell"><b id="chgVolt">—</b><span>单芯电压</span></div>
+        <div class="quad-cell"><b id="chgAmp">—</b><span>电池电流</span></div>
+        <div class="quad-cell"><b id="chgTempLive">—</b><span>电池温度</span></div>
+        <div class="quad-cell"><b id="chgCeilLive">—</b><span>温控上限</span></div>
+      </div>
+    </section>
+
+    <!-- 充电曲线记录图（双缓冲 120Hz Canvas + op13-cvchg 多维分析） -->
+    <section class="surface curve-card" id="curveCard">
+      <div class="curve-head">
+        <div class="curve-title-wrap">
+          <h2>充电曲线记录</h2>
+          <span class="curve-sub" id="curveSub">自动记录每次充电过程（含原厂与闭环）</span>
+        </div>
+        <div class="curve-tools">
+          <button class="tool-pill" id="chgSessionBtn" type="button" aria-label="切换历史充电会话">
+            <span id="chgSessionLabel">暂无记录</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <button class="tool-ico" id="btnChgRefresh" type="button" aria-label="刷新充电曲线">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          </button>
+          <button class="tool-ico danger" id="btnChgDelete" type="button" aria-label="删除当前选中的历史记录">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="stat-chips" id="csvStats">
+        <span>等待充电采样</span>
+      </div>
+
+      <!-- 多指标筛选胶囊 -->
+      <div class="series-bar" id="csvSeriesBar" role="group" aria-label="曲线指标筛选">
+        <button type="button" class="series-chip on" data-series="power"><i class="s-dot s-pwr"></i><span>功率 W</span></button>
+        <button type="button" class="series-chip on" data-series="current"><i class="s-dot s-cur"></i><span>电流 mA</span></button>
+        <button type="button" class="series-chip on" data-series="temp"><i class="s-dot s-tmp"></i><span>温度 ℃</span></button>
+        <button type="button" class="series-chip" data-series="soc"><i class="s-dot s-soc"></i><span>SOC %</span></button>
+        <button type="button" class="series-chip" data-series="vbat"><i class="s-dot s-vbt"></i><span>电压 V</span></button>
+      </div>
+
+      <!-- 高刷 Canvas 绘图区 -->
+      <div class="canvas-stage" id="chgCanvasWrap">
+        <canvas id="chgCanvas" aria-label="充电功率、电流、温度与电压交互曲线"></canvas>
+        <div class="canvas-empty" id="chgCanvasEmpty">插上充电器后将自动记录实时充电曲线</div>
+      </div>
+
+      <div class="axis-note" id="csvAxisNote">单指左右滑动曲线可查看任意时刻精确读数</div>
+
+      <!-- 实时滑查读数面板 -->
+      <div class="scrub-panel" id="csvDetailReadout">
+        <div class="scrub-top">
+          <span id="roTime">按住图表左右滑动查看任意时刻数据</span>
+          <span class="scrub-note hidden" id="roNote"></span>
+        </div>
+        <div class="scrub-grid">
+          <div class="scrub-cell"><span>功率(包)</span><b id="roPower">—</b></div>
+          <div class="scrub-cell"><span>电流</span><b id="roIbat">—</b></div>
+          <div class="scrub-cell"><span>单芯电压</span><b id="roVbat">—</b></div>
+          <div class="scrub-cell"><span>温度</span><b id="roTemp">—</b></div>
+          <div class="scrub-cell"><span>VBUS</span><b id="roVbus">—</b></div>
+          <div class="scrub-cell"><span>目标电流</span><b id="roTarget">—</b></div>
+        </div>
+      </div>
+
+      <!-- 会话梯形积分 KPI 网格 -->
+      <div class="kpi-grid" id="csvDetailGrid"></div>
+      <p class="kpi-footnote">注：充入容量（Ah）与能量（Wh）基于采样间隔梯形积分（自动跳过 &gt;60s 断点）；等效容量需满足 ≥20 采样且 ΔSOC ≥ 20%，受后台功耗与电量计误差影响仅供参考。</p>
+    </section>
+
+    <!-- 多协议恒压与温控闭环设置 -->
+    <div class="sec-hd"><span>多协议恒压与温控闭环</span></div>
+    <section class="surface list-card">
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">多协议恒压与温控闭环</span>
+          <span class="row-sub" id="cvSub">UFCS/PPS 恒压加速 + 速度型 PI 闭环控温（SVOOC 与旁路自动交还原厂，≥50℃ 强退）</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="cvchg_enable"><i></i></label>
+      </div>
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">内核可逆钩子协同</span>
+          <span class="row-sub" id="cvKmodSub">兼容一加设备启动即预加载（4 钩子默认全 0 待命）</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="cvchg_kmod_enable" checked><i></i></label>
+      </div>
+      <div class="slider-block">
+        <div class="slider-top">
+          <div>
+            <span class="row-title">闭环目标温度</span>
+            <span class="row-sub">速度型 PI 外环稳态目标（35.0–49.0℃，降温 ≥2℃ 自动加速回升）</span>
+          </div>
+          <b class="slider-val" id="cvThVal">45.0℃</b>
+        </div>
+        <input class="cos-range" type="range" id="cvThermal" min="350" max="490" step="5" value="450" aria-label="闭环目标温度">
+      </div>
+    </section>
+
+    <!-- 兼容限流卡片 -->
+    <div class="sec-hd"><span>兼容保护模式</span></div>
+    <section class="surface list-card">
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">充电限流（兼容模式）</span>
+          <span class="row-sub" id="chgSub">只降不升，默认关闭；多协议闭环接管时自动让渡</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="charge_ctrl"><i></i></label>
+      </div>
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">当前限流与读数</span>
+          <span class="row-sub" id="chgPowerSub">未在充电</span>
+        </div>
+        <div class="row-right-stack">
+          <span class="badge" id="chgState">已关闭</span>
+          <span class="mini-num" id="chgPower">—</span>
+        </div>
+      </div>
+    </section>
+  </section>
+
+  <!-- ================= Tab 3：调度与场景 ================= -->
+  <section class="view hidden" id="tab-scene">
+    <div class="sec-hd first"><span>运行模式</span></div>
+    <section class="surface pad-card">
+      <div class="cos-seg" id="modeSeg" data-count="5">
+        <span class="seg-thumb" aria-hidden="true"></span>
+        <button class="on" data-mode="auto" type="button">自动</button>
+        <button data-mode="daily" type="button">均衡</button>
         <button data-mode="battery" type="button">省电</button>
         <button data-mode="game" type="button">游戏</button>
         <button data-mode="perf" type="button">满速</button>
       </div>
-    </div>
+      <p class="card-hint" id="modeDesc">根据前台应用、亮灭屏和电量自动切换场景，兼顾跟手与续航。</p>
+    </section>
 
-    <div class="card slider-card">
-      <div class="slider-head">
-        <span class="row-title">省电强度</span>
-        <span class="slider-val" id="intVal">50</span>
-      </div>
-      <input type="range" id="intensity" min="0" max="100" step="5" value="50" aria-label="省电强度">
-      <div class="slider-legend"><span>更流畅</span><span>更省电</span></div>
-      <p class="hint">强度作用于日常/省电/熄屏的空闲频率护栏，并同步微调日常/省电档 ADPF 非关键 worker 线程的 uclamp.max；触控、启动、满速与游戏不受削弱。</p>
-    </div>
-
-    <div class="section-title">游戏档策略</div>
-    <div class="group card">
-      <div class="row" style="padding:14px 16px 6px;min-height:auto">
-        <div class="row-main">
-          <span class="row-title">交给系统（官方调法）</span>
-          <span class="row-sub">清理模块修改，不写频率、不绑核、不动 hmbird 参数</span>
+    <div class="sec-hd"><span>空闲频率护栏强度</span></div>
+    <section class="surface pad-card">
+      <div class="slider-top">
+        <div>
+          <span class="row-title">省电收紧强度</span>
+          <span class="row-sub">仅影响离手空闲期，触摸与启动瞬间始终全速放开</span>
         </div>
+        <b class="slider-val" id="intVal">50%</b>
       </div>
-      <div class="segwrap" style="padding:8px 16px 14px">
-        <div class="seg" id="gameModeSeg">
-          <button data-gm="official" class="on" type="button">官方</button>
-          <button data-gm="adpf" type="button">ADPF</button>
-          <button data-gm="light" type="button">轻量</button>
-          <button data-gm="aggressive" type="button">激进</button>
+      <input class="cos-range" type="range" id="intensity" min="0" max="100" step="1" value="50" aria-label="空闲省电强度">
+      <div class="range-marks"><span>更流畅</span><span>推荐 50%</span><span>更省电</span></div>
+      <div class="scene-matrix" id="sceneRows"></div>
+    </section>
+
+    <div class="sec-hd"><span>游戏调度接管模式</span></div>
+    <section class="surface pad-card">
+      <div class="cos-seg" id="gameModeSeg" data-count="4">
+        <span class="seg-thumb" aria-hidden="true"></span>
+        <button class="on" data-gm="official" type="button">风驰</button>
+        <button data-gm="adpf" type="button">ADPF</button>
+        <button data-gm="light" type="button">轻量</button>
+        <button data-gm="aggressive" type="button">激进</button>
+      </div>
+      <p class="card-hint" id="gameModeDesc">默认「风驰」：进游戏释放全部改动，完整交还一加风驰引擎，避免两套调度互搏。</p>
+    </section>
+
+    <div class="sec-hd"><span>进阶调度项</span></div>
+    <section class="surface list-card">
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">线程归位</span>
+          <span class="row-sub">仅「激进」游戏档或自定义应用规则按 rules.conf 分核</span>
         </div>
+        <label class="cos-switch"><input type="checkbox" data-key="thread_opt" checked><i></i></label>
       </div>
-      <p class="hint" style="padding:0 16px 14px;margin:0">
-        官方：交还系统/风驰（推荐默认）；ADPF：线程级 uclamp 非对称 PID 闭环接管游戏渲染链与 worker 压顶（适合无风驰机型或 A/B 对照）；激进：仅实验用途。
-      </p>
-    </div>
-
-    <div class="section-title">场景频率上限</div>
-    <div class="card table" id="sceneTable">
-      <div class="tr th"><span>场景</span><span>性能簇</span><span>超大核</span></div>
-      <div id="sceneRows"></div>
-    </div>
-
-    <div class="section-title">其它</div>
-    <div class="group card">
-      <div class="row">
-        <div class="row-main"><span class="row-title">关闭厂商触控加速</span><span class="row-sub">不推荐：日常上限已约束其功耗，关闭会损失首帧响应</span></div>
-        <label class="switch"><input type="checkbox" data-key="kill_boost"><i></i></label>
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">应用启动放开</span>
+          <span class="row-sub">切换前台应用时触发 ADPF 首帧票并放开 3 秒上限</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="launch_boost" checked><i></i></label>
       </div>
-      <div class="row">
-        <div class="row-main"><span class="row-title">启动瞬间放开</span><span class="row-sub">切换应用后 3 秒内不压频</span></div>
-        <label class="switch"><input type="checkbox" data-key="launch_boost"><i></i></label>
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">关闭厂商触控加速</span>
+          <span class="row-sub">默认保留厂商输入加速；仅省电对比实验时开启</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="kill_boost"><i></i></label>
       </div>
-      <div class="row">
-        <div class="row-main"><span class="row-title">I/O 预读优化</span><span class="row-sub">read_ahead 256K，关 iostats</span></div>
-        <label class="switch"><input type="checkbox" data-key="io_tune"><i></i></label>
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">I/O 轻度调优</span>
+          <span class="row-sub">对 UFS 块设备关闭非必要熵统计，缩短队列延迟</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="io_tune"><i></i></label>
       </div>
-    </div>
+    </section>
   </section>
 
-  <!-- ================= 应用 ================= -->
-  <section class="tab hidden" id="tab-apps">
-    <div class="card game-head">
-      <div>
-        <span class="row-title">应用管理</span>
-        <p class="hint" id="appCount">—</p>
+  <!-- ================= Tab 4：应用策略 ================= -->
+  <section class="view hidden" id="tab-apps">
+    <div class="apps-toolbar">
+      <div class="search-pill">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input id="appSearch" placeholder="搜索应用名称或包名" autocomplete="off">
+        <button class="pill-mini" id="appRefresh" type="button">刷新</button>
       </div>
-      <button class="text-btn" id="appRefresh" type="button">刷新</button>
-    </div>
-
-    <div class="searchbar">
-      <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-      <input id="appSearch" placeholder="搜索应用名或包名" aria-label="搜索应用">
-    </div>
-
-    <div class="segwrap" style="padding:2px 0 12px">
-      <div class="seg" id="appFilter">
+      <div class="cos-seg compact" id="appFilter" data-count="3">
+        <span class="seg-thumb" aria-hidden="true"></span>
         <button class="on" data-f="all" type="button">全部</button>
         <button data-f="set" type="button">已配置</button>
         <button data-f="game" type="button">游戏</button>
       </div>
     </div>
 
-    <div class="group card list" id="appList"></div>
+    <section class="surface list-card app-list" id="appList"></section>
 
-    <div class="section-title">线程归位规则</div>
-    <div class="card codebox">
-      <div id="rulesView" class="rules">读取中…</div>
-    </div>
-    <div class="card note">
-      <svg viewBox="0 0 24 24"><path d="M12 3v4M12 17v4M3 12h4M17 12h4"/><circle cx="12" cy="12" r="3"/></svg>
-      <p>给任意应用单独指定策略后，它就不再受场景（自动识别/手动模式）影响——相当于白名单。选「跟随场景」即可恢复自动。</p>
-    </div>
-  </section>
-
-  <!-- 应用策略底部弹层 -->
-  <div class="sheet hidden" id="appSheet" role="dialog" aria-modal="true" aria-labelledby="sheetPkg">
-    <div class="sheet-card">
-      <div class="sheet-handle"></div>
-      <div class="sheet-head">
-        <b id="sheetPkg">—</b>
-        <button class="text-btn" id="sheetClose" type="button">完成</button>
-      </div>
-
-      <div class="seg" id="sheetMode">
-        <button data-m="follow" type="button">跟随场景</button>
-        <button data-m="game" type="button">游戏</button>
-        <button data-m="battery" type="button">省电</button>
-        <button data-m="custom" type="button">自定义</button>
-      </div>
-
-      <div id="sheetCustom" class="hidden">
-        <div class="slider">
-          <div class="lab"><span>性能簇上限</span><b id="vPerf">100%</b></div>
-          <input type="range" id="sPerf" min="30" max="100" step="1" value="100" aria-label="性能簇上限">
-        </div>
-        <div class="slider">
-          <div class="lab"><span>超大核上限</span><b id="vPrime">100%</b></div>
-          <input type="range" id="sPrime" min="30" max="100" step="1" value="100" aria-label="超大核上限">
-        </div>
-        <div class="slider">
-          <div class="lab"><span>频率地板</span><b id="vFloor">0%</b></div>
-          <input type="range" id="sFloor" min="0" max="80" step="1" value="0" aria-label="频率地板">
-        </div>
-        <div class="row">
-          <div class="row-main"><span class="row-title">套用线程归位规则</span><span class="row-sub">按 rules.conf 给该应用分核</span></div>
-          <label class="switch"><input type="checkbox" id="sThreads" checked><i></i></label>
-        </div>
-      </div>
-
-      <div class="row">
-        <div class="row-main"><span class="row-sub">改动立即生效，不需要重启守护进程</span></div>
-        <button class="text-btn" id="sheetReset" type="button">恢复跟随</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- 充电期还原确认底部弹层 -->
-  <div class="sheet hidden" id="restoreSheet" role="dialog" aria-modal="true" aria-labelledby="restoreSheetTitle">
-    <div class="sheet-card">
-      <div class="sheet-handle"></div>
-      <div class="sheet-head">
-        <b id="restoreSheetTitle">当前正在执行充电控制</b>
-      </div>
-      <p class="sheet-desc" id="restoreSheetMsg">检测到快充闭环或充电保护正处于激活态。推荐仅还原调度与频率参数（保持当前充电会话不断流），或执行安全软移交并停用模块。</p>
-      <div class="sheet-actions">
-        <button class="sheet-btn primary" id="btnRestoreSched" type="button">仅还原调度，保留当前充电</button>
-        <button class="sheet-btn danger" id="btnRestoreAll" type="button">全部停用并软移交原厂充电</button>
-        <button class="sheet-btn" id="btnRestoreCancel" type="button">取消</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- ================= 设置 ================= -->
-  <section class="tab hidden" id="tab-settings">
-    <div class="section-title" style="padding-top:6px">控制与诊断</div>
-    <div class="group card">
-      <button class="row btn-row" id="btnRestart" type="button"><div class="row-main"><span class="row-title" id="restartTitle">重启守护进程</span><span class="row-sub" id="restartSub">改动异常或已停用时可一键恢复启用</span></div><svg class="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
-      <button class="row btn-row" id="btnRestore" type="button"><div class="row-main"><span class="row-title">还原频率与参数</span><span class="row-sub">立刻停手，不留限频与线程夹紧</span></div><svg class="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
-      <button class="row btn-row" id="btnAdpf" type="button"><div class="row-main"><span class="row-title">ADPF 闭环遥测</span><span class="row-sub">实时热裕量、uclamp 与原生协同统计</span></div><svg class="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
-      <button class="row btn-row" id="btnDoctor" type="button"><div class="row-main"><span class="row-title">环境诊断</span><span class="row-sub">节点 / 调速器 / hmbird / 充电全量检测</span></div><svg class="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
-      <button class="row btn-row" id="btnLog" type="button"><div class="row-main"><span class="row-title">查看日志</span><span class="row-sub">最近 60 行运行记录</span></div><svg class="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
-    </div>
-
-    <div class="card codebox" id="outputBox" hidden><pre id="output"></pre></div>
-
-    <div class="section-title">关于</div>
-    <div class="card about">
-      <p><b>羽量调校 FeatherTune v3.0.1</b></p>
-      <p class="hint">面向 Snapdragon SM8850（一加 15 等）的 Google ADPF 范式主调度与多协议闭环控充。基于 Rust 单线程事件循环与单轴 sched_setattr(uclamp) 非对称 PID 闭环、热裕量外环与原生 ADPF 防踩协同；游戏默认交还风驰（可选 ADPF 接管）；可选 UFCS/PPS 恒压加速与可逆 cvchg.ko。所有改动记入持久化还原日志，崩溃/停用/卸载均完整还原。</p>
-      <p class="hint">兼容 Android 15–17 · KernelSU / SukiSU / Magisk / APatch · 元模块环境<br>ColorOS 17 水生风格 · WebUI 通道：内核直连 / <code>http://127.0.0.1:7891/</code></p>
+    <div class="sec-hd"><span>线程归位规则</span></div>
+    <section class="surface code-card deferred-block">
+      <div id="rulesView" class="rules-list">读取中…</div>
+    </section>
+    <div class="surface tip-banner">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 10v6M12 7h.01"/></svg>
+      <p>为单个应用指定策略后，该应用将优先执行独立规则（白名单机制）；选「跟随场景」即恢复自动调度。</p>
     </div>
   </section>
 
-  <!-- ================= 悬浮液态玻璃底栏 ================= -->
-  <nav class="tabbar" aria-label="主导航">
-    <button class="tabbtn on" data-tab="home" type="button">
-      <svg viewBox="0 0 24 24"><path d="M4 11 12 4l8 7v8a1 1 0 0 1-1 1h-5v-6H10v6H5a1 1 0 0 1-1-1Z"/></svg><span>概览</span>
-    </button>
-    <button class="tabbtn" data-tab="scene" type="button">
-      <svg viewBox="0 0 24 24"><path d="M4 17c3-6 5-9 8-9s5 3 8 9"/><path d="M4 20h16"/></svg><span>场景</span>
-    </button>
-    <button class="tabbtn" data-tab="apps" type="button">
-      <svg viewBox="0 0 24 24"><rect x="3" y="4" width="7" height="7" rx="2"/><rect x="14" y="4" width="7" height="7" rx="2"/><rect x="3" y="15" width="7" height="7" rx="2"/><rect x="14" y="15" width="7" height="7" rx="2"/></svg><span>应用</span>
-    </button>
-    <button class="tabbtn" data-tab="settings" type="button">
-      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2 2M16.4 16.4l2 2M18.4 5.6l-2 2M7.6 16.4l-2 2"/></svg><span>设置</span>
-    </button>
-  </nav>
+  <!-- ================= Tab 5：设置与诊断 ================= -->
+  <section class="view hidden" id="tab-settings">
+    <div class="sec-hd first"><span>控制与诊断</span></div>
+    <section class="surface list-card">
+      <button class="list-row action-row" id="btnRestart" type="button">
+        <span class="act-ico blue"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></span>
+        <div class="row-copy">
+          <span class="row-title" id="restartTitle">重启守护进程</span>
+          <span class="row-sub" id="restartSub">改动异常或已停用时一键重启并恢复启用</span>
+        </div>
+        <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </button>
+      <button class="list-row action-row" id="btnRestore" type="button">
+        <span class="act-ico red"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg></span>
+        <div class="row-copy">
+          <span class="row-title">还原频率与参数</span>
+          <span class="row-sub">立刻停手不留限频；充电中支持仅还原调度或软移交</span>
+        </div>
+        <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </button>
+      <button class="list-row action-row" id="btnAdpf" type="button">
+        <span class="act-ico violet"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 16 9 11l4 3 7-7"/><path d="M16 7h4v4"/></svg></span>
+        <div class="row-copy">
+          <span class="row-title">ADPF 闭环遥测</span>
+          <span class="row-sub">实时热裕量、uclamp 投票与原生保帧协同统计</span>
+        </div>
+        <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </button>
+      <button class="list-row action-row" id="btnDoctor" type="button">
+        <span class="act-ico green"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg></span>
+        <div class="row-copy">
+          <span class="row-title">环境诊断</span>
+          <span class="row-sub">拓扑、调速器、hmbird、uclamp 与 cvchg 全量检测</span>
+        </div>
+        <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </button>
+      <button class="list-row action-row" id="btnLog" type="button">
+        <span class="act-ico amber"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M8 13h8M8 17h6"/></svg></span>
+        <div class="row-copy">
+          <span class="row-title">查看日志</span>
+          <span class="row-sub">最近 60 行守护进程与温控运行记录</span>
+        </div>
+        <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </button>
+    </section>
+
+    <section class="surface code-card" id="outputBox" hidden><pre id="output"></pre></section>
+
+    <div class="sec-hd"><span>关于模块</span></div>
+    <section class="surface about-card">
+      <div class="about-top">
+        <b>羽量调校 · FeatherTune</b>
+        <span class="badge on">v3.1.0</span>
+      </div>
+      <p class="hint">面向 Snapdragon SM8850（一加 15 等）的 Google ADPF 范式主调度、多协议恒压控充与全协议充电曲线记录模块。零第三方 Rust 静态守护进程、持久化 fail-closed 还原日志、ColorOS 17 Living Flow 全新交互界面。</p>
+      <p class="hint">兼容 Android 15–17 · KernelSU / SukiSU / Magisk / APatch · 元模块环境<br>控制通道：内核直连 / <code>http://127.0.0.1:7891/</code></p>
+    </section>
+  </section>
 </div>
-<script src="app.js"></script>
+
+<!-- ================= ColorOS 17 悬浮液态胶囊底栏（5 栏独立合成层） ================= -->
+<nav class="floating-dock" id="dock" aria-label="主导航">
+  <span class="dock-pill" id="dockPill" aria-hidden="true"></span>
+  <button class="dock-btn on" data-tab="home" type="button">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10.5 12 4l8 6.5V19a1.5 1.5 0 0 1-1.5 1.5h-4.5v-5.5h-4v5.5H5.5A1.5 1.5 0 0 1 4 19Z"/></svg>
+    <span>概览</span>
+  </button>
+  <button class="dock-btn" data-tab="charge" type="button">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></svg>
+    <span>充电</span>
+  </button>
+  <button class="dock-btn" data-tab="scene" type="button">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17c3-6 5.3-9 8-9s5 3 8 9"/><path d="M4 20h16"/></svg>
+    <span>调度</span>
+  </button>
+  <button class="dock-btn" data-tab="apps" type="button">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/></svg>
+    <span>应用</span>
+  </button>
+  <button class="dock-btn" data-tab="settings" type="button">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M18.4 5.6l-1.8 1.8M7.4 16.6l-1.8 1.8"/></svg>
+    <span>设置</span>
+  </button>
+</nav>
+
+<!-- ================= 底部弹层 1：单应用策略 ================= -->
+<div class="sheet hidden" id="appSheet" role="dialog" aria-modal="true" aria-labelledby="sheetPkg">
+  <div class="sheet-card">
+    <div class="sheet-handle"></div>
+    <div class="sheet-head">
+      <b id="sheetPkg">—</b>
+      <button class="pill-mini primary" id="sheetClose" type="button">完成</button>
+    </div>
+    <div class="cos-seg compact" id="sheetMode" data-count="4">
+      <span class="seg-thumb" aria-hidden="true"></span>
+      <button data-m="follow" type="button">跟随</button>
+      <button data-m="game" type="button">游戏</button>
+      <button data-m="battery" type="button">省电</button>
+      <button data-m="custom" type="button">自定义</button>
+    </div>
+    <div id="sheetCustom" class="hidden sheet-sliders">
+      <div class="slider-block compact">
+        <div class="slider-top"><span class="row-sub">性能簇上限</span><b class="slider-val" id="vPerf">100%</b></div>
+        <input class="cos-range" type="range" id="sPerf" min="30" max="100" step="1" value="100" aria-label="性能簇上限">
+      </div>
+      <div class="slider-block compact">
+        <div class="slider-top"><span class="row-sub">超大核上限</span><b class="slider-val" id="vPrime">100%</b></div>
+        <input class="cos-range" type="range" id="sPrime" min="30" max="100" step="1" value="100" aria-label="超大核上限">
+      </div>
+      <div class="slider-block compact">
+        <div class="slider-top"><span class="row-sub">频率地板</span><b class="slider-val" id="vFloor">0%</b></div>
+        <input class="cos-range" type="range" id="sFloor" min="0" max="80" step="1" value="0" aria-label="频率地板">
+      </div>
+      <div class="list-row tight">
+        <div class="row-copy"><span class="row-title">套用线程归位规则</span><span class="row-sub">按 rules.conf 为该应用分核</span></div>
+        <label class="cos-switch"><input type="checkbox" id="sThreads" checked><i></i></label>
+      </div>
+    </div>
+    <div class="sheet-foot">
+      <span class="row-sub">改动立即生效，无需重启守护进程</span>
+      <button class="pill-mini" id="sheetReset" type="button">恢复跟随</button>
+    </div>
+  </div>
+</div>
+
+<!-- ================= 底部弹层 2：充电期安全还原二次确认 ================= -->
+<div class="sheet hidden" id="restoreSheet" role="dialog" aria-modal="true" aria-labelledby="restoreSheetTitle">
+  <div class="sheet-card">
+    <div class="sheet-handle"></div>
+    <div class="sheet-head"><b id="restoreSheetTitle">当前正在执行充电控制</b></div>
+    <p class="sheet-desc" id="restoreSheetMsg">检测到快充闭环或充电保护正处于激活态。推荐仅还原调度与频率参数（保持当前充电会话不断流），或执行安全软移交并停用模块。</p>
+    <div class="sheet-actions">
+      <button class="cos-btn primary full" id="btnRestoreSched" type="button">仅还原调度，保留当前充电</button>
+      <button class="cos-btn danger full" id="btnRestoreAll" type="button">全部停用并软移交原厂充电</button>
+      <button class="cos-btn ghost full" id="btnRestoreCancel" type="button">取消</button>
+    </div>
+  </div>
+</div>
+
+<!-- ================= 底部弹层 3：历史充电会话选择器 ================= -->
+<div class="sheet hidden" id="sessionSheet" role="dialog" aria-modal="true" aria-labelledby="sessionSheetTitle">
+  <div class="sheet-card">
+    <div class="sheet-handle"></div>
+    <div class="sheet-head">
+      <b id="sessionSheetTitle">选择充电记录会话</b>
+      <button class="pill-mini" id="sessionSheetClose" type="button">关闭</button>
+    </div>
+    <div class="session-list" id="sessionList"></div>
+  </div>
+</div>
+
+<!-- ================= 底部弹层 4：删除历史记录确认 ================= -->
+<div class="sheet hidden" id="deleteSheet" role="dialog" aria-modal="true" aria-labelledby="deleteSheetTitle">
+  <div class="sheet-card">
+    <div class="sheet-handle"></div>
+    <div class="sheet-head"><b id="deleteSheetTitle">删除充电曲线记录</b></div>
+    <p class="sheet-desc" id="deleteSheetMsg">确认永久删除该条充电历史记录？此操作不可撤销。</p>
+    <div class="sheet-actions">
+      <button class="cos-btn danger full" id="btnDeleteConfirm" type="button">确认删除</button>
+      <button class="cos-btn ghost full" id="btnDeleteCancel" type="button">取消</button>
+    </div>
+  </div>
+</div>
+
+<script src="app.js" defer></script>
 </body>
 </html>

@@ -273,6 +273,21 @@ class WebBridgeTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertNotIn('profile=sched_off', st_body2)
 
+    def test_11_chglog_endpoints_require_token_and_reject_traversal(self):
+        for path in ('/chglog', '/chglog/read?f=latest', '/chglog/del?f=chg_20260101_000000.csv'):
+            status, _, body = self.request(path)
+            self.assertEqual(status, 403, path)
+            self.assertIn('err=unauthorized', body)
+        status, _, body = self.request('/chglog', {'X-Feather-Token': self.token})
+        self.assertEqual(status, 200)
+        self.assertIn('RESULT=ok', body)
+        status, _, body = self.request('/chglog/read?f=../config.ini', {'X-Feather-Token': self.token})
+        self.assertEqual(status, 200)
+        self.assertIn('err=bad_file', body)
+        status, _, body = self.request('/chglog/del?f=../config.ini', {'X-Feather-Token': self.token})
+        self.assertEqual(status, 400)
+        self.assertIn('err=bad_file', body)
+
 
 JS_TEST = r'''
 const assert = require('node:assert/strict');
@@ -291,9 +306,20 @@ function make(hash = '', store = new Map()) {
         remove(c){cls.delete(c);},
         contains(c){return cls.has(c);},
         toggle(c, f){if (f === undefined) { if (cls.has(c)) cls.delete(c); else cls.add(c); } else if (f) cls.add(c); else cls.delete(c);}
-      }, style: { setProperty(){} },
+      }, style: { setProperty(k, v){this[k] = v;} },
       addEventListener(type, fn){this.listeners[type] = fn;},
-      appendChild(c){c.parentNode = this; this.children.push(c); return c;},
+      appendChild(c){
+        if (c && c.tagName === 'FRAGMENT') {
+          c.children.forEach((ch) => { ch.parentNode = this; this.children.push(ch); });
+          c.children = [];
+          return c;
+        }
+        c.parentNode = this; this.children.push(c); return c;
+      },
+      replaceChildren(...items){
+        this.children = [];
+        items.forEach((it) => this.appendChild(it));
+      },
       querySelectorAll(){return [];}, querySelector(){return node((key || tag) + '/child');},
       setAttribute(k, v){attrs.set(k, String(v));}, getAttribute(k){return attrs.has(k) ? attrs.get(k) : null;},
       hasAttribute(k){return attrs.has(k);}, removeAttribute(k){attrs.delete(k);},
@@ -311,7 +337,8 @@ function make(hash = '', store = new Map()) {
   const modeButton = node('modeButton'); modeButton.dataset.mode = 'game';
   const document = { querySelector: node, querySelectorAll(s){return s === '#modeSeg button' ? [modeButton] : [];},
     getElementById: node, documentElement: node('html'), body: {appendChild(){}},
-    createElement(tag){return makeEl(tag);} };
+    createElement(tag){return makeEl(tag);},
+    createDocumentFragment(){return makeEl('fragment');} };
   const location = { hash, search: '', protocol: 'http:', href: 'http://127.0.0.1:7891/' + hash };
   const context = { document, location, URLSearchParams, URL, AbortController, Date, console,
     atob: (s) => Buffer.from(s, 'base64').toString('utf8'),
@@ -494,7 +521,22 @@ function make(hash = '', store = new Map()) {
   assert.equal(g.nodes.get('#profileName').textContent, '调度暂停');
   assert.equal(g.nodes.get('#resumeChip').classList.contains('hidden'), false);
 
-  console.log('PASS WebUI fragment/session token, authenticated fetch, no false success, string callbacks, errors/timeouts/cleanup, shell quoting, KSU io/bootstrap fast-path, ColorOS 17 restore guard and DOM XSS safety');
+  // 回归 7：ColorOS 17 全新 5 栏导航 + 充电曲线接口映射、CSV 解析、渐变色兼容与零 innerHTML KPI 渲染
+  assert.equal(g.run("httpMap('chglog list')"), '/chglog');
+  assert.equal(g.run("httpMap('chglog read chg_20261216_170000.csv')"), '/chglog/read?f=chg_20261216_170000.csv');
+  assert.equal(g.run("httpMap('chglog del chg_20261216_170000.csv')"), '/chglog/del?f=chg_20261216_170000.csv');
+  assert.equal(g.run("withAlpha('#0066ff', 0.22)"), 'rgba(0,102,255,0.22)');
+  assert.equal(g.run("withAlpha('rgb(0, 102, 255)', 0.22)"), 'rgba(0,102,255,0.22)');
+  g.run("TRANSPORT='demo'; showTab('charge'); loadDemoChargeCurve();");
+  assert.equal(g.run('activeTab'), 'charge');
+  assert.equal(g.nodes.get('#dock').style['--dock-idx'], '1');
+  assert.equal(g.run('chgDetail.points.length'), 60);
+  assert.equal(g.nodes.get('#csvDetailGrid').children.length, 6);
+  const parsed = g.run("parseChgCsvPayload('RESULT=ok\\nCELL_SERIES=2\\nPROTO=15\\n---BEGIN---\\n1767268800.100,50,4200,5000,360,9200,15,5000,ENGAGE\\n')");
+  assert.equal(parsed.points.length, 1);
+  assert.equal(parsed.points[0].power, 42);
+
+  console.log('PASS WebUI fragment/session token, authenticated fetch, no false success, string callbacks, errors/timeouts/cleanup, shell quoting, KSU io/bootstrap fast-path, ColorOS 17 restore guard, chglog curve and DOM XSS safety');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 '''
 

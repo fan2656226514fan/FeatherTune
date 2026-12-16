@@ -13,6 +13,7 @@
 mod adpf;
 mod cfg;
 mod charge;
+mod chglog;
 mod cmd;
 mod cvchg;
 mod events;
@@ -315,6 +316,7 @@ fn run_daemon() -> i32 {
 
     policy::restore_all();
     cvchg::cvchg_shutdown();
+    chglog::shutdown();
     cmd::write_stopped_state("stopped");
     let _ = fs::remove_file(&st().p.sock);
     if crate::util::rdnum(&st().p.pid) == unsafe { getpid() } as i64 {
@@ -345,6 +347,7 @@ fn housekeeping(tick: u64, now: Instant, hsock: &mut Option<std::net::TcpListene
     let plugged_suspended = st().chg.suspended && charge::usb_online() != Some(false);
     let effective_charging = charging_now || plugged_suspended;
     charge::charge_tick(effective_charging, st().rt.screen);
+    chglog::tick(effective_charging);
     if charging_now && tick % 5 == 0 {
         charge::power_sample(true, st().rt.screen);
     } else if !effective_charging && st().chg.peak_w10 != 0 {
@@ -582,7 +585,7 @@ fn do_pid_is(args: &[String]) -> i32 {
 fn cli_main() -> i32 {
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() < 2 {
-        println!("usage: feather <run|start|stop|restart|status|doctor|adpf|mode|set|apply|restore|restore-sched|journal-restore|reset|pkg|apps|app|log|charge|power|boost|masks|journal|version>");
+        println!("usage: feather <run|start|stop|restart|status|doctor|adpf|mode|set|apply|restore|restore-sched|journal-restore|reset|pkg|apps|app|log|charge|chglog|power|boost|masks|journal|version>");
         return 2;
     }
     match argv[1].as_str() {

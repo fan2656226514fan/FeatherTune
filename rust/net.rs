@@ -349,6 +349,12 @@ pub fn http_handle(stream: TcpStream) {
         "/apps" => "apps".into(),
         "/adpf" => "adpf".into(),
         "/charge" => "charge".into(),
+        "/chglog" => "chglog list".into(),
+        "/chglog/read" => format!("chglog read {}", q(query, "f").unwrap_or_else(|| "latest".into())),
+        "/chglog/del" => match q(query, "f") {
+            Some(f) if crate::chglog::validate_csv_name(&f) => format!("chglog del {}", f),
+            _ => return text(&mut s, "400 Bad Request", "err=bad_file\n"),
+        },
         "/power" => "power".into(),
         "/boost" => "boost".into(),
         "/masks" => "masks".into(),

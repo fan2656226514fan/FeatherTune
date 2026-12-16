@@ -89,6 +89,9 @@ pub fn core_status() -> String {
     kv("chg_node", if s.chg.cur.valid { chg_kind_name(s.chg.cur.kind).to_string() } else { "none".into() });
     kv("chg_suspend", b(s.chg.suspended).to_string());
     kv("chg_last_pct", s.chg.last_pct.to_string());
+    let (cl_act, cl_rows) = crate::chglog::active_status();
+    kv("chglog_active", cl_act);
+    kv("chglog_rows", cl_rows.to_string());
     kv("intensity", c.intensity.to_string());
     kv("cfg_enable", c.enable.to_string());
     kv("cfg_mode", c.mode.clone());
@@ -130,6 +133,7 @@ fn volatile(line: &str) -> bool {
         "cvchg_target_ma=",
         "cvchg_ceiling_ma=",
         "cvchg_th_pred=",
+        "chglog_rows=",
     ]
     .iter()
     .any(|k| line.starts_with(k))
@@ -580,6 +584,15 @@ pub fn run_cmd(line: &str) -> String {
         },
         "adpf" => crate::adpf::doctor_lines(),
         "charge" => cmd_charge(),
+        "chglog" => match args.get(1).copied().unwrap_or("list") {
+            "list" => crate::chglog::cmd_list(),
+            "read" => crate::chglog::cmd_read(args.get(2).copied().unwrap_or("latest")),
+            "del" | "delete" => match args.get(2).copied() {
+                Some(f) => crate::chglog::cmd_delete(f),
+                None => "err=bad_file\n".into(),
+            },
+            _ => "err=usage\n".into(),
+        },
         "power" => cmd_power(),
         "boost" => cmd_boost(),
         "masks" => masks_lines(),

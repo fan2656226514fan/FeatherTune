@@ -2,6 +2,24 @@
 
 版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，ADPF 主调度设计见 [ADPF_v3.md](docs/ADPF_v3.md)，v2 重构依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)。
 
+## v3.1.0 · 2026-12-16
+
+彻底放弃旧版布局，从零按最新 **ColorOS 17 Living Flow（光场水生）** 设计体系重构整个 WebUI 架构与组件，移植 [`op13-cvchg`](https://github.com/aapplle/op13-cvchg) 的多维充电曲线记录与分析能力，并面向 Android WebView 做全链路 120Hz 防卡顿优化：
+
+- **全新 ColorOS 17 Living Flow 界面重构**（[`module/webroot/`](module/webroot/)）：
+  - **5 栏独立合成层悬浮胶囊底栏**：重构为「概览 · 充电 · 调度 · 应用 · 设置」五栏布局，配备 GPU `translateX` 滑动指示胶囊与独立固定合成层，页面滚动零底栏重绘。
+  - **概览 Bento 仪表盘与流体云胶囊**：顶部新增 ColorOS 17 流体云状态胶囊（停用/调度暂停一键恢复、充电中实时功率与采样点提示一键直达曲线）；Hero 光场卡内嵌快捷 5 模式切换条与三格实时频率托盘；下方重构为 2×2 Bento 遥测瓷砖（电量/实时功率、温区进度条、ADPF 闭环/热裕量条、前台应用/风驰状态）与核心策略卡。
+  - **原生组件体系**：全新 ColorOS 17 滑动分段选择器（GPU `translateX` 滑块）、粗胶囊滑条、柔光开关与 4 组底部弹层（单应用策略、充电期安全还原确认、历史充电会话选择、删除记录确认，支持 `Esc` 关闭与防穿透滚动）。
+- **移植 `op13-cvchg` 充电曲线记录与交互分析**（[`rust/chglog.rs`](rust/chglog.rs) + 独立「充电」页）：
+  - **全协议自动记录**：无论是否开启 `cvchg` 闭环（含原厂 SVOOC / PD / USB 与 UFCS / PPS），只要处于充电态即按 9 列 CSV（`ts,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note`）自动 3 秒采样，内存缓冲 30 秒合并落盘，拔线 15 秒优雅收尾，自动保留最近 20 个会话并随卸载一起清理；关键控充事件（`ENGAGE` / `CV_ONLY` / `TIMER_DONE` / `HIGH_TEMP_RELEASE` / `FAILSAFE` / `BUS_DROP` / `TERMINATE`）即时落盘标注。
+  - **服务端 KPI 计算与极值保真降采样**：新增 `chglog list/read/del` CLI 与全令牌鉴权 `/chglog`、`/chglog/read`、`/chglog/del` 接口，自动计算梯形积分充入容量（Ah / Wh）、等效电池容量（`EST_FCC_AH`）、峰值/最低功率电流温区与事件次数，并在服务端保真降采样至 `≤180` 点（保留首尾、8 项极值与全部事件点）。
+  - **120Hz 双缓冲 `<canvas>` 交互曲线**：支持「功率 W / 电流 mA / 温度 ℃ / SOC % / 电压 V」5 维指标自由开关、多量纲自适应坐标与防碰撞极值标注；背景层离屏缓存，单指左右滑查仅做单次位图合成 + 十字线与圆点重绘（`<0.3ms`/帧），`touch-action: pan-y` 保证上下浏览页面与左右滑查零冲突；支持切换/刷新/删除历史会话（保护正在记录的会话不可误删）。
+- **全链路流畅不掉帧优化**：
+  - 滚动区域彻底移除高开销 `backdrop-filter`，全部卡片启用 `contain: layout style paint` 隔离局部重绘；
+  - 3 秒状态轮询改为 DOM 差量更新（`setText`/`setWidth`/`setSegIdx`），未变化节点零写入零回流；
+  - 应用列表采用 `content-visibility: auto; contain-intrinsic-size: auto 66px`（附 `@supports` 回退）+ `scheduler.yield()` 分片渲染，200+ 应用秒开顺滑；
+  - 曲线画布监听 `contentvisibilityautostatechange` 离屏自动停绘，延续零 `innerHTML` 与严格 CSP。
+
 ## v3.0.1 · 2026-12-16
 
 针对真机反馈集中修复 4 项核心问题并新增充电期安全还原防护，同时以 ColorOS 17 水生设计语言翻新 WebUI：

@@ -244,6 +244,14 @@ pub fn ts_string() -> String {
     format!("{:02}-{:02} {:02}:{:02}:{:02}", m, d, sec / 3600, (sec / 60) % 60, sec % 60)
 }
 
+pub fn file_ts_string() -> String {
+    let t = now_s() + st().tz_off;
+    let days = t.div_euclid(86400);
+    let sec = t.rem_euclid(86400);
+    let (y, m, d) = civil(days);
+    format!("{:04}{:02}{:02}_{:02}{:02}{:02}", y, m, d, sec / 3600, (sec / 60) % 60, sec % 60)
+}
+
 // ------------------------------------------------------------------- 日志 ----
 const LOG_MAX: u64 = 512 * 1024;
 

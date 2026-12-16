@@ -1930,6 +1930,7 @@ fn step_timer_reset(s: &Sample, now_inst: Instant, now: u64) -> bool {
             };
             thermal_reset_window(s.temp01, now);
             st().cv.pid_last_ms = now;
+            crate::chglog::note_event("TIMER_DONE");
             logmsg(&format!("cvchg: TIMER_RESET 完成 renego={} vbus={}mV type={}", renego_ok as i32, s.vbus_mv, s.chgtype));
             false
         }
@@ -1939,6 +1940,21 @@ fn step_timer_reset(s: &Sample, now_inst: Instant, now: u64) -> bool {
 // ------------------------------------------------------------ 主控制入口 ----
 pub fn is_engaged() -> bool {
     st().cv.engaged
+}
+
+/// 供 chglog.rs 复用 oplus_chg 高精度遥测（不改动 cvchg 控制状态）
+pub fn sample_for_log() -> Option<crate::chglog::LiveTelemetry> {
+    let s = fetch_sample()?;
+    Some(crate::chglog::LiveTelemetry {
+        soc: s.soc,
+        vbat_mv: s.vbat_mv,
+        ibat_ma: s.ibat_ma,
+        temp01: s.temp01,
+        vbus_mv: s.vbus_mv,
+        chgtype: s.chgtype,
+        online: s.online,
+        discharging: s.discharging,
+    })
 }
 
 pub fn next_wake(now: Instant) -> Option<Instant> {
@@ -2300,6 +2316,7 @@ pub fn cvchg_tick(now_inst: Instant) {
         }
         if st().cv.failsafe_hits >= FAILSAFE_HOLD_TICKS && !st().cv.failsafe_latched {
             st().cv.failsafe_latched = true;
+            crate::chglog::note_event("FAILSAFE");
             // 锁存过压保护时立即释放 UFCS_CURR/PPS_CURR/FV_MAX/COOL_DOWN 与全部钩子，仅保留 CHG_DISABLE=1
             release_session(ReleaseMode::KeepChgDisable);
             if !vot_force("CHG_DISABLE", 1) {
@@ -2319,6 +2336,7 @@ pub fn cvchg_tick(now_inst: Instant) {
     // 高温保护：>=max_temp(50.0℃) 彻底释放交还原厂，降至 <=resume_temp(48.0℃) 才恢复
     if s.temp01 >= max_t {
         if st().cv.engaged || !st().cv.high_temp_logged || !exists(&ht_hold_path()) {
+            crate::chglog::note_event("HIGH_TEMP_RELEASE");
             logmsg(&format!(
                 "cvchg: 高温交还原厂 temp={:.1}℃ >= {:.1}℃（需降至 <={:.1}℃ 恢复）",
                 s.temp01 as f64 / 10.0,
@@ -2556,11 +2574,13 @@ pub fn cvchg_tick(now_inst: Instant) {
         if st().cv.dropped_to_5v {
             st().cv.dropped_to_5v = false;
             thermal_reset_window(s.temp01, now);
+            crate::chglog::note_event("RE-ENGAGE");
             logmsg(&format!(
                 "cvchg: RE-ENGAGE drop={} type={} soc={} vbat={}mV ith={}mA target={}mA",
                 st().cv.drop_count, s.chgtype, s.soc, s.vbat_mv, st().cv.ith_cur, tgt
             ));
         } else {
+            crate::chglog::note_event("ENGAGE");
             logmsg(&format!(
                 "cvchg: ENGAGE type={} soc={} vbat={}mV ibat={}mA cap={}mA sp={}mV target={}mA",
                 s.chgtype, s.soc, s.vbat_mv, s.ibat_ma, st().cv.cap_current, eff.setpoint, tgt
@@ -2696,6 +2716,7 @@ pub fn cvchg_tick(now_inst: Instant) {
         st().cv.last_drop_ms = now;
         st().cv.drop_soc_ref = s.soc;
         st().cv.drop_temp_ref = s.temp01;
+        crate::chglog::note_event("BUS_DROP");
         logmsg(&format!(
             "cvchg: BUS_DROP high->5V type={} vbus={}mV count={} -> 暂退并保留温控积分",
             s.chgtype, s.vbus_mv, st().cv.drop_count
@@ -2711,6 +2732,7 @@ pub fn cvchg_tick(now_inst: Instant) {
     if s.soc >= TERM_SOC && !s.discharging && s.ibat_ma <= TERM_CURR {
         st().cv.term_hits += 1;
         if st().cv.term_hits >= TERM_COUNT {
+            crate::chglog::note_event("TERMINATE");
             logmsg(&format!("cvchg: 充满终止 soc={}% ibat={}mA -> 交还原厂", s.soc, s.ibat_ma));
             st().cv.done_full = true;
             release_session(ReleaseMode::Full);
