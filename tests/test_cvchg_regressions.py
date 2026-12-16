@@ -801,6 +801,68 @@ class CvChgTests(unittest.TestCase):
         self.assertEqual(st_qc["cvchg_proto"], "QC2")
         self.assertEqual(st_qc["cvchg_engaged"], "0")
 
+    def test_19_pre_engage_ov_guard_and_offline_failsafe_recovery(self):
+        """P0-C2 & P0-C5: refuse ENGAGE at >=failsafe, instant-latch at >=instant_fs before ENGAGE, and unlock FAILSAFE when !s.online && vbat < 4200mV."""
+        self.fake.set_sample(vbat_mv=4555, ibat_ma=-2000, soc=92, temp01=380, online=1, chgtype=15, vbus_mv=9200)
+        self.start_daemon()
+        self.cli("set", "cvchg_enable", "1")
+        st0 = self.kv("status")
+        self.assertEqual(st0["cvchg_engaged"], "0", f"must refuse ENGAGE at 4555mV >= failsafe(4550): {st0}")
+        self.assertEqual(self.vot_active("UFCS_CURR"), "0")
+        self.assertEqual(self.vot_active("COOL_DOWN"), "0")
+
+        # Instant OV while not yet engaged -> direct FAILSAFE latch with CHG_DISABLE=1
+        self.fake.set_sample(vbat_mv=4580, ibat_ma=-1500, soc=93, temp01=380, online=1, chgtype=15, vbus_mv=9200)
+        self.cli("apply")
+        st_fs = self.kv("status")
+        self.assertEqual(st_fs["cvchg_phase"], "failsafe")
+        self.assertEqual(self.vot_active("CHG_DISABLE"), "1")
+        self.assertEqual(self.vot_active("UFCS_CURR"), "0")
+
+        # Charger goes wired_online=0 inside battery_log_content while usb/online=1 (due to CHG_DISABLE=1),
+        # then battery voltage drops below 4200mV -> MUST release CHG_DISABLE cleanly!
+        write_text(
+            self.fake.sys / "class/oplus_chg/battery/battery_log_content",
+            "4150,0,88,88,370,370,0,0,5000,0\n",
+        )
+        write_text(self.fake.sys / "class/power_supply/usb/online", "1\n")
+        self.cli("apply")
+        self.assertEqual(self.vot_active("CHG_DISABLE"), "0")
+        self.assertNotEqual(self.kv("status")["cvchg_phase"], "failsafe")
+
+    def test_20_high_temp_unplug_cleans_without_loop_and_chglog_records_terminal_failsafe(self):
+        """P1 regressions: unplugging during high_temp_hold cleans RAM hold cleanly; chglog immediately flushes terminal FAILSAFE event."""
+        self.start_daemon()
+        self.cli("set", "cvchg_enable", "1")
+        self.assertEqual(self.kv("status")["cvchg_engaged"], "1")
+
+        # Hit 50.0C -> high_temp_hold active
+        self.fake.set_sample(vbat_mv=4250, ibat_ma=-4000, soc=60, temp01=500, online=1, chgtype=15, vbus_mv=9200)
+        self.cli("apply")
+        self.assertEqual(self.kv("status")["cvchg_phase"], "high_temp")
+        self.assertTrue((self.fake.data / ".cvchg_ht_hold").exists())
+
+        # Unplug -> transitions cleanly to unplugged, preserves disk .cvchg_ht_hold, no repeated release log loop
+        self.fake.set_sample(vbat_mv=4200, ibat_ma=0, soc=60, temp01=490, online=0, chgtype=0, vbus_mv=0)
+        self.cli("apply")
+        self.assertEqual(self.kv("status")["cvchg_phase"], "unplugged")
+        self.assertTrue((self.fake.data / ".cvchg_ht_hold").exists())
+        log1 = (self.fake.data / "feather.log").read_text(encoding="utf-8")
+        c1 = log1.count("检测到拔线，释放全部强控与钩子")
+        self.cli("apply")
+        log2 = (self.fake.data / "feather.log").read_text(encoding="utf-8")
+        self.assertEqual(log2.count("检测到拔线，释放全部强控与钩子"), c1)
+
+        # Replug cool -> start recording, then trigger FAILSAFE -> chglog captures FAILSAFE note
+        self.fake.set_sample(vbat_mv=4200, ibat_ma=-4500, soc=60, temp01=370, online=1, chgtype=15, vbus_mv=9200)
+        write_text(self.fake.sys / "class/power_supply/battery/status", "Charging\n")
+        self.cli("apply")
+        time.sleep(1.3)
+        self.fake.set_sample(vbat_mv=4580, ibat_ma=-2000, soc=92, temp01=380, online=1, chgtype=15, vbus_mv=9200)
+        self.cli("apply")
+        rd = self.cli("chglog", "read", "latest")
+        self.assertIn("FAILSAFE", rd)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

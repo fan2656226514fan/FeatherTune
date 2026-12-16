@@ -263,11 +263,13 @@ pub fn on_touch(now: Instant, down: Option<bool>) {
     if let Some(d) = down {
         st().rt.touch_down = d;
     }
-    if !st().rt.interactive {
+    if !st().rt.interactive && down != Some(false) {
         st().rt.interactive = true;
         update_caps(now);
     }
-    crate::adpf::on_touch(now);
+    if down != Some(false) {
+        crate::adpf::on_touch(now);
+    }
 }
 
 pub fn on_power_key(now: Instant) {
@@ -365,11 +367,13 @@ pub fn evaluate(now: Instant, force: bool) -> Option<Instant> {
         st().rt.cand_since = Some(now);
     }
     let mut next = None;
+    let mut applied_profile = false;
     if want != cur {
         let need = Duration::from_millis(if force { 0 } else { hysteresis_ms(&cur, &want) });
         let since = st().rt.cand_since.unwrap_or(now);
         if now.duration_since(since) >= need {
             apply_profile(&want);
+            applied_profile = true;
             st().rt.reason = format!("{} -> {}", if cur.is_empty() { "-" } else { cur.as_str() }, want);
             logmsg(&format!(
                 "switch: {} (fg={}, perf={} prime={})",
@@ -384,13 +388,27 @@ pub fn evaluate(now: Instant, force: bool) -> Option<Instant> {
     } else if st().rt.cfg_changed || force || (cur == "custom" && current_app_sig() != st().rt.app_sig) {
         // 配置变化，或自定义应用切换/规则被编辑：场景名没变但参数变了
         apply_profile(&cur);
+        applied_profile = true;
     }
     if app_switched {
-        // 在 apply_profile 完成后再触发 ADPF 应用切换首帧票，避免切进官方游戏先污染再还原或解锁漏触发
+        // 在 apply_profile 完成后触发 ADPF 应用切换首帧票（若刚在同拍扫描过同 PID，避免重复扫描 /proc）
         crate::adpf::on_app_switch(now, fg::top_pid(), st().c.launch_boost != 0);
+    } else if applied_profile {
+        // apply_profile 内部已调用 adpf::tick
     }
     st().rt.cfg_changed = false;
-    if st().rt.cur == "game" && st().c.game_mode == "aggressive" && st().c.thread_opt != 0 {
+    // 遵循单应用白名单 AppRule.threads 覆盖，并在 custom 或 game(aggressive) 场景生效
+    let app_threads = if st().rt.app_idx >= 0 {
+        st().apps.get(st().rt.app_idx as usize).map(|r| r.threads)
+    } else {
+        None
+    };
+    let app_threads_allow = app_threads.map(|t| t != 0).unwrap_or(true);
+    let want_threads = app_threads_allow
+        && st().c.thread_opt != 0
+        && ((st().rt.cur == "game" && st().c.game_mode == "aggressive")
+            || (st().rt.cur == "custom" && app_threads.map(|t| t > 0).unwrap_or(false)));
+    if want_threads {
         let pkg = st().rt.last_fg.clone();
         let pid = hmbird::find_pid(&pkg);
         if pid > 0 {

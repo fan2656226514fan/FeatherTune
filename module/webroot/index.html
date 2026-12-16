@@ -2,8 +2,9 @@
 <html lang="zh-CN" data-theme="auto">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: ksu:; connect-src 'self' http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'">
 <link rel="icon" href="data:,">
 <title>羽量调校 · FeatherTune</title>
 <link rel="stylesheet" href="style.css">
@@ -15,7 +16,7 @@
     <div class="topbar-main">
       <div class="title-row">
         <h1>羽量调校</h1>
-        <span class="ver-badge">v3.1</span>
+        <span class="ver-badge">v3.2</span>
       </div>
       <p class="subtitle" id="subtitle">FeatherTune · 正在读取设备…</p>
     </div>
@@ -79,8 +80,8 @@
         </svg>
       </div>
       <div class="hero-top">
-        <div class="hero-id">
-          <span class="eyebrow" id="heroEyebrow">当前调度场景</span>
+        <div>
+          <span class="eyebrow">当前调度场景</span>
           <div class="hero-title" id="profileName">读取中</div>
           <span class="hero-tagline" id="heroTagline">ADPF 线程闭环 · 触控放开空闲收紧</span>
         </div>
@@ -150,7 +151,7 @@
         <div class="tile-foot"><span class="ellipsis" id="stAdpfSub">ADPF 线程闭环</span></div>
       </div>
 
-      <div class="surface bento-tile tile-fg">
+      <div class="surface bento-tile">
         <div class="tile-head">
           <span class="tile-ico fg"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="12" rx="3"/><path d="M8 20h8"/></svg></span>
           <span class="tile-badge" id="stHm">风驰 —</span>
@@ -168,28 +169,28 @@
           <span class="row-title">ADPF 主调度闭环</span>
           <span class="row-sub" id="adpfSub">单轴 uclamp PID + 热裕量外环，与系统原生防踩协同</span>
         </div>
-        <label class="cos-switch"><input type="checkbox" data-key="adpf_enable" checked><i></i></label>
+        <label class="cos-switch"><input type="checkbox" data-key="adpf_enable" aria-label="ADPF 主调度闭环" checked><i></i></label>
       </div>
       <div class="list-row">
         <div class="row-copy">
           <span class="row-title">自动识别游戏</span>
           <span class="row-sub">命中游戏名单自动切换游戏调度策略</span>
         </div>
-        <label class="cos-switch"><input type="checkbox" data-key="auto_game" checked><i></i></label>
+        <label class="cos-switch"><input type="checkbox" data-key="auto_game" aria-label="自动识别游戏" checked><i></i></label>
       </div>
       <div class="list-row">
         <div class="row-copy">
           <span class="row-title">熄屏省电</span>
           <span class="row-sub">熄屏 3 秒收紧高频段，亮屏或按电源键即刻退出</span>
         </div>
-        <label class="cos-switch"><input type="checkbox" data-key="screen_off_saver" checked><i></i></label>
+        <label class="cos-switch"><input type="checkbox" data-key="screen_off_saver" aria-label="熄屏省电" checked><i></i></label>
       </div>
       <div class="list-row">
         <div class="row-copy">
           <span class="row-title">触控感知上限</span>
           <span class="row-sub">手指触屏与滑动期间放开上限，离手平滑收紧</span>
         </div>
-        <label class="cos-switch"><input type="checkbox" data-key="touch_aware" checked><i></i></label>
+        <label class="cos-switch"><input type="checkbox" data-key="touch_aware" aria-label="触控感知上限" checked><i></i></label>
       </div>
     </section>
 
@@ -242,7 +243,7 @@
       <div class="curve-head">
         <div class="curve-title-wrap">
           <h2>充电曲线记录</h2>
-          <span class="curve-sub" id="curveSub">自动记录每次充电过程（含原厂与闭环）</span>
+          <span class="curve-sub">自动记录每次充电过程（含原厂与闭环）</span>
         </div>
         <div class="curve-tools">
           <button class="tool-pill" id="chgSessionBtn" type="button" aria-label="切换历史充电会话">
@@ -308,28 +309,28 @@
           <span class="row-title">多协议恒压与温控闭环</span>
           <span class="row-sub" id="cvSub">UFCS/PPS 恒压加速 + 速度型 PI 闭环控温（SVOOC 与旁路自动交还原厂，≥50℃ 强退）</span>
         </div>
-        <label class="cos-switch"><input type="checkbox" data-key="cvchg_enable"><i></i></label>
+        <label class="cos-switch"><input type="checkbox" data-key="cvchg_enable" aria-label="多协议恒压与温控闭环"><i></i></label>
       </div>
       <div class="list-row">
         <div class="row-copy">
           <span class="row-title">内核可逆钩子协同</span>
-          <span class="row-sub" id="cvKmodSub">兼容一加设备启动即预加载（4 钩子默认全 0 待命）</span>
+          <span class="row-sub" id="cvKmodSub">开启闭环控充时按需加载（4 钩子默认全 0 + 看门狗保活）</span>
         </div>
-        <label class="cos-switch"><input type="checkbox" data-key="cvchg_kmod_enable" checked><i></i></label>
+        <label class="cos-switch"><input type="checkbox" data-key="cvchg_kmod_enable" aria-label="内核可逆钩子协同" checked><i></i></label>
       </div>
       <div class="list-row">
         <div class="row-copy">
           <span class="row-title">UFCS 掉档自动重协商</span>
           <span class="row-sub" id="cvTrSub">仅在 &lt;43.5℃ 且稳态功率塌陷或退档至 QC2/PD 降温后自动重握手（防亮屏弹窗与 45℃ 误断）</span>
         </div>
-        <label class="cos-switch"><input type="checkbox" data-key="cvchg_timer_reset" checked><i></i></label>
+        <label class="cos-switch"><input type="checkbox" data-key="cvchg_timer_reset" aria-label="UFCS 掉档自动重协商" checked><i></i></label>
       </div>
       <div class="list-row">
         <div class="row-copy">
           <span class="row-title">壳温 45℃ 墙保护（shell_back）</span>
           <span class="row-sub" id="cvShellSub">默认关闭；目标 &gt;45℃ 时可选开启，防止机身壳温触发原厂限流（≥50℃/拔线/退出自动归零）</span>
         </div>
-        <label class="cos-switch"><input type="checkbox" data-key="cvchg_shell_inject"><i></i></label>
+        <label class="cos-switch"><input type="checkbox" data-key="cvchg_shell_inject" aria-label="壳温 45℃ 墙保护"><i></i></label>
       </div>
       <div class="slider-block">
         <div class="slider-top">
@@ -351,7 +352,7 @@
           <span class="row-title">充电限流（兼容模式）</span>
           <span class="row-sub" id="chgSub">只降不升，默认关闭；多协议闭环接管时自动让渡</span>
         </div>
-        <label class="cos-switch"><input type="checkbox" data-key="charge_ctrl"><i></i></label>
+        <label class="cos-switch"><input type="checkbox" data-key="charge_ctrl" aria-label="充电限流兼容模式"><i></i></label>
       </div>
       <div class="list-row">
         <div class="row-copy">
@@ -414,28 +415,28 @@
           <span class="row-title">线程归位</span>
           <span class="row-sub">仅「激进」游戏档或自定义应用规则按 rules.conf 分核</span>
         </div>
-        <label class="cos-switch"><input type="checkbox" data-key="thread_opt" checked><i></i></label>
+        <label class="cos-switch"><input type="checkbox" data-key="thread_opt" aria-label="线程归位" checked><i></i></label>
       </div>
       <div class="list-row">
         <div class="row-copy">
           <span class="row-title">应用启动放开</span>
           <span class="row-sub">切换前台应用时触发 ADPF 首帧票并放开 3 秒上限</span>
         </div>
-        <label class="cos-switch"><input type="checkbox" data-key="launch_boost" checked><i></i></label>
+        <label class="cos-switch"><input type="checkbox" data-key="launch_boost" aria-label="应用启动放开" checked><i></i></label>
       </div>
       <div class="list-row">
         <div class="row-copy">
           <span class="row-title">关闭厂商触控加速</span>
           <span class="row-sub">默认保留厂商输入加速；仅省电对比实验时开启</span>
         </div>
-        <label class="cos-switch"><input type="checkbox" data-key="kill_boost"><i></i></label>
+        <label class="cos-switch"><input type="checkbox" data-key="kill_boost" aria-label="关闭厂商触控加速"><i></i></label>
       </div>
       <div class="list-row">
         <div class="row-copy">
           <span class="row-title">I/O 轻度调优</span>
-          <span class="row-sub">对 UFS 块设备关闭非必要熵统计，缩短队列延迟</span>
+          <span class="row-sub">对 UFS 块设备设预读 256KB 并关闭非必要 I/O 统计，缩短队列延迟</span>
         </div>
-        <label class="cos-switch"><input type="checkbox" data-key="io_tune"><i></i></label>
+        <label class="cos-switch"><input type="checkbox" data-key="io_tune" aria-label="I/O 轻度调优"><i></i></label>
       </div>
     </section>
 
@@ -446,21 +447,21 @@
           <span class="row-title">SurfaceFlinger 原生 ADPF 提示</span>
           <span class="row-sub" id="propSfSub">debug.sf.enable_adpf_cpu_hint · 默认关闭（开启后经 post-fs-data 注入，重启生效）</span>
         </div>
-        <label class="cos-switch"><input type="checkbox" data-key="prop_sf_adpf"><i></i></label>
+        <label class="cos-switch"><input type="checkbox" data-key="prop_sf_adpf" aria-label="SurfaceFlinger 原生 ADPF 提示"><i></i></label>
       </div>
       <div class="list-row">
         <div class="row-copy">
           <span class="row-title">HWUI 应用渲染 HintManager</span>
           <span class="row-sub" id="propHwuiSub">debug.hwui.use_hint_manager · 默认关闭（新开应用立即生效）</span>
         </div>
-        <label class="cos-switch"><input type="checkbox" data-key="prop_hwui_hint"><i></i></label>
+        <label class="cos-switch"><input type="checkbox" data-key="prop_hwui_hint" aria-label="HWUI 应用渲染 HintManager"><i></i></label>
       </div>
       <div class="list-row">
         <div class="row-copy">
           <span class="row-title">Adreno 取消后端核心亲和</span>
           <span class="row-sub" id="propAdrenoSub">debug.adreno.disable_backend_affinity · 默认关闭（交由调度器自由迁移，可能略增功耗）</span>
         </div>
-        <label class="cos-switch"><input type="checkbox" data-key="prop_adreno_no_aff"><i></i></label>
+        <label class="cos-switch"><input type="checkbox" data-key="prop_adreno_no_aff" aria-label="Adreno 取消后端核心亲和"><i></i></label>
       </div>
     </section>
     <div class="surface tip-banner">
@@ -474,7 +475,7 @@
     <div class="apps-toolbar">
       <div class="search-pill">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-        <input id="appSearch" placeholder="搜索应用名称或包名" autocomplete="off">
+        <input id="appSearch" type="search" aria-label="搜索应用名称或包名" placeholder="搜索应用名称或包名" autocomplete="off">
         <button class="pill-mini" id="appRefresh" type="button">刷新</button>
       </div>
       <div class="cos-seg compact" id="appFilter" data-count="3">
@@ -549,7 +550,7 @@
     <section class="surface about-card">
       <div class="about-top">
         <b>羽量调校 · FeatherTune</b>
-        <span class="badge on">v3.1.4</span>
+        <span class="badge on">v3.2.0</span>
       </div>
       <p class="hint">面向 Snapdragon SM8850（一加 15 等）的 Google ADPF 范式主调度、多协议恒压控充与全协议充电曲线记录模块。零第三方 Rust 静态守护进程、持久化 fail-closed 还原日志、ColorOS 17 Living Flow 全新交互界面。</p>
       <p class="hint">兼容 Android 15–17 · KernelSU / SukiSU / Magisk / APatch · 元模块环境<br>控制通道：内核直连 / <code>http://127.0.0.1:7891/</code></p>
@@ -559,7 +560,7 @@
 
 <!-- ================= ColorOS 17 悬浮液态胶囊底栏（5 栏独立合成层） ================= -->
 <nav class="floating-dock" id="dock" aria-label="主导航">
-  <span class="dock-pill" id="dockPill" aria-hidden="true"></span>
+  <span class="dock-pill" aria-hidden="true"></span>
   <button class="dock-btn on" data-tab="home" type="button">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10.5 12 4l8 6.5V19a1.5 1.5 0 0 1-1.5 1.5h-4.5v-5.5h-4v5.5H5.5A1.5 1.5 0 0 1 4 19Z"/></svg>
     <span>概览</span>
@@ -588,13 +589,17 @@
     <div class="sheet-handle"></div>
     <div class="sheet-head">
       <b id="sheetPkg">—</b>
-      <button class="pill-mini primary" id="sheetClose" type="button">完成</button>
+      <div class="sheet-head-acts">
+        <button class="pill-mini" id="sheetCancel" type="button">取消</button>
+        <button class="pill-mini primary" id="sheetClose" type="button">保存</button>
+      </div>
     </div>
-    <div class="cos-seg compact" id="sheetMode" data-count="4">
+    <div class="cos-seg compact" id="sheetMode" data-count="5">
       <span class="seg-thumb" aria-hidden="true"></span>
       <button data-m="follow" type="button">跟随</button>
       <button data-m="game" type="button">游戏</button>
       <button data-m="battery" type="button">省电</button>
+      <button data-m="perf" type="button">满速</button>
       <button data-m="custom" type="button">自定义</button>
     </div>
     <div id="sheetCustom" class="hidden sheet-sliders">
@@ -612,7 +617,7 @@
       </div>
       <div class="list-row tight">
         <div class="row-copy"><span class="row-title">套用线程归位规则</span><span class="row-sub">按 rules.conf 为该应用分核</span></div>
-        <label class="cos-switch"><input type="checkbox" id="sThreads" checked><i></i></label>
+        <label class="cos-switch"><input type="checkbox" id="sThreads" aria-label="套用线程归位规则" checked><i></i></label>
       </div>
     </div>
     <div class="sheet-foot">

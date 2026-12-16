@@ -14,13 +14,15 @@
 
 | 项 | 默认 | 说明 |
 |---|---|---|
+| `adpf_enable` | 1 | Google ADPF 范式主调度闭环（单轴 `uclamp` 双向 PID + 热裕量外环） |
 | `intensity` | 50 | 只影响日常/省电/熄屏的「空闲」上限，±20 个百分点 |
 | `touch_aware` / `touch_hold_ms` | 1 / 1500 | 触控时放开上限，离手 1.5 秒后收紧 |
 | `launch_boost` / `boost_ms` | 1 / 3000 | 切换应用后放开上限的窗口 |
 | `screen_off_saver` | 1 | 熄屏 3 秒后进入 sleep 档 |
 | `kill_boost` | 0 | 关闭厂商触控加速（不推荐） |
-| `game_mode` | official | light / aggressive 为 A/B 实验项 |
-| `charge_ctrl` | 0 | 充电限流（只降不升） |
+| `game_mode` | official | `adpf` / `light` / `aggressive` 为可选接管或 A/B 实验项 |
+| `cvchg_enable` | 0 | 多协议（UFCS/PPS）恒压加速与速度型 PI 温控闭环（开启后按需加载 `cvchg.ko`） |
+| `charge_ctrl` | 0 | 兼容充电限流（只降不升，`cvchg` 接管时自动让渡） |
 
 应用级策略写在 `apps.conf`（WebUI「应用」页维护）：命中包名的应用脱离场景判定。
 
@@ -29,12 +31,17 @@
 ~~~sh
 ctl=/data/adb/modules/feather_tune/bin/ctl.sh
 su -c "sh $ctl status"          # 实时状态
-su -c "sh $ctl doctor"          # 全量诊断（拓扑、节点、前台识别、还原日志、hmbird 自检）
+su -c "sh $ctl adpf"            # ADPF 闭环遥测与热裕量
+su -c "sh $ctl doctor"          # 全量诊断（拓扑、节点、前台识别、还原日志、hmbird、cvchg 自检）
+su -c "sh $ctl rules"           # 查看线程归位规则
+su -c "sh $ctl apprule <pkg>"   # 查看单应用白名单规则
+su -c "sh $ctl chglog list"     # 查看历史充电曲线会话
 su -c "sh $ctl mode auto"
 su -c "sh $ctl set intensity 60"
-su -c "sh $ctl set enable 0"    # 停手并还原全部修改
+su -c "sh $ctl restore-sched"   # 仅还原调度并暂停，保留当前充电会话
+su -c "sh $ctl restore"         # 软移交原厂充电、还原全部参数并停用
 su -c "sh $ctl journal"         # 查看当前还原日志
-su -c "sh $ctl restart"
+su -c "sh $ctl restart"         # 重启守护并自动恢复 enable=1
 ~~~
 
 `set` 只接受白名单内的键与合法取值，非法输入返回 `err=unknown_key` / `err=bad_value`。守护进程不在时，修改类命令只写配置，不碰硬件。
@@ -47,8 +54,10 @@ su -c "sh $ctl restart"
 
 ## 真机对照采样
 
+只读采样脚本位于仓库 `tools/sample.sh`（推送到 `/data/local/tmp/sample.sh` 执行）：
+
 ~~~sh
-su -c 'sh /data/adb/modules/feather_tune/bin/sample.sh 600 /data/local/tmp/feather-A.csv'
+su -c 'sh /data/local/tmp/sample.sh 600 /data/local/tmp/feather-A.csv'
 ~~~
 
 固定亮度、网络、刷新率、SOC 与环境温度，原厂与模块 ABBA 各 ≥10 分钟 ×3 组；比较积分能量、p95/p99 帧时间、冷启动与通知/音频表现。方法见 [RESEARCH_2026-12-04.md §6](RESEARCH_2026-12-04.md)。

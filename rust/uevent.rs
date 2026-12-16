@@ -49,8 +49,6 @@ pub struct UeventState {
     pub fd: i32,
     pub ok: bool,
     pub events: u64,
-    pub last_online: Option<bool>,
-    pub last_status: String,
     pub last_type: String,
 }
 
@@ -159,17 +157,16 @@ pub fn drain() -> bool {
         {
             continue;
         }
-        if let Some((online, status, ps_type)) = parse_power_uevent(&buf[..n as usize]) {
+        if let Some((online, _status, ps_type)) = parse_power_uevent(&buf[..n as usize]) {
             hit = true;
             st().uev.events += 1;
-            if let Some(o) = online {
-                st().uev.last_online = Some(o);
-            }
-            if let Some(s) = status {
-                st().uev.last_status = s;
-            }
-            if let Some(t) = ps_type {
-                st().uev.last_type = t;
+            // 仅在某供电口明确报 ONLINE=1 时刷新 last_type，防止离线设备（如 wireless=0 / battery）污染
+            if online == Some(true) {
+                if let Some(t) = ps_type {
+                    if t != "Battery" && t != "Unknown" {
+                        st().uev.last_type = t;
+                    }
+                }
             }
         }
     }

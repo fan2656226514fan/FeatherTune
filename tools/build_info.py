@@ -14,9 +14,15 @@ KMOD_SRC = ROOT / 'kmod/cvchg.c'
 KMOD_BIN = ROOT / 'module/bin/cvchg.ko'
 
 def source_digest():
-    files = sorted((ROOT / 'rust').glob('*.rs')) + [ROOT / 'Cargo.toml', ROOT / '.cargo/config.toml']
+    files = sorted((ROOT / 'rust').rglob('*.rs')) + [
+        ROOT / 'Cargo.toml',
+        ROOT / 'Cargo.lock',
+        ROOT / '.cargo/config.toml',
+    ]
     digest = hashlib.sha256()
     for path in files:
+        if not path.exists():
+            continue
         digest.update(path.relative_to(ROOT).as_posix().encode() + b'\0')
         digest.update(path.read_bytes().replace(b'\r\n', b'\n'))
         digest.update(b'\0')

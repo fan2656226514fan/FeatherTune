@@ -28,8 +28,9 @@ pub fn live() -> bool {
 }
 
 pub fn scx_ops() -> String {
-    for p in ["/sys/kernel/sched_ext/root/ops", "/sys/kernel/sched_ext/state"] {
-        if let Some(v) = rdline(p) {
+    let sys = st().p.sys.clone();
+    for rel in ["kernel/sched_ext/root/ops", "kernel/sched_ext/state"] {
+        if let Some(v) = rdline(&format!("{}/{}", sys, rel)) {
             if !v.is_empty() {
                 return v;
             }
@@ -42,11 +43,18 @@ fn node(n: &str) -> String {
     format!("{}/{}", st().p.hm, n)
 }
 
+/// 读取线程 starttime（/proc/<tid>/stat 第 22 字段），用于防 TID 复用误改它进程线程
+fn tid_starttime(tid: i64) -> Option<u64> {
+    let txt = read_all(&format!("{}/{}/stat", st().p.proc_, tid))?;
+    let (_, rest) = txt.rsplit_once(')')?;
+    rest.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
 /// 把读回格式转换成写入格式；看不懂就返回 None（宁可不改，也不能改了还原不回去）
 fn normalize(name: &str, raw: &str) -> Option<String> {
     let nums: Vec<i64> = raw
-        .split(|c: char| !c.is_ascii_digit() && c != 'x' && c != 'X')
-        .filter(|t| !t.is_empty() && t.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false))
+        .split(|c: char| !c.is_ascii_hexdigit() && c != 'x' && c != 'X')
+        .filter(|t| !t.is_empty() && t.as_bytes()[0].is_ascii_digit())
         .filter_map(|t| {
             if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
                 i64::from_str_radix(h, 16).ok()
@@ -147,11 +155,13 @@ pub fn apply_aggressive() {
         return;
     }
     let c = st().c.clone();
-    write_param("coefficient", &c.hm_coeff);
-    write_param("perf_high_ratio", &c.hm_high);
-    write_param("heavy_boost", &c.hm_heavy.replace(',', " "));
-    st().hm.tuned = true;
-    logv("hmbird: 实验系数已写入（hmbird_tune=1）");
+    let ok1 = write_param("coefficient", &c.hm_coeff);
+    let ok2 = write_param("perf_high_ratio", &c.hm_high);
+    let ok3 = write_param("heavy_boost", &c.hm_heavy.replace(',', " "));
+    st().hm.tuned = ok1 || ok2 || ok3;
+    if st().hm.tuned {
+        logv("hmbird: 实验系数已写入（hmbird_tune=1）");
+    }
 }
 
 pub fn restore() {
@@ -200,28 +210,27 @@ fn cluster_bit_of(mask: u64) -> u32 {
 
 fn set_prop(name: &str, tid: i64, val: &str) -> bool {
     let ok = wrp(&node(name), &format!("{} {}", tid, val));
-    if ok && !st().hm.prop_tids.iter().any(|(n, t)| n == name && *t == tid) {
-        st().hm.prop_tids.push((name.to_string(), tid));
+    if ok && !st().hm.prop_tids.iter().any(|(n, t, _)| n == name && *t == tid) {
+        let stime = tid_starttime(tid).unwrap_or(0);
+        st().hm.prop_tids.push((name.to_string(), tid, stime));
     }
     ok
 }
 
 fn pin_tid(tid: i64, mask: u64) {
     if st().hm.present {
-        if popcount(mask) == 1 {
+        if mask.count_ones() == 1 {
             if set_prop("prefer_cpu", tid, &format!("0x{:x}", mask)) {
-                st().hm.pin_kind = 2;
                 return;
             }
         } else if set_prop("prefer_cluster", tid, &format!("0x{:x}", cluster_bit_of(mask))) {
-            st().hm.pin_kind = 1;
             return;
         }
     }
     // 风驰不在：退回亲和。多核亲和在 SCX 下会被扩开，只有单核可靠。
     if set_affinity(tid, mask) {
-        st().hm.aff_tids.push(tid);
-        st().hm.pin_kind = if popcount(mask) == 1 { 3 } else { 4 };
+        let stime = tid_starttime(tid).unwrap_or(0);
+        st().hm.aff_tids.push((tid, stime));
     }
 }
 
@@ -269,14 +278,20 @@ pub fn apply_threads(pid: i64, pkg: &str) {
     }
 }
 
-/// 退出游戏：清除自己打过的线程属性与亲和（线程已退出的写入会失败，忽略）
+/// 退出游戏：先校验 starttime 防 TID 复用误杀它进程，再清除自己打过的线程属性与亲和
 pub fn clear_threads() {
     let props = std::mem::take(&mut st().hm.prop_tids);
-    for (name, tid) in props.iter() {
+    for (name, tid, stime) in props.iter() {
+        if *stime != 0 && tid_starttime(*tid) != Some(*stime) {
+            continue;
+        }
         wrp(&node(name), &format!("{} 0", tid));
     }
     let all = mask_of_cpus(&(0..64u32).filter(|c| st().pol.iter().any(|p| p.cpus.contains(c))).collect::<Vec<_>>());
-    for tid in std::mem::take(&mut st().hm.aff_tids) {
+    for (tid, stime) in std::mem::take(&mut st().hm.aff_tids) {
+        if stime != 0 && tid_starttime(tid) != Some(stime) {
+            continue;
+        }
         set_affinity(tid, all);
     }
     st().hm.seen.clear();
@@ -284,7 +299,13 @@ pub fn clear_threads() {
     st().hm.threads_pinned = 0;
 }
 
-/// 前台游戏主进程 pid（top-app 里 cmdline 与包名一致的进程）
+/// 前台游戏主进程 pid（优先 adj=0，与 fg::top_pid 口径一致）
 pub fn find_pid(pkg: &str) -> i64 {
-    st().fg.cands.iter().find(|(_, p, _)| p == pkg).map(|(pid, _, _)| *pid).unwrap_or(-1)
+    st().fg
+        .cands
+        .iter()
+        .find(|(_, p, a)| p == pkg && *a == 0)
+        .or_else(|| st().fg.cands.iter().find(|(_, p, _)| p == pkg))
+        .map(|(pid, _, _)| *pid)
+        .unwrap_or(-1)
 }

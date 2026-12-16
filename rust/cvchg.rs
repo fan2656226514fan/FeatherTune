@@ -18,7 +18,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
-use crate::charge::usb_online;
+use crate::charge::wired_online;
 use crate::journal;
 use crate::state::st;
 use crate::util::*;
@@ -66,10 +66,7 @@ pub struct DtSpecs {
     pub probed: bool,
     pub vbatt_ov_mv: i64,     // oplus_spec,vbatt-ov-thr-mv (OP15=4600, OP13=4630)
     pub fv_mv: i64,           // oplus_spec,fv-mv normal (OP15=4530)
-    pub ufcs_sw_mv: i64,      // oplus,ufcs_full_normal_sw_vbat (OP15=4570, OP13=4600)
     pub ufcs_hw_mv: i64,      // oplus,ufcs_full_normal_hw_vbat (OP15=4580, OP13=4610)
-    pub ufcs_third_sw_mv: i64,// oplus,ufcs_full_normal_sw_vbat_third (OP15=4530)
-    pub pps_sw_mv: i64,       // oplus,pps_full_normal_sw_vbat (OP15=4530)
     pub ufcs_curr_max: i64,   // oplus,ufcs_charge/oplus,curr_max_ma (OP15=10900)
     pub pps_curr_max: i64,    // oplus,pps_charge/oplus,curr_max_ma (OP15=5000)
     pub hw_failsafe_cap: i64, // 推导出的硬件安全红线上限 (OP15=4555, OP13=4585)
@@ -110,7 +107,6 @@ pub struct EffThresholds {
     failsafe: i64,
     instant_fs: i64,
     fv_target: i64,
-    vbat_cv_only: i64,
     ladder_mv: i64,
 }
 
@@ -179,7 +175,6 @@ pub struct CvChgState {
     pub plc_hold: bool,
     pub plc_clear_hits: i32,
     pub plc_timeout_hits: i32,
-    pub plc_status: String,
     pub done_full: bool,
     pub term_hits: i32,
     pub dropped_to_5v: bool,
@@ -206,6 +201,8 @@ pub struct CvChgState {
     pub throttle_hits: i32,
     pub renegotiate_until_ms: u64,
     pub vooc_temp_disabled: bool,
+    pub mmi_stuck_zero: bool,
+    pub tr_wakelock_held: bool,
 
     // 会话级协议追踪（仅在真实拔线 / 停用时清零，用于 45℃/掉档后回落至 QC2/PD 的低温自愈）
     pub session_fast_proto: i64,
@@ -214,11 +211,11 @@ pub struct CvChgState {
     pub fallback_cool_hits: i32,
     pub fallback_recover_tried: i32,
 
-    // 内核辅助模块 & 壳温注入 & 周期自检
+    // 内核辅助模块 & 进程保活看门狗 & 壳温注入 & 周期自检
+    pub ctl_fd: Option<fs::File>,
     pub kmod_attempts: u8,
     pub kmod_next_try_ms: u64,
     pub kmod_last_err: String,
-    pub kmod_loaded: bool,
     pub last_kmod_en: i32,
     pub last_cv_en: i32,
     pub full_hook_on: bool,
@@ -242,7 +239,6 @@ pub struct CvChgState {
     // 采样缓存 & 下次调度时间
     pub last_sample: Sample,
     pub last_eff: EffThresholds,
-    pub epoch_base: Option<Instant>,
     pub next_due: Option<Instant>,
 }
 
@@ -277,13 +273,12 @@ fn ht_hold_path() -> String {
     format!("{}/.cvchg_ht_hold", st().p.data)
 }
 
-fn now_ms(now: Instant) -> u64 {
-    let base = *st().cv.epoch_base.get_or_insert(now);
-    now.saturating_duration_since(base).as_millis() as u64 + 1
+fn now_ms() -> u64 {
+    now_boottime_ms()
 }
 
 /// 带临时 chmod 回退的安全节点写入（优先直接 wrp，仅失败且原权限无写位时才临时 chmod 0644 并还原），
-/// 写完可选回读校验。
+/// 写完可选回读校验（verify=true 且不可读时视作校验失败，只写节点必须显式传 verify=false）。
 pub fn write_node_chmod(path: &str, val: &str, verify: bool) -> bool {
     let mut ok = wrp(path, val);
     if !ok {
@@ -312,7 +307,7 @@ pub fn write_node_chmod(path: &str, val: &str, verify: bool) -> bool {
             };
             norm == val
         }
-        None => true, // 只写节点（如 emul_temp）不可读
+        None => false,
     }
 }
 
@@ -339,23 +334,21 @@ fn vot_clear(name: &str) -> bool {
     if !exists(&p_val) && !exists(&p_act) {
         return true;
     }
-    let mut ok = true;
     if exists(&p_act) {
         let cur = rdline(&p_act).unwrap_or_default();
         if cur != "0" && !write_node_chmod(&p_act, "0", true) {
-            ok = false;
+            // force_active=0 失败时绝不能把 force_val 置 0（避免 FV_MAX/UFCS_CURR 强控 0mV/0mA！）
+            return false;
         }
     }
     if exists(&p_val) {
         let cur = rdline(&p_val).unwrap_or_default();
         if cur != "0" && !write_node_chmod(&p_val, "0", true) {
-            ok = false;
+            return false;
         }
     }
-    if ok {
-        journal::restore_where(|p| p == p_act || p == p_val);
-    }
-    ok
+    journal::drop_where(|p| p == p_act || p == p_val);
+    true
 }
 
 fn set_disable_node(name: &str, disable: bool) -> bool {
@@ -385,7 +378,7 @@ fn cv_param_set(param: &str, val: &str) -> bool {
     }
     let ok = write_node_chmod(&p, val, true);
     if ok && val == "0" {
-        journal::restore_where(|x| x == p);
+        journal::drop_where(|x| x == p);
     }
     ok
 }
@@ -400,18 +393,26 @@ fn clear_kernel_hooks() {
         let p = format!("{}/{}", kmod_param_dir(), param);
         if exists(&p) {
             let cur = rdline(&p).unwrap_or_default();
-            if !matches!(cur.as_str(), "0" | "N" | "n" | "") {
-                let _ = write_node_chmod(&p, "0", false);
+            let cleared = if matches!(cur.as_str(), "0" | "N" | "n" | "") {
+                true
+            } else {
+                write_node_chmod(&p, "0", true)
+            };
+            if cleared {
+                journal::drop_where(|x| x == p);
             }
-            journal::restore_where(|x| x == p);
         }
     }
     let lv = format!("{}/ladder_vbat", kmod_param_dir());
     if exists(&lv) {
-        if rdline(&lv).as_deref() != Some("4545") {
-            let _ = write_node_chmod(&lv, "4545", false);
+        let cleared = if rdline(&lv).as_deref() == Some("4545") {
+            true
+        } else {
+            write_node_chmod(&lv, "4545", true)
+        };
+        if cleared {
+            journal::drop_where(|x| x == lv);
         }
-        journal::restore_where(|x| x == lv);
     }
     let cv = &mut st().cv;
     cv.full_hook_on = false;
@@ -454,16 +455,24 @@ fn shell_inject_set(val01: i64) -> bool {
     }
     let mc = (val01 * 100).to_string();
     if !write_node_chmod(&emul, &mc, false) {
+        journal::drop_where(|x| x == emul);
         return false;
     }
-    rdline(&format!("{}/temp", tz)).as_deref() == Some(mc.as_str())
+    if rdline(&format!("{}/temp", tz)).as_deref() != Some(mc.as_str()) {
+        // 核验未生效时立即回滚 emul_temp=0 并清理 journal，防止残留孤儿注入
+        let _ = write_node_chmod(&emul, "0", false);
+        journal::drop_where(|x| x == emul);
+        return false;
+    }
+    true
 }
 
 fn shell_inject_clear() {
     if let Some(tz) = find_shell_back_tz() {
         let emul = format!("{}/emul_temp", tz);
-        let _ = write_node_chmod(&emul, "0", false);
-        journal::restore_where(|x| x == emul);
+        if write_node_chmod(&emul, "0", false) {
+            journal::drop_where(|x| x == emul);
+        }
     }
     st().cv.shell_inject_on = false;
     st().cv.shell_inject_val_last = 0;
@@ -492,10 +501,10 @@ pub fn probe_dt_specs() {
     // oplus_spec,fv-mv 为各温区数组，取所有值中合理满充段最大值（OP15=[4520,4530,4500,4130] -> 4530）
     let fvs = dt_u32_array("soc/oplus,comm/oplus_spec,fv-mv");
     d.fv_mv = fvs.into_iter().filter(|&v| (4200..=4650).contains(&v)).max().unwrap_or(0);
-    d.ufcs_sw_mv = dt_first("soc/oplus,ufcs_charge/oplus,ufcs_full_normal_sw_vbat").unwrap_or(0);
+    let ufcs_sw_mv = dt_first("soc/oplus,ufcs_charge/oplus,ufcs_full_normal_sw_vbat").unwrap_or(0);
     d.ufcs_hw_mv = dt_first("soc/oplus,ufcs_charge/oplus,ufcs_full_normal_hw_vbat").unwrap_or(0);
-    d.ufcs_third_sw_mv = dt_first("soc/oplus,ufcs_charge/oplus,ufcs_full_normal_sw_vbat_third").unwrap_or(0);
-    d.pps_sw_mv = dt_first("soc/oplus,pps_charge/oplus,pps_full_normal_sw_vbat").unwrap_or(0);
+    let ufcs_third_sw_mv = dt_first("soc/oplus,ufcs_charge/oplus,ufcs_full_normal_sw_vbat_third").unwrap_or(0);
+    let pps_sw_mv = dt_first("soc/oplus,pps_charge/oplus,pps_full_normal_sw_vbat").unwrap_or(0);
     d.ufcs_curr_max = dt_first("soc/oplus,ufcs_charge/oplus,curr_max_ma").unwrap_or(0);
     d.pps_curr_max = dt_first("soc/oplus,pps_charge/oplus,curr_max_ma").unwrap_or(0);
 
@@ -520,18 +529,18 @@ pub fn probe_dt_specs() {
     d.hw_failsafe_cap = fs_cap.clamp(4300, 4590);
 
     // 自动恒压点：优先取 DT 标称（三方 SW / FV），严守 <= hw_failsafe_cap - 25
-    let nominal = if d.ufcs_third_sw_mv >= 4300 {
-        d.ufcs_third_sw_mv
+    let nominal = if ufcs_third_sw_mv >= 4300 {
+        ufcs_third_sw_mv
     } else if d.fv_mv >= 4300 {
         d.fv_mv
-    } else if d.ufcs_sw_mv >= 4300 {
-        d.ufcs_sw_mv - 40
+    } else if ufcs_sw_mv >= 4300 {
+        ufcs_sw_mv - 40
     } else {
         4530
     };
-    d.auto_setpoint = nominal.min(d.hw_failsafe_cap - 25).clamp(4300, 4565);
+    d.auto_setpoint = nominal.min(d.hw_failsafe_cap - 25).clamp(4200, 4565);
 
-    let pps_nom = if d.pps_sw_mv >= 4200 { d.pps_sw_mv } else { d.auto_setpoint - 10 };
+    let pps_nom = if pps_sw_mv >= 4200 { pps_sw_mv } else { d.auto_setpoint - 10 };
     d.auto_pps_sp = pps_nom.min(d.auto_setpoint - 10).clamp(4200, 4555);
 
     if d.ufcs_curr_max <= 0 {
@@ -625,27 +634,51 @@ fn sanitize_single_line(s: &str, max_bytes: usize) -> String {
     }
 }
 
-fn unload_kmod_if_loaded(reason: &str) {
-    clear_kernel_hooks();
-    if !st().daemon || st().p.sys != "/sys" {
-        st().cv.kmod_loaded = kmod_available();
+fn ensure_ctl_fd() {
+    if !st().daemon || st().p.sys != "/sys" || st().cv.ctl_fd.is_some() || !kmod_available() {
         return;
     }
-    if !kmod_available() {
-        st().cv.kmod_loaded = false;
+    let dev = "/dev/cvchg_ctl";
+    if !exists(dev) {
+        return;
+    }
+    match fs::File::open(dev) {
+        Ok(f) => {
+            st().cv.ctl_fd = Some(f);
+            logmsg("cvchg: 已绑定 /dev/cvchg_ctl 进程保活看门狗（异常退出将自动清零全部内核钩子）");
+        }
+        Err(e) => {
+            logv(&format!("cvchg: 打开 {} 失败: {}", dev, e));
+        }
+    }
+}
+
+fn close_ctl_fd() {
+    st().cv.ctl_fd = None;
+}
+
+fn release_tr_wakelock() {
+    if st().cv.tr_wakelock_held {
+        let _ = release_wakelock("feathertune_tr");
+        st().cv.tr_wakelock_held = false;
+    }
+}
+
+fn unload_kmod_if_loaded(reason: &str) {
+    clear_kernel_hooks();
+    close_ctl_fd();
+    if !st().daemon || st().p.sys != "/sys" || !kmod_available() {
         return;
     }
     let tool = find_kmod_tool("rmmod");
     match run_argv_merged(&[tool, "cvchg"], 5000, 2048) {
         Some((out, code)) if code == 0 || !kmod_available() => {
-            st().cv.kmod_loaded = false;
             st().cv.kmod_last_err.clear();
             let _ = out;
             logmsg(&format!("cvchg: 已卸载内核辅助模块 cvchg.ko（{}）", reason));
         }
         Some((out, code)) => {
             let msg = sanitize_single_line(&out, 120);
-            st().cv.kmod_loaded = kmod_available();
             logmsg(&format!(
                 "cvchg: rmmod cvchg 失败 rc={} ({})，全部钩子已清零",
                 code,
@@ -653,45 +686,61 @@ fn unload_kmod_if_loaded(reason: &str) {
             ));
         }
         None => {
-            st().cv.kmod_loaded = kmod_available();
             logmsg("cvchg: 无法执行 rmmod，全部钩子已清零");
         }
     }
 }
 
-/// 统一管理 cvchg.ko 的预加载、退避重试与按需卸载：
-/// - 只要 enable=1 && cvchg_kmod_enable=1 且本机具备一加充电节点，即在守护进程内预加载
-///   （4 处 kprobe 钩子默认全 0，纯旁路不干预原厂充电；非一加设备因 check_nodes()=false 永不尝试 insmod）。
-/// - 开机早期加载失败时最多以 30s 退避重试 3 次，并记录 stderr 真实报错供 WebUI / doctor 诊断。
-/// - 当 enable=0 或 cvchg_kmod_enable=0 时，先清零全部钩子再安全 rmmod。
-fn sync_kmod_lifecycle(now_inst: Instant) {
+/// 统一管理 cvchg.ko 的按需延迟加载、看门狗绑定、退避重试与安全卸载：
+/// - 仅在 enable=1 && cvchg_enable=1 && cvchg_kmod_enable=1 且具备一加充电节点时才加载 cvchg.ko；
+///   未开启闭环控充时绝不预加载内核模块（零内核内存与探测开销）。
+/// - 加载成功后立即打开 /dev/cvchg_ctl 持有 fd，守护进程被 SIGKILL/OOM 时内核 release 回调自动归零全部钩子。
+/// - 当 enable=0 / cvchg_enable=0 / cvchg_kmod_enable=0 时，若正在有线充电则仅清零全部钩子与看门狗，
+///   延后至拔线或守护进程退出时再 rmmod，避免高功率热拔除内核模块。
+fn sync_kmod_lifecycle() {
     if !st().daemon {
-        st().cv.kmod_loaded = kmod_available();
         return;
     }
-    if st().c.enable == 0 || st().c.cvchg_kmod_enable == 0 {
-        let why = if st().c.enable == 0 { "模块已停用" } else { "内核协同已关闭" };
-        unload_kmod_if_loaded(why);
+    if st().c.enable == 0 || st().c.cvchg_enable == 0 || st().c.cvchg_kmod_enable == 0 {
+        let why = if st().c.enable == 0 {
+            "模块已停用"
+        } else if st().c.cvchg_enable == 0 {
+            "闭环控充已关闭"
+        } else {
+            "内核协同已关闭"
+        };
+        if kmod_available() {
+            if wired_online() == Some(true) {
+                clear_kernel_hooks();
+                close_ctl_fd();
+            } else {
+                unload_kmod_if_loaded(why);
+            }
+        } else {
+            close_ctl_fd();
+        }
         st().cv.kmod_attempts = 0;
         st().cv.kmod_next_try_ms = 0;
         st().cv.kmod_last_err.clear();
         return;
     }
     if !check_nodes() {
-        st().cv.kmod_loaded = kmod_available();
         return;
     }
     if kmod_available() {
-        st().cv.kmod_loaded = true;
         st().cv.kmod_last_err.clear();
+        ensure_ctl_fd();
+        if st().cv.health_check_ms == 0 {
+            st().cv.health_check_ms = now_ms();
+            check_ladder_health();
+        }
         return;
     }
-    st().cv.kmod_loaded = false;
     // 单元测试使用假 sysfs 根目录时，绝不对宿主机内核执行 insmod
     if st().p.sys != "/sys" {
         return;
     }
-    let now = now_ms(now_inst);
+    let now = now_ms();
     if st().cv.kmod_attempts >= KMOD_MAX_RETRIES {
         return;
     }
@@ -710,16 +759,19 @@ fn sync_kmod_lifecycle(now_inst: Instant) {
     let tool = find_kmod_tool("insmod");
     let res = run_argv_merged(&[tool, &ko], 5000, 4096);
     if kmod_available() {
-        st().cv.kmod_loaded = true;
         st().cv.kmod_last_err.clear();
+        ensure_ctl_fd();
+        st().cv.health_check_ms = now;
+        check_ladder_health();
         let kdir = kmod_param_dir();
         let puc = rdline(&format!("{}/puc_stat", kdir)).unwrap_or_default();
         let full = rdline(&format!("{}/full_stat", kdir)).unwrap_or_default();
         let warm = rdline(&format!("{}/warm_stat", kdir)).unwrap_or_default();
         let pdo = rdline(&format!("{}/pdo_stat", kdir)).unwrap_or_default();
+        let ctl = rdline(&format!("{}/ctl_stat", kdir)).unwrap_or_default();
         logmsg(&format!(
-            "cvchg: 已加载内核辅助模块 cvchg.ko（4 处钩子默认全关; puc=[{}] full=[{}] warm=[{}] pdo=[{}]）",
-            puc, full, warm, pdo
+            "cvchg: 已按需加载内核辅助模块 cvchg.ko（4 处钩子默认全关; puc=[{}] full=[{}] warm=[{}] pdo=[{}] ctl=[{}]）",
+            puc, full, warm, pdo, ctl
         ));
     } else {
         let err = match res {
@@ -772,7 +824,7 @@ fn load_head_cols() -> bool {
     true
 }
 
-fn fetch_sample() -> Option<Sample> {
+fn fetch_sample_core(read_power: bool) -> Option<Sample> {
     if !load_head_cols() {
         return None;
     }
@@ -802,9 +854,15 @@ fn fetch_sample() -> Option<Sample> {
     } else {
         (0, 0, false)
     };
-    let cdir = oplus_common_dir();
-    let adapter_power_mw = rdnum(&format!("{}/adapter_power", cdir)).max(0);
-    let cpa_power_mw = rdnum(&format!("{}/cpa_power", cdir)).max(0);
+    let (adapter_power_mw, cpa_power_mw) = if read_power {
+        let cdir = oplus_common_dir();
+        (
+            rdnum(&format!("{}/adapter_power", cdir)).max(0),
+            rdnum(&format!("{}/cpa_power", cdir)).max(0),
+        )
+    } else {
+        (0, 0)
+    };
 
     Some(Sample {
         vbat_mv,
@@ -819,6 +877,10 @@ fn fetch_sample() -> Option<Sample> {
         adapter_power_mw,
         cpa_power_mw,
     })
+}
+
+fn fetch_sample() -> Option<Sample> {
+    fetch_sample_core(true)
 }
 
 fn read_adapter_imax() -> i64 {
@@ -902,15 +964,9 @@ fn calc_tv_derate(cur: i64, temp01: i64) -> i64 {
     } else if temp01 >= 470 {
         if cur >= 45 && temp01 > 475 { 45 } else { 30 }
     } else if temp01 >= 450 {
-        if cur >= 45 && temp01 > 475 {
-            45
-        } else if cur >= 30 && temp01 > 460 {
-            30
-        } else {
-            15
-        }
-    } else if cur >= 15 && temp01 > 440 {
         if cur >= 30 && temp01 > 460 { 30 } else { 15 }
+    } else if cur >= 15 && temp01 > 440 {
+        15
     } else {
         0
     }
@@ -941,17 +997,18 @@ fn compute_eff_thresholds(chgtype: i64, tv_derate_mv: i64) -> EffThresholds {
     let dt = &st().cv.dt;
     let c = &st().c;
     let derate = tv_derate_mv.clamp(0, 60);
-    let fs_cap = dt.hw_failsafe_cap.clamp(4400, 4590);
+    let fs_cap = dt.hw_failsafe_cap.clamp(4300, 4590);
+    let sp_hi = (fs_cap - 15).max(4200);
     let base_sp = if c.cvchg_setpoint > 0 {
-        (c.cvchg_setpoint as i64).clamp(4300, fs_cap - 15)
+        (c.cvchg_setpoint as i64).clamp(4200, sp_hi)
     } else {
-        dt.auto_setpoint
+        dt.auto_setpoint.clamp(4200, sp_hi)
     };
     let ladder_usable = c.cvchg_kmod_enable != 0 && c.cvchg_ladder_hook != 0 && kmod_available() && !st().cv.ladder_dead;
     let mut pps_base_sp = if c.cvchg_pps_setpoint > 0 {
         (c.cvchg_pps_setpoint as i64).clamp(4200, base_sp)
     } else {
-        dt.auto_pps_sp.min(base_sp)
+        dt.auto_pps_sp.clamp(4200, base_sp)
     };
     // 阶梯钩子未启用或不可用时，PPS 恒压点自动压至 <=4480mV，避开原厂 4500mV curve exit
     if !ladder_usable && pps_base_sp > 4480 {
@@ -960,17 +1017,17 @@ fn compute_eff_thresholds(chgtype: i64, tv_derate_mv: i64) -> EffThresholds {
 
     // 温压耦合动态收紧当前恒压包络；硬件红线 failsafe/instant_fs 与阶梯表锚点保持静态基准，
     // 既保证高温高压平滑降流保护电芯，又不误触发 CHG_DISABLE=1 锁存停充或频繁改写阶梯表。
-    let eff_ufcs_sp = (base_sp - derate).clamp(4300, fs_cap - 15);
+    let eff_ufcs_sp = (base_sp - derate).clamp(4200, sp_hi);
     let eff_pps_sp = (pps_base_sp - derate).clamp(4200, eff_ufcs_sp);
 
     let (setpoint, warn, stop, volt_max, hard_red, base_hard_red) = if chgtype == 8 {
-        let w = (eff_pps_sp - 55).max(4200);
+        let w = (eff_pps_sp - 55).max(4150);
         let stp = (eff_pps_sp - 20).max(w + 1);
         let bhr = (pps_base_sp + 10).min(fs_cap - 5);
         (eff_pps_sp, w, stp, (eff_pps_sp + 5).min(fs_cap - 10), (eff_pps_sp + 10).min(fs_cap - 5), bhr)
     } else {
-        let stp = (eff_ufcs_sp - 30).max(4201);
-        let w = (stp - 30).max(4200);
+        let stp = (eff_ufcs_sp - 30).max(4171);
+        let w = (stp - 30).max(4150);
         let bhr = (base_sp + 10).min(fs_cap - 5);
         (eff_ufcs_sp, w, stp, (eff_ufcs_sp + 5).min(fs_cap - 10), (eff_ufcs_sp + 10).min(fs_cap - 5), bhr)
     };
@@ -978,8 +1035,8 @@ fn compute_eff_thresholds(chgtype: i64, tv_derate_mv: i64) -> EffThresholds {
     let failsafe = (base_hard_red + 10).min(fs_cap).max(base_hard_red + 5);
     let ov_guard = if dt.vbatt_ov_mv >= 4400 { dt.vbatt_ov_mv - 20 } else { 4580 };
     let instant_fs = (failsafe + 25).min(ov_guard);
-    let fv_target = (eff_ufcs_sp + 5).min(fs_cap - 10).max(eff_ufcs_sp);
-    let ladder_mv = (base_sp + 15).min(failsafe - 5).clamp(4400, 4590);
+    let fv_target = (setpoint + 5).min(fs_cap - 10).max(setpoint);
+    let ladder_mv = (base_sp + 15).min(failsafe - 5).clamp(4300, 4590);
 
     EffThresholds {
         setpoint,
@@ -990,7 +1047,6 @@ fn compute_eff_thresholds(chgtype: i64, tv_derate_mv: i64) -> EffThresholds {
         failsafe,
         instant_fs,
         fv_target,
-        vbat_cv_only: setpoint,
         ladder_mv,
     }
 }
@@ -1082,15 +1138,23 @@ fn mmi_path() -> String {
 fn mmi_restore() -> bool {
     let p = mmi_path();
     if !exists(&p) {
+        st().cv.mmi_stuck_zero = false;
+        release_tr_wakelock();
         return true;
     }
     if rdline(&p).as_deref() == Some("1") {
-        journal::restore_where(|x| x == p);
+        journal::drop_where(|x| x == p);
+        st().cv.mmi_stuck_zero = false;
+        release_tr_wakelock();
         return true;
     }
     let ok = write_node_chmod(&p, "1", true);
     if ok {
-        journal::restore_where(|x| x == p);
+        journal::drop_where(|x| x == p);
+        st().cv.mmi_stuck_zero = false;
+        release_tr_wakelock();
+    } else {
+        st().cv.mmi_stuck_zero = true;
     }
     ok
 }
@@ -1185,11 +1249,14 @@ fn check_ladder_health() {
         st().cv.ladder_dead = false;
         return;
     }
+    let was_dead = st().cv.ladder_dead;
+    st().cv.ladder_dead = true;
     if st().cv.ladder_hook_on {
         logmsg(&format!("cvchg: puc_stat 异常 [{}] -> 关闭 ladder_hook", line));
         let _ = cv_param_set("ladder_hook", "0");
         st().cv.ladder_hook_on = false;
-        st().cv.ladder_dead = true;
+    } else if !was_dead {
+        logmsg(&format!("cvchg: puc_stat 异常 [{}] -> 禁用 ladder_hook 并按低恒压包络保护", line));
     }
 }
 
@@ -1445,19 +1512,30 @@ fn has_any_active_artifact() -> bool {
         || cv.timer_reset_count > 0
         || cv.fallback_recover_tried > 0
         || cv.tr_phase != TimerResetPhase::Idle
+        || cv.mmi_stuck_zero
+        || cv.tr_wakelock_held
 }
 
 pub fn is_failsafe_guard_active() -> bool {
     st().cv.failsafe_latched
 }
 
+/// 供 charge.rs 判断 cvchg 是否正在主动接管或处于保护/重协商期，避免旧版 charge_ctrl 抢写节点
+pub fn is_managing() -> bool {
+    st().c.enable != 0
+        && st().c.cvchg_enable != 0
+        && (st().cv.engaged
+            || st().cv.failsafe_latched
+            || st().cv.tr_phase != TimerResetPhase::Idle)
+}
+
 /// 供守护进程停止、enable=0、restore 命令或 cvchg_enable=0 调用：
 /// 采用安全软移交：若正处 FAILSAFE 过压期且插电高压，保留 CHG_DISABLE=1 不裸奔；
 /// 若仍插着充电线，仅归零全部 4 处钩子（0000 纯旁路），延后至拔线或守护退出时再 rmmod cvchg。
 pub fn cvchg_restore_all() {
-    let usb_on = usb_online() == Some(true);
-    let live_vbat = fetch_sample().map(|s| s.vbat_mv).unwrap_or(st().cv.last_sample.vbat_mv);
-    let keep_ov_guard = st().cv.failsafe_latched && usb_on && live_vbat >= FAILSAFE_RECOVER_MV;
+    let wired_on = wired_online() == Some(true);
+    let live_vbat = fetch_sample_core(false).map(|s| s.vbat_mv).unwrap_or(st().cv.last_sample.vbat_mv);
+    let keep_ov_guard = st().cv.failsafe_latched && wired_on && live_vbat >= FAILSAFE_RECOVER_MV;
 
     if has_any_active_artifact() {
         if keep_ov_guard {
@@ -1469,28 +1547,40 @@ pub fn cvchg_restore_all() {
             logmsg("cvchg: 安全软移交——先归还 votable 再清零内核钩子，交还原厂充电策略");
         }
     }
-    release_session(if keep_ov_guard { ReleaseMode::KeepChgDisable } else { ReleaseMode::Full });
     if keep_ov_guard {
         let _ = vot_force("CHG_DISABLE", 1);
     }
-    if st().c.enable == 0 || st().c.cvchg_kmod_enable == 0 {
-        if usb_on && kmod_available() {
+    release_session(if keep_ov_guard { ReleaseMode::KeepChgDisable } else { ReleaseMode::Full });
+    if st().c.enable == 0 || st().c.cvchg_enable == 0 || st().c.cvchg_kmod_enable == 0 {
+        if wired_on && kmod_available() {
+            close_ctl_fd();
             logmsg("cvchg: 检测到外接充电在线，4 处钩子已归零旁路，延后至拔线或退出时卸载 cvchg.ko");
         } else {
-            unload_kmod_if_loaded(if st().c.enable == 0 { "模块停用/还原" } else { "内核协同关闭" });
+            unload_kmod_if_loaded(if st().c.enable == 0 {
+                "模块停用/还原"
+            } else if st().c.cvchg_enable == 0 {
+                "闭环控充关闭"
+            } else {
+                "内核协同关闭"
+            });
         }
     }
     reset_plug_session();
     st().cv.high_temp_hold = false;
     st().cv.high_temp_logged = false;
     st().cv.phase = if keep_ov_guard { "failsafe".into() } else { "off".into() };
-    st().cv.next_due = None;
+    st().cv.next_due = if keep_ov_guard || st().cv.mmi_stuck_zero {
+        Some(Instant::now() + Duration::from_secs(1))
+    } else {
+        None
+    };
 }
 
 /// 守护进程退出时调用：先释放全部强控（含 CHG_DISABLE，避免无守护进程守望时永久禁充）与钩子，
 /// 再干净卸载 cvchg.ko，保证零内核残留。
 pub fn cvchg_shutdown() {
     release_session(ReleaseMode::Full);
+    release_tr_wakelock();
     reset_plug_session();
     st().cv.high_temp_hold = false;
     st().cv.high_temp_logged = false;
@@ -1521,15 +1611,12 @@ fn thermal_step(s: &Sample, eff: &EffThresholds, cap: i64, floor: i64, target: i
         st().cv.th_pred = temp01;
         return (0, temp01);
     }
-    if cap < floor {
-        st().cv.th_pred = temp01;
-        return (cap, temp01);
-    }
     if !st().cv.thermal_init {
         st().cv.ith_cur = cap;
         thermal_reset_window(temp01, now);
         st().cv.thermal_init = true;
-    } else if st().cv.th_hist.is_empty() {
+    } else if st().cv.th_hist.is_empty() || now.saturating_sub(st().cv.thermal_last_ms) > 15_000 {
+        // 深度休眠唤醒或采样断档 >15s 时重置滑窗，避免跨越休眠算出虚假温升斜率
         thermal_reset_window(temp01, now);
     }
 
@@ -1540,6 +1627,12 @@ fn thermal_step(s: &Sample, eff: &EffThresholds, cap: i64, floor: i64, target: i
     st().cv.th_hist.retain(|(ts, _)| now.saturating_sub(*ts) <= 30_000);
     if st().cv.th_hist.is_empty() {
         st().cv.th_hist.push((now, temp01));
+    }
+    if cap < floor {
+        st().cv.thermal_last_ms = now;
+        st().cv.th_pred = temp01;
+        st().cv.ith_cur = cap;
+        return (cap, temp01);
     }
     let (ref_ts, ref_t) = st().cv.th_hist[0];
     let span_ms = now.saturating_sub(ref_ts);
@@ -1561,9 +1654,9 @@ fn thermal_step(s: &Sample, eff: &EffThresholds, cap: i64, floor: i64, target: i
     if dt_ms > 0 {
         let err = temp01 - target;
         let ith = st().cv.ith_cur;
-        // 显著回温到安全区（比目标低 >=2.0℃ 且电芯电压留有 >=20mV 裕量）：允许快速恢复天花板，避免长驻低功率
+        // 显著回温到安全区（比目标低 >=2.0℃、<=44.0℃ 且电芯电压留有 >=20mV 裕量）：允许快速恢复天花板，避免长驻低功率
         let vbat_safe_raise = s.soc < SOC_CV_ONLY && s.vbat_mv < eff.setpoint - 20 && temp01 <= 440;
-        let cool_recover = err <= -20 && !discharging && high_v && s.vbat_mv < eff.setpoint - 20;
+        let cool_recover = err <= -20 && temp01 <= 440 && !discharging && high_v && s.vbat_mv < eff.setpoint - 20;
         let rate_ma_s = if err >= -8 || ith < cap {
             // 非对称死区 [-0.4℃, +0.1℃]
             let eff_err = if err >= 2 {
@@ -1623,6 +1716,14 @@ fn thermal_step(s: &Sample, eff: &EffThresholds, cap: i64, floor: i64, target: i
             st().cv.th_rem_ma_ms = 0;
         }
         st().cv.ith_cur = next_ith;
+        if st().cv.thermal_drop_ms > 0
+            && !cv_only
+            && next_ith >= cap * 90 / 100
+            && st().cv.target_current >= cap * 80 / 100
+            && temp01 <= target - 20
+        {
+            st().cv.thermal_drop_ms = 0;
+        }
     } else {
         st().cv.ith_cur = st().cv.ith_cur.clamp(floor, cap);
     }
@@ -1720,7 +1821,7 @@ fn update_cv_only(s: &Sample, eff: &EffThresholds) {
         }
         return;
     }
-    if s.soc >= SOC_CV_ONLY || s.vbat_mv >= eff.vbat_cv_only {
+    if s.soc >= SOC_CV_ONLY || s.vbat_mv >= eff.setpoint {
         st().cv.cv_only = true;
         if st().cv.engaged {
             if !s.discharging && s.ibat_ma > 0 && st().cv.target_current > s.ibat_ma {
@@ -1974,10 +2075,14 @@ fn start_timer_reset(reason: &str, s: &Sample, now_inst: Instant, now: u64) {
         st().cv.vooc_temp_disabled = true;
         let _ = set_disable_node("VOOC_DISABLE", true);
     }
+    if st().p.sys == "/sys" && acquire_wakelock("feathertune_tr") {
+        st().cv.tr_wakelock_held = true;
+    }
     let mmi = mmi_path();
     if !journal::record(&mmi, "1") || !write_node_chmod(&mmi, "0", true) {
         logmsg("cvchg: TIMER_RESET mmi=0 写入失败，立即恢复");
         let _ = mmi_restore();
+        release_tr_wakelock();
         restore_vooc_temp_disable();
         st().cv.last_timer_reset_ms = now;
         thermal_reset_window(s.temp01, now);
@@ -2000,10 +2105,12 @@ fn step_timer_reset(s: &Sample, now_inst: Instant, now: u64) -> bool {
                 return true;
             }
             if !mmi_restore() && !mmi_restore() {
-                logmsg("cvchg: TIMER_RESET 恢复 mmi=1 失败 -> write_fail");
+                logmsg("cvchg: TIMER_RESET 恢复 mmi=1 失败 -> 保持唤醒并持续重试");
+                st().cv.mmi_stuck_zero = true;
                 restore_vooc_temp_disable();
                 st().cv.tr_phase = TimerResetPhase::Idle;
                 st().cv.write_fail = true;
+                st().cv.next_due = Some(now_inst + Duration::from_millis(500));
                 return true;
             }
             st().cv.timer_reset_count += 1;
@@ -2016,7 +2123,7 @@ fn step_timer_reset(s: &Sample, now_inst: Instant, now: u64) -> bool {
         TimerResetPhase::WaitRenego => {
             let mut done = false;
             let mut renego_ok = false;
-            if usb_online() == Some(false) || s.chgtype == 14 {
+            if wired_online() == Some(false) || s.chgtype == 14 {
                 done = true;
             } else if s.online && (s.chgtype == 8 || s.chgtype == 15) && v_high_ok(s) {
                 renego_ok = true;
@@ -2052,13 +2159,9 @@ fn step_timer_reset(s: &Sample, now_inst: Instant, now: u64) -> bool {
 }
 
 // ------------------------------------------------------------ 主控制入口 ----
-pub fn is_engaged() -> bool {
-    st().cv.engaged
-}
-
-/// 供 charge.rs / chglog.rs 复用 oplus_chg 高精度遥测（不改动 cvchg 控制状态）
+/// 供 charge.rs / chglog.rs 复用 oplus_chg 高精度遥测（不改动 cvchg 控制状态，不读冗余功率文件）
 pub fn sample_for_log() -> Option<crate::chglog::LiveTelemetry> {
-    let s = fetch_sample()?;
+    let s = fetch_sample_core(false)?;
     Some(crate::chglog::LiveTelemetry {
         soc: s.soc,
         vbat_mv: s.vbat_mv,
@@ -2073,7 +2176,10 @@ pub fn sample_for_log() -> Option<crate::chglog::LiveTelemetry> {
 }
 
 pub fn next_wake(now: Instant) -> Option<Instant> {
-    if st().c.enable == 0 || st().c.cvchg_enable == 0 {
+    if (st().c.enable == 0 || st().c.cvchg_enable == 0)
+        && !st().cv.failsafe_latched
+        && !st().cv.mmi_stuck_zero
+    {
         return None;
     }
     st().cv.next_due.map(|d| d.max(now))
@@ -2094,7 +2200,7 @@ pub fn on_config_changed() {
         cvchg_restore_all();
         return;
     }
-    sync_kmod_lifecycle(Instant::now());
+    sync_kmod_lifecycle();
     if st().c.cvchg_enable == 0 {
         cvchg_restore_all();
         return;
@@ -2122,7 +2228,7 @@ pub fn on_config_changed() {
 fn update_phase_label() {
     let cv = &mut st().cv;
     cv.phase = if st().c.enable == 0 || st().c.cvchg_enable == 0 {
-        "off".into()
+        if cv.failsafe_latched { "failsafe".into() } else { "off".into() }
     } else if cv.failsafe_latched {
         "failsafe".into()
     } else if cv.high_temp_hold {
@@ -2140,50 +2246,70 @@ fn update_phase_label() {
     };
 }
 
-pub fn cvchg_tick(now_inst: Instant) {
-    if st().c.enable == 0 {
-        let unplugged = usb_online() == Some(false);
-        if st().cv.failsafe_latched {
-            let live_vbat = fetch_sample().map(|s| s.vbat_mv).unwrap_or(0);
-            if unplugged || (live_vbat > 0 && live_vbat < FAILSAFE_RECOVER_MV) {
-                let _ = vot_clear("CHG_DISABLE");
-                st().cv.failsafe_latched = false;
-                st().cv.phase = "off".into();
-                logmsg("cvchg: 停用态 FAILSAFE 过压保护已解除（已拔线或电芯电压安全）");
-            }
-        }
-        if unplugged && kmod_available() {
-            unload_kmod_if_loaded("拔线后延迟卸载");
-        } else if has_any_active_artifact() && !st().cv.failsafe_latched {
-            cvchg_restore_all();
-        } else if !st().cv.failsafe_latched {
+/// 原子锁存 FAILSAFE 过压保护：先置 CHG_DISABLE=1 再释放其余强控与内核钩子，杜绝释放瞬间裸奔窗口
+fn latch_failsafe(reason: &str) {
+    st().cv.failsafe_latched = true;
+    crate::chglog::note_event("FAILSAFE");
+    let chg_dis_ok = vot_force("CHG_DISABLE", 1);
+    release_session(ReleaseMode::KeepChgDisable);
+    if !chg_dis_ok {
+        st().cv.write_fail = true;
+    }
+    logmsg(reason);
+}
+
+/// 停用态/关闭态下的 FAILSAFE 守望：仅在拔线或电压回落 <4200mV 且 vot_clear("CHG_DISABLE") 真正成功后才解除锁存
+fn handle_disabled_failsafe(tag: &str, now_inst: Instant) -> bool {
+    if !st().cv.failsafe_latched {
+        return false;
+    }
+    let unplugged = wired_online() == Some(false);
+    let live_vbat = fetch_sample_core(false).map(|s| s.vbat_mv).unwrap_or(0);
+    if unplugged || (live_vbat > 0 && live_vbat < FAILSAFE_RECOVER_MV) {
+        if vot_clear("CHG_DISABLE") {
+            st().cv.failsafe_latched = false;
             st().cv.phase = "off".into();
-            st().cv.next_due = None;
+            logmsg(&format!("cvchg: {} FAILSAFE 过压保护已解除（已拔线或电芯电压安全）", tag));
+            return false;
         }
+        logmsg(&format!("cvchg: {} 清除 CHG_DISABLE 失败，1s 后重试", tag));
+    }
+    st().cv.phase = "failsafe".into();
+    st().cv.next_due = Some(now_inst + Duration::from_secs(1));
+    true
+}
+
+/// 统一拔线清理（同时复位内存 high_temp_hold 打破空转循环，磁盘 .cvchg_ht_hold 保留供热插拔保护）
+fn handle_unplug() {
+    if has_any_active_artifact() {
+        logmsg("cvchg: 检测到拔线，释放全部强控与钩子");
+        release_session(ReleaseMode::Full);
+        reset_plug_session();
+        st().cv.high_temp_hold = false;
+        st().cv.high_temp_logged = false;
+    }
+    if (st().c.enable == 0 || st().c.cvchg_enable == 0 || st().c.cvchg_kmod_enable == 0) && kmod_available() {
+        unload_kmod_if_loaded("拔线后延迟卸载");
+    }
+    st().cv.phase = "unplugged".into();
+    st().cv.next_due = None;
+}
+
+pub fn cvchg_tick(now_inst: Instant) {
+    // 最高优先：若曾因 TIMER_RESET 写回失败卡在 mmi_charging_enable=0，任何状态下均先尝试恢复 mmi=1
+    if st().cv.mmi_stuck_zero && !mmi_restore() {
+        logmsg("cvchg: 重试恢复 mmi_charging_enable=1 仍失败，500ms 后继续重试");
+        st().cv.next_due = Some(now_inst + Duration::from_millis(500));
         return;
     }
 
-    // 即使主闭环未开启或当前未插线，只要内核协同开启且本机具备一加节点，也提前按需加载 cvchg.ko
-    // （所有 4 个 kprobe 钩子默认全 0，纯旁路不干预原厂充电；非一加设备永不尝试 insmod）
-    if st().c.cvchg_kmod_enable != 0 || kmod_available() {
-        sync_kmod_lifecycle(now_inst);
-        if st().c.cvchg_kmod_enable != 0 && st().cv.nodes_ok {
-            probe_dt_specs();
+    if st().c.enable == 0 {
+        let unplugged = wired_online() == Some(false);
+        let still_fs = handle_disabled_failsafe("停用态", now_inst);
+        if unplugged && kmod_available() {
+            unload_kmod_if_loaded("拔线后延迟卸载");
         }
-    }
-
-    if st().c.cvchg_enable == 0 {
-        let unplugged = usb_online() == Some(false);
-        if st().cv.failsafe_latched {
-            let live_vbat = fetch_sample().map(|s| s.vbat_mv).unwrap_or(0);
-            if unplugged || (live_vbat > 0 && live_vbat < FAILSAFE_RECOVER_MV) {
-                let _ = vot_clear("CHG_DISABLE");
-                st().cv.failsafe_latched = false;
-                st().cv.phase = "off".into();
-                logmsg("cvchg: 关闭态 FAILSAFE 过压保护已解除（已拔线或电芯电压安全）");
-            } else {
-                st().cv.phase = "failsafe".into();
-            }
+        if still_fs {
             return;
         }
         if has_any_active_artifact() {
@@ -2195,15 +2321,31 @@ pub fn cvchg_tick(now_inst: Instant) {
         return;
     }
 
-    // 未插线时彻底清理全部遗留状态（含壳温注入/warm_hook/协议禁用票/drop_count/会话重协商计数）并静默等待
-    if usb_online() == Some(false) {
-        if has_any_active_artifact() {
-            logmsg("cvchg: 检测到拔线，释放全部强控与钩子");
-            release_session(ReleaseMode::Full);
-            reset_plug_session();
+    // 首次只读探测硬件节点与 DT 标定值（不加载内核模块、不写任何节点），供 WebUI/status 准确展示支持性
+    if !st().cv.nodes_checked && check_nodes() {
+        probe_dt_specs();
+    }
+
+    // 按需管理 cvchg.ko 生命周期（仅 enable=1 && cvchg_enable=1 && cvchg_kmod_enable=1 时加载）
+    sync_kmod_lifecycle();
+
+    if st().c.cvchg_enable == 0 {
+        let still_fs = handle_disabled_failsafe("关闭态", now_inst);
+        if still_fs {
+            return;
         }
-        st().cv.phase = "unplugged".into();
-        st().cv.next_due = None;
+        if has_any_active_artifact() {
+            cvchg_restore_all();
+        } else {
+            st().cv.phase = "off".into();
+            st().cv.next_due = None;
+        }
+        return;
+    }
+
+    // 未插有线充时彻底清理全部遗留状态并静默等待（避免从有线切无线充时误判在线）
+    if wired_online() == Some(false) {
+        handle_unplug();
         return;
     }
 
@@ -2214,18 +2356,20 @@ pub fn cvchg_tick(now_inst: Instant) {
         return;
     }
 
-    let now = now_ms(now_inst);
+    let now = now_ms();
     let Some(s) = fetch_sample() else {
         st().cv.fetch_fail += 1;
         if st().cv.fetch_fail >= 3 {
-            let usb_on = usb_online() != Some(false);
-            if st().cv.failsafe_latched && usb_on {
+            let wired_on = wired_online() != Some(false);
+            if st().cv.failsafe_latched && wired_on {
                 logmsg("cvchg: 遥测连续 3 次失败（FAILSAFE 锁存保留 CHG_DISABLE）");
+                let _ = vot_force("CHG_DISABLE", 1);
                 release_session(ReleaseMode::KeepChgDisable);
             } else {
                 logmsg("cvchg: 遥测连续 3 次失败，安全释放全部强控");
                 release_session(ReleaseMode::Full);
             }
+            st().cv.proto_synced = false;
             st().cv.fetch_fail = 0;
         }
         update_phase_label();
@@ -2236,15 +2380,27 @@ pub fn cvchg_tick(now_inst: Instant) {
     st().cv.last_sample = s.clone();
 
     if st().cv.write_fail {
-        let usb_on = usb_online() != Some(false);
-        if st().cv.failsafe_latched && usb_on {
+        let wired_on = wired_online() != Some(false);
+        if st().cv.failsafe_latched && wired_on {
+            let ok = vot_force("CHG_DISABLE", 1);
             release_session(ReleaseMode::KeepChgDisable);
+            if !ok {
+                st().cv.write_fail = true;
+                logmsg("cvchg: FAILSAFE 补写 CHG_DISABLE=1 仍失败，300ms 后急速重试");
+                update_phase_label();
+                st().cv.next_due = Some(now_inst + Duration::from_millis(300));
+                return;
+            }
+            update_phase_label();
+            st().cv.next_due = Some(now_inst + Duration::from_secs(1));
+            return;
         } else {
             release_session(ReleaseMode::Full);
+            st().cv.proto_synced = false;
+            update_phase_label();
+            st().cv.next_due = Some(now_inst + Duration::from_secs(3));
+            return;
         }
-        update_phase_label();
-        st().cv.next_due = Some(now_inst + Duration::from_secs(3));
-        return;
     }
 
     // 首次接入同步协议开关（非高温锁存期）
@@ -2291,26 +2447,38 @@ pub fn cvchg_tick(now_inst: Instant) {
 
     // 1. 协议掉线 / 拔线处理
     if !s.online {
-        if usb_online() == Some(false) {
-            if has_any_active_artifact() {
-                logmsg("cvchg: 检测到拔线，释放全部强控与钩子");
-                release_session(ReleaseMode::Full);
-                reset_plug_session();
-            }
-            st().cv.phase = "unplugged".into();
-            st().cv.next_due = None;
+        if wired_online() == Some(false) {
+            handle_unplug();
             return;
         }
         if st().cv.failsafe_latched {
             sync_kernel_hooks(&s, &eff);
+            if s.vbat_mv > 0 && s.vbat_mv < FAILSAFE_RECOVER_MV {
+                if vot_clear("CHG_DISABLE") {
+                    logmsg(&format!("cvchg: 离线态 FAILSAFE 解除 vbat={}mV < {}mV", s.vbat_mv, FAILSAFE_RECOVER_MV));
+                    st().cv.failsafe_latched = false;
+                    st().cv.failsafe_hits = 0;
+                    st().cv.failsafe_since_ms = 0;
+                    st().cv.failsafe_last_hit_ms = 0;
+                    release_session(ReleaseMode::Full);
+                    if !st().cv.high_temp_hold {
+                        apply_protocol_switches();
+                    }
+                    st().cv.pid_last_ms = now;
+                } else {
+                    st().cv.write_fail = true;
+                }
+                update_phase_label();
+                st().cv.next_due = Some(now_inst + Duration::from_secs(2));
+                return;
+            }
             let _ = vot_force("CHG_DISABLE", 1);
             update_phase_label();
             st().cv.next_due = Some(now_inst + Duration::from_secs(1));
             return;
         }
-        let (plc_on, plc_code) = plc_bypass_active();
+        let (plc_on, _plc_code) = plc_bypass_active();
         if plc_on {
-            st().cv.plc_status = plc_code;
             st().cv.plc_clear_hits = 0;
             st().cv.plc_timeout_hits = 0;
             if !st().cv.plc_hold || st().cv.engaged {
@@ -2329,6 +2497,7 @@ pub fn cvchg_tick(now_inst: Instant) {
         }
         if st().cv.engaged && st().cv.tr_phase == TimerResetPhase::Idle {
             release_session(ReleaseMode::Full);
+            st().cv.proto_synced = false;
             logmsg(&format!("cvchg: PROTO_LOST type={} vbat={}mV -> 等待重协商", s.chgtype, s.vbat_mv));
         } else {
             sync_kernel_hooks(&s, &eff);
@@ -2428,14 +2597,8 @@ pub fn cvchg_tick(now_inst: Instant) {
             ));
         }
         if st().cv.failsafe_hits >= FAILSAFE_HOLD_TICKS && !st().cv.failsafe_latched {
-            st().cv.failsafe_latched = true;
-            crate::chglog::note_event("FAILSAFE");
-            // 锁存过压保护时立即释放 UFCS_CURR/PPS_CURR/FV_MAX/COOL_DOWN 与全部钩子，仅保留 CHG_DISABLE=1
-            release_session(ReleaseMode::KeepChgDisable);
-            if !vot_force("CHG_DISABLE", 1) {
-                st().cv.write_fail = true;
-            }
-            logmsg("cvchg: FAILSAFE 锁存 -> 释放全部电流/电压强控并置 CHG_DISABLE=1，直至电芯回落 <4200mV");
+            // 先置 CHG_DISABLE=1 再释放其余强控与内核钩子，避免裸奔窗口
+            latch_failsafe("cvchg: FAILSAFE 锁存 -> 先置 CHG_DISABLE=1 再释放全部电流/电压强控与钩子，直至电芯回落 <4200mV");
         }
         update_phase_label();
         st().cv.next_due = Some(now_inst + Duration::from_millis(500));
@@ -2489,7 +2652,6 @@ pub fn cvchg_tick(now_inst: Instant) {
 
     // 3. 系统旁路充电（ColorOS PLC）让渡
     let (plc_on, plc_code) = plc_bypass_active();
-    st().cv.plc_status = plc_code.clone();
     if plc_on {
         st().cv.plc_clear_hits = 0;
         st().cv.plc_timeout_hits = 0;
@@ -2559,14 +2721,14 @@ pub fn cvchg_tick(now_inst: Instant) {
     if st().cv.engaged && st().cv.renegotiate_until_ms != 0 {
         if now >= st().cv.renegotiate_until_ms || s.chgtype == 14 {
             st().cv.renegotiate_until_ms = 0;
-        } else if !((s.chgtype == 8 || s.chgtype == 15) && st().cv.cap_valid) {
+        } else if !((s.chgtype == 8 || s.chgtype == 15) && st().cv.cap_valid && v_high_ok(&s)) {
             update_phase_label();
             st().cv.next_due = Some(now_inst + Duration::from_secs(1));
             return;
         }
     }
 
-    // 协议切换时清旧协议电流票
+    // 协议切换时清旧协议电流票并重置热切换 PID/峰值状态
     if st().cv.last_chgtype == 0 {
         st().cv.last_chgtype = s.chgtype;
     } else if s.chgtype != st().cv.last_chgtype {
@@ -2586,6 +2748,12 @@ pub fn cvchg_tick(now_inst: Instant) {
         if st().cv.engaged {
             st().cv.active_proto = s.chgtype;
             if (s.chgtype == 8 || s.chgtype == 15) && st().cv.cap_valid {
+                st().cv.pid_integral = 0;
+                st().cv.pid_last_error = eff.setpoint - s.vbat_mv;
+                st().cv.adapter_peak_ibat = 0;
+                st().cv.tr_peak_ready_ms = now + 45_000;
+                st().cv.ith_cur = st().cv.ith_cur.min(st().cv.cap_current);
+                st().cv.ceiling = st().cv.ceiling.min(st().cv.cap_current);
                 st().cv.target_current = st().cv.target_current.min(st().cv.cap_current);
                 let tgt = st().cv.target_current;
                 let _ = write_current(tgt, s.chgtype, true);
@@ -2629,6 +2797,9 @@ pub fn cvchg_tick(now_inst: Instant) {
                 st().cv.fallback_since_ms = now;
                 st().cv.fallback_cool_hits = 0;
             }
+        } else if is_fallback_slow && st().cv.session_fast_proto == 15 && st().cv.fallback_since_ms == 0 {
+            st().cv.fallback_since_ms = now;
+            st().cv.fallback_cool_hits = 0;
         }
         // 若本次插线会话原本运行 UFCS，因中途异常或 45℃ 准入限制退档到 QC2/QC3/PD/DCP，
         // 当电池降温至 <=42.0℃ 且电芯电压留有足够安全裕量（< setpoint-50mV）时，自动发起一次受控重握手恢复 UFCS（最多 2 次）
@@ -2678,6 +2849,25 @@ pub fn cvchg_tick(now_inst: Instant) {
 
     // 8. 首次接管（ENGAGE）
     if !st().cv.engaged {
+        // 接管前过压刚性护栏：绝不允许在电芯已达 failsafe/instant_fs 过压态时写 COOL_DOWN=0 / FV_MAX 接管
+        if s.vbat_mv >= eff.instant_fs {
+            latch_failsafe(&format!(
+                "cvchg: 接管前电芯瞬时过压 ({}mV >= {}mV) -> 直接锁存 FAILSAFE (CHG_DISABLE=1)",
+                s.vbat_mv, eff.instant_fs
+            ));
+            update_phase_label();
+            st().cv.next_due = Some(now_inst + Duration::from_millis(500));
+            return;
+        }
+        if s.vbat_mv >= eff.failsafe {
+            logmsg(&format!(
+                "cvchg: 接管前电芯高压 ({}mV >= {}mV)，拒绝接管等待电压回落",
+                s.vbat_mv, eff.failsafe
+            ));
+            update_phase_label();
+            st().cv.next_due = Some(now_inst + Duration::from_secs(1));
+            return;
+        }
         if !v_high_ok(&s) {
             update_phase_label();
             st().cv.next_due = Some(now_inst + Duration::from_secs(2));
@@ -2724,10 +2914,10 @@ pub fn cvchg_tick(now_inst: Instant) {
         st().cv.saw_high_v = true;
         st().cv.freeze_raise = false;
         st().cv.drop_lo_since_ms = 0;
-        st().cv.ladder_dead = false;
+        check_ladder_health();
         st().cv.adapter_peak_ibat = 0;
         st().cv.tr_peak_ready_ms = now + 45_000;
-        st().cv.tr_eval_due_ms = 0;
+        // 保留 fallback_to_ufcs 触发重握手后挂起的 45s 收益评估定时，避免丢失无效重握手计数
         st().cv.throttle_hits = 0;
         st().cv.last_timer_reset_ms = now;
         st().cv.gauge_engage_ms = now;
@@ -3182,7 +3372,7 @@ pub fn doctor_lines() -> String {
         if plc_code.is_empty() { "-" } else { plc_code.as_str() }
     ));
     if kmod {
-        for p in ["puc_stat", "full_stat", "warm_stat", "pdo_stat"] {
+        for p in ["puc_stat", "full_stat", "warm_stat", "pdo_stat", "ctl_stat"] {
             if let Some(v) = rdline(&format!("{}/{}", kdir, p)) {
                 o.push_str(&format!("  {}={}\n", p, v));
             }

@@ -298,6 +298,8 @@ pub struct AdpfState {
     pub scan_last_ms: u64,
     pub sample_last_ms: u64,
     pub thermal_last_ms: u64,
+    pub worker_apply_ms: u64,
+    pub worker_apply_wmax: u32,
     pub thermal_probed: bool,
     pub shell_zones: Vec<String>,
     pub cpu_zones: Vec<String>,
@@ -346,12 +348,6 @@ fn now_ms(now: Instant) -> u64 {
 
 fn is_real_proc() -> bool {
     st().p.proc_ == "/proc"
-}
-
-fn adpf_boot_id() -> String {
-    rdline(&format!("{}/sys/kernel/random/boot_id", st().p.proc_))
-        .or_else(|| rdline("/proc/sys/kernel/random/boot_id"))
-        .unwrap_or_default()
 }
 
 fn adpf_journal_path() -> String {
@@ -496,27 +492,31 @@ fn persist_adpf_journal() {
     if !st().adpf.journal_dirty {
         return;
     }
-    st().adpf.journal_dirty = false;
     let p = adpf_journal_path();
     if st().adpf.touched.is_empty() {
         let _ = fs::remove_file(&p);
+        st().adpf.journal_dirty = false;
         return;
     }
-    let mut s = format!("{} boot={}\n", ADPF_JOURNAL_HEADER, adpf_boot_id());
+    let bid = boot_id();
+    let mut s = format!("{} boot={}\n", ADPF_JOURNAL_HEADER, bid);
     for (&tid, rec) in st().adpf.touched.iter() {
         let mn = rec.owned_min.map(|v| v as i64).unwrap_or(-1);
         let mx = rec.owned_max.map(|v| v as i64).unwrap_or(-1);
         s.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", rec.pid, tid, rec.starttime, mn, mx));
     }
-    let _ = write_atomic(&p, s.as_bytes(), false);
+    if write_atomic(&p, s.as_bytes(), false) {
+        st().adpf.journal_dirty = false;
+    }
 }
 
-/// 启动 / 崩溃 / 卸载时回放上次遗留的 per-task uclamp（严格校验 boot_id 与 starttime）
+/// 启动 / 崩溃 / 卸载时回放上次遗留的 per-task uclamp（严格校验 boot_id 非空且一致与 starttime）
 pub fn replay_leftover_journal() -> usize {
     let p = adpf_journal_path();
     let Ok(text) = fs::read_to_string(&p) else { return 0 };
+    let cur_boot = boot_id();
     let header_boot = text.lines().next().and_then(|l| l.split("boot=").nth(1)).unwrap_or("").trim().to_string();
-    if header_boot != adpf_boot_id() {
+    if cur_boot.is_empty() || header_boot != cur_boot {
         let _ = fs::remove_file(&p);
         logmsg("adpf: 丢弃上一次开机遗留的线程 uclamp 日志");
         return 0;
@@ -689,7 +689,7 @@ fn apply_critical_min(pid: i64, tid: i32, starttime: u64, want_min: u32) {
         drop_dead_tid(tid);
         return;
     }
-    let (cur_min, _cur_max, pol) = match get_task_attr(pid, tid) {
+    let (cur_min, cur_max, pol) = match get_task_attr(pid, tid) {
         Ok(v) => v,
         Err(e) => {
             if e == ESRCH {
@@ -702,7 +702,8 @@ fn apply_critical_min(pid: i64, tid: i32, starttime: u64, want_min: u32) {
         return;
     }
     let prev_owned = st().adpf.touched.get(&tid).and_then(|r| r.owned_min);
-    let want = want_min.min(1024);
+    // 严格约束 want <= cur_max，避免在内核 uclamp_validate() 中触发 -EINVAL
+    let want = want_min.min(cur_max).min(1024);
 
     if want == 0 {
         let Some(prev) = prev_owned else { return };
@@ -723,19 +724,19 @@ fn apply_critical_min(pid: i64, tid: i32, starttime: u64, want_min: u32) {
         return;
     }
 
-    // want > 0
-    if cur_min >= want {
-        if prev_owned.map(|p| cur_min > p).unwrap_or(true) {
-            st().adpf.native_preserved += 1;
-            if prev_owned.is_some() {
-                clear_owned_axis(tid, true);
-            }
-        }
-        // 已满足或外部更高：零冗余写入，杜绝 TOCTOU 锁高
+    // want > 0：
+    // - cur_min == want：已满足，零冗余 syscall；
+    // - cur_min > want 且非我方上次所写（prev_owned != Some(cur_min)）：原生 PowerHAL 抬得更高，放手保留；
+    // - cur_min > want 且确属我方上次所写（prev_owned == Some(cur_min)）：必须向下回调至 want，
+    //   确保 PID 降档、瞬态 boost 到期与热裕量降顶真实生效（杜绝单向锁高棘轮）！
+    if cur_min == want {
         return;
     }
-    // 需调整：若之前已写入过其他值且当前值仍归我方（或 cur_min < want 需抬升），才调用 syscall
-    if prev_owned == Some(want) && cur_min == want {
+    if cur_min > want && prev_owned != Some(cur_min) {
+        st().adpf.native_preserved += 1;
+        if prev_owned.is_some() {
+            clear_owned_axis(tid, true);
+        }
         return;
     }
     match apply_clamp_op(pid, tid, ClampOp::SetMin(want)) {
@@ -791,9 +792,12 @@ fn apply_worker_max(pid: i64, tid: i32, starttime: u64, want_max: u32) {
         return;
     }
 
-    // want < 1024：若外部已经压得更低（且不是我们之前设的更低值），绝不反向放宽！
+    // want < 1024：若外部已经压得更低（且不是我们之前设的更低值），绝不反向放宽，并清除陈旧 owned_max
     if cur_max < want {
         if prev_owned != Some(cur_max) {
+            if prev_owned.is_some() {
+                clear_owned_axis(tid, false);
+            }
             return;
         }
     } else if cur_max == want {
@@ -902,11 +906,13 @@ fn probe_thermal_zones() {
     let Ok(rd) = fs::read_dir(&root) else { return };
     let mut shells = Vec::new();
     let mut cpus = Vec::new();
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if !name.starts_with("thermal_zone") {
-            continue;
-        }
+    let mut names: Vec<String> = rd
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with("thermal_zone"))
+        .collect();
+    names.sort_by_key(|n| n.trim_start_matches("thermal_zone").parse::<u32>().unwrap_or(999));
+    for name in names {
         let dir = format!("{}/{}", root, name);
         let Some(ty) = rdline(&format!("{}/type", dir)) else { continue };
         let temp_p = format!("{}/temp", dir);
@@ -918,7 +924,7 @@ fn probe_thermal_zones() {
             shells.push(temp_p);
         } else if (low.starts_with("cpu-0-") || low.starts_with("cpu-1-") || low.starts_with("cpu_"))
             && !low.contains("trip")
-            && cpus.len() < 8
+            && cpus.len() < 24
         {
             cpus.push(temp_p);
         }
@@ -938,8 +944,18 @@ fn update_thermal_headroom(now: u64, gap_ms: u64) -> i32 {
     st().adpf.thermal_last_ms = now;
     probe_thermal_zones();
 
+    // 当 cvchg 开启 shell_back 壳温注入时跳过该节点，防止假壳温致盲 ADPF 热裕量外环
+    let skip_shell_back = st().cv.shell_inject_on && !st().cv.shell_back_tz.is_empty();
+    let shell_back_temp = if skip_shell_back {
+        format!("{}/temp", st().cv.shell_back_tz)
+    } else {
+        String::new()
+    };
     let mut max_skin = 0i64;
     for p in st().adpf.shell_zones.clone() {
+        if skip_shell_back && p == shell_back_temp {
+            continue;
+        }
         let v = rdnum(&p);
         let mc = if (10..=120).contains(&v) { v * 1000 } else { v };
         if (15_000..=80_000).contains(&mc) && mc > max_skin {
@@ -997,7 +1013,7 @@ fn update_thermal_headroom(now: u64, gap_ms: u64) -> i32 {
 
 // ------------------------------------------------------------ 线程角色识别 ----
 fn is_exempt_comm(comm: &str) -> bool {
-    const EXEMPT: [&str; 10] = [
+    const EXEMPT: [&str; 12] = [
         "Audio",
         "AAudio",
         "oboe",
@@ -1008,11 +1024,16 @@ fn is_exempt_comm(comm: &str) -> bool {
         "ExoPlayer",
         "CodecLooper",
         "Binder",
+        "RenderWorker",
+        "CompositorTile",
     ];
-    EXEMPT.iter().any(|k| comm.starts_with(k) || comm.contains(k))
+    EXEMPT.iter().any(|k| comm.contains(k))
 }
 
 fn is_critical_comm(comm: &str) -> bool {
+    if is_exempt_comm(comm) {
+        return false;
+    }
     const CRIT: [&str; 21] = [
         "RenderThread",
         "hwuiTask",
@@ -1036,15 +1057,15 @@ fn is_critical_comm(comm: &str) -> bool {
         "ThreadedRender",
         "mali-cmar",
     ];
-    CRIT.iter().any(|k| comm.starts_with(k) || comm.contains(k))
+    CRIT.iter().any(|k| comm.contains(k))
 }
 
-/// 仅压缩纯后台/吞吐型非关键子线程；显式豁免音频（含 AudioWorker/FMOD/Wwise）、解码与 Binder 同步 IPC！
+/// 仅压缩纯后台/吞吐型非关键子线程；显式豁免音频、解码、渲染工作线程与 Binder 同步 IPC！
 fn is_worker_comm(comm: &str) -> bool {
     if is_exempt_comm(comm) {
         return false;
     }
-    const WORK: [&str; 21] = [
+    const WORK: [&str; 20] = [
         "AsyncTask",
         "OkHttp",
         "HeapTaskDaemon",
@@ -1058,7 +1079,6 @@ fn is_worker_comm(comm: &str) -> bool {
         "RxCached",
         "BgThread",
         "IOThread",
-        "Worker",
         "Cronet",
         "BackgroundWorke",
         "AsyncLoading",
@@ -1067,7 +1087,7 @@ fn is_worker_comm(comm: &str) -> bool {
         "HTTPThread",
         "HttpManager",
     ];
-    WORK.iter().any(|k| comm.starts_with(k) || comm.contains(k))
+    WORK.iter().any(|k| comm.contains(k))
 }
 
 fn verify_surfaceflinger_pid(pid: i64) -> bool {
@@ -1130,16 +1150,16 @@ fn scan_threads(fg_pid: i64, now: u64, force: bool, scan_gap_ms: u64) {
     let own = unsafe { getpid() } as i64;
 
     if fg_pid > 1 && fg_pid != own {
+        // 先显式收录前台主线程（tid == fg_pid），防止 >512 线程重度应用因目录无序遍历丢掉主线程
+        let main_tid = fg_pid as i32;
+        if let Some(st_t) = read_task_starttime(fg_pid, main_tid) {
+            crits.push((fg_pid, main_tid, st_t));
+        }
         let tdir = format!("{}/{}/task", st().p.proc_, fg_pid);
         if let Ok(rd) = fs::read_dir(&tdir) {
             for e in rd.flatten().take(512) {
                 let Ok(tid) = e.file_name().to_string_lossy().parse::<i32>() else { continue };
-                if tid as i64 == fg_pid {
-                    if crits.len() < 12 {
-                        if let Some(st_t) = read_task_starttime(fg_pid, tid) {
-                            crits.push((fg_pid, tid, st_t));
-                        }
-                    }
+                if tid == main_tid {
                     continue;
                 }
                 let comm = rdline(&format!("{}/{}/comm", tdir, tid)).unwrap_or_default();
@@ -1239,8 +1259,8 @@ fn sample_critical_pressure(now: u64, target_us: i64) -> (bool, i64, i64, i32) {
         let dt_ns = dt_ms * 1_000_000;
         let busy_ratio = d_exec as f64 / dt_ns as f64;
 
-        // 严格静态活跃过滤：至少运行 >=2ms 或窗口占用 >=8%，彻底过滤光标闪烁/时钟刷新引发的 C-state 假延迟
-        if d_exec < 2_000_000 && busy_ratio < 0.08 {
+        // 严格静态活跃过滤：同时要求累计运行 >=2ms 且窗口占用 >=2%，避免 1s 空闲窗口 2ms 微唤醒引发假卡顿
+        if d_exec < 2_000_000 || busy_ratio < 0.02 {
             continue;
         }
         any_active = true;
@@ -1381,7 +1401,7 @@ fn aggregate_worker(now: u64) -> u32 {
     if v.is_live(now) { v.uclamp_max.min(1024) } else { UCLAMP_MAX_DEFAULT }
 }
 
-fn apply_votes(now: u64) {
+fn apply_votes(now: u64, force_workers: bool) {
     let cmin = aggregate_critical(now);
     let wmax = aggregate_worker(now);
     st().adpf.eff_uclamp_min = cmin;
@@ -1391,9 +1411,23 @@ fn apply_votes(now: u64) {
     for (pid, tid, st_t) in crits {
         apply_critical_min(pid, tid, st_t, cmin);
     }
+    // 消除 100ms 轮询/触控下对 24 个未变动 worker 线程的冗余 /proc + sched_getattr 开销：
+    // 仅在强制刷新、wmax 变动、存在未纳管新 worker 或距上次刷新 >= 2s 时执行 worker 写入。
     let workers = st().adpf.worker_tids.clone();
-    for (pid, tid, st_t) in workers {
-        apply_worker_max(pid, tid, st_t, wmax);
+    let has_unowned = workers
+        .iter()
+        .any(|&(_, tid, _)| st().adpf.touched.get(&tid).and_then(|r| r.owned_max) != Some(wmax));
+    let need_workers = force_workers
+        || wmax != st().adpf.worker_apply_wmax
+        || has_unowned
+        || st().adpf.worker_apply_ms == 0
+        || now.saturating_sub(st().adpf.worker_apply_ms) >= 2000;
+    if need_workers {
+        for (pid, tid, st_t) in workers {
+            apply_worker_max(pid, tid, st_t, wmax);
+        }
+        st().adpf.worker_apply_ms = now;
+        st().adpf.worker_apply_wmax = wmax;
     }
     persist_adpf_journal();
 }
@@ -1440,7 +1474,7 @@ pub fn on_touch(now_inst: Instant) {
     vote_set(VoteSlot::CpuLoadUp, boost, UCLAMP_MAX_DEFAULT, now, 260);
     let pid = fg::top_pid();
     scan_threads(pid, now, false, 2000);
-    apply_votes(now);
+    apply_votes(now, false);
     let soon = now_inst + Duration::from_millis(prof.sample_fast_ms);
     st().adpf.next_due = Some(st().adpf.next_due.map(|d| d.min(soon)).unwrap_or(soon));
 }
@@ -1455,7 +1489,11 @@ pub fn on_app_switch(now_inst: Instant, pid: i64, allow_launch_boost: bool) {
     st().adpf.pid_prev_err = 0;
     st().adpf.pid_uclamp_min = prof.uclamp_min_low;
     st().adpf.votes[VoteSlot::CpuPid as usize].active = false;
-    scan_threads(pid, now, true, 0);
+    // 若同拍 apply_profile 刚扫过同一 PID（<50ms），避免重复遍历 /proc/<pid>/task
+    let just_scanned_same = pid == st().adpf.fg_pid && st().adpf.scan_last_ms > 0 && now.saturating_sub(st().adpf.scan_last_ms) < 50;
+    if !just_scanned_same {
+        scan_threads(pid, now, true, 0);
+    }
     if allow_launch_boost && prof.uclamp_min_load_reset > 0 && pid > 1 {
         let hr = update_thermal_headroom(now, 2000);
         let boost = (prof.uclamp_min_load_reset * (65 + 35 * hr as u32 / 100) / 100).min(1024);
@@ -1464,7 +1502,7 @@ pub fn on_app_switch(now_inst: Instant, pid: i64, allow_launch_boost: bool) {
         st().adpf.votes[VoteSlot::CpuLoadReset as usize].active = false;
     }
     let prev_lift = needs_cap_lift();
-    apply_votes(now);
+    apply_votes(now, !just_scanned_same);
     if needs_cap_lift() != prev_lift {
         crate::policy::update_caps(now_inst);
     }
@@ -1527,7 +1565,7 @@ pub fn tick(now_inst: Instant) {
     }
 
     let prev_lift = needs_cap_lift();
-    apply_votes(now);
+    apply_votes(now, false);
     if needs_cap_lift() != prev_lift {
         crate::policy::update_caps(now_inst);
     }
@@ -1568,6 +1606,13 @@ pub fn restore_all() {
     a.active = false;
     a.mode_tag = "off".into();
     a.fg_pid = 0;
+    a.sf_pid = 0;
+    a.sf_checked_ms = 0;
+    a.scan_last_ms = 0;
+    a.sample_last_ms = 0;
+    a.thermal_last_ms = 0;
+    a.worker_apply_ms = 0;
+    a.worker_apply_wmax = UCLAMP_MAX_DEFAULT;
     a.crit_tids.clear();
     a.worker_tids.clear();
     a.stats.clear();
@@ -1586,8 +1631,9 @@ pub fn restore_all() {
 
 // ------------------------------------------------------------ 状态与诊断输出 ----
 pub fn status_lines() -> String {
-    let a = &st().adpf;
-    let c = &st().c;
+    let s = &*st();
+    let a = &s.adpf;
+    let c = &s.c;
     format!(
         "cfg_adpf_enable={}\nadpf_active={}\nadpf_mode={}\nadpf_uclamp_min={}\nadpf_worker_max={}\nadpf_jank={}\nadpf_headroom={}\nadpf_crit_tids={}\nadpf_work_tids={}\nadpf_delay_us={}\nadpf_busy_pct={}\nadpf_syscalls={}\n",
         c.adpf_enable,
@@ -1606,14 +1652,16 @@ pub fn status_lines() -> String {
 }
 
 pub fn doctor_lines() -> String {
-    let a = &st().adpf;
+    let target_us = target_duration_us();
     let schedstat = rdline(&format!("{}/sys/kernel/sched_schedstats", st().p.proc_)).unwrap_or_else(|| "-".into());
+    let s = &*st();
+    let a = &s.adpf;
     format!(
         "adpf enable={} active={} mode={} target_us={} schedstats={} headroom={}% skin={:.1}℃ cpu={:.1}℃\n  uclamp_min={} worker_max={} jank={} delay={}us busy={}% crit={} work={} touched={} syscalls={}/{} native_keep={}\n",
-        st().c.adpf_enable,
+        s.c.adpf_enable,
         a.active as i32,
         if a.mode_tag.is_empty() { "off" } else { a.mode_tag.as_str() },
-        target_duration_us(),
+        target_us,
         schedstat,
         if a.headroom_pct == 0 && !a.active { 100 } else { a.headroom_pct },
         a.skin_temp_mc as f64 / 1000.0,

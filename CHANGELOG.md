@@ -2,6 +2,28 @@
 
 版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，ADPF 主调度设计见 [ADPF_v3.md](docs/ADPF_v3.md)，v2 重构依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)。
 
+## v3.2.0 · 2026-12-17
+
+面向全项目完成 4 路并行深度审计与架构加固，覆盖内核模块安全边界、两线程零阻塞解耦、ADPF 与快充高危缺陷修复、WebUI 竞态消除与冗余清理：
+
+- **内核模块 `cvchg.ko` 安全边界与按需注册重构**（[`kmod/cvchg.c`](kmod/cvchg.c)、[`tools/verify_ko.py`](tools/verify_ko.py)）：
+  - **全量容错访存**：全部跨模块内存读取统一经 `copy_from_kernel_nofault()` 执行，彻底杜绝驱动热卸载或地址偏移异常时的内核 Oops；
+  - **进程保活看门狗 `/dev/cvchg_ctl`**：新增 `miscdevice` 看门狗，守护进程加载模块后持有 fd，若守护被 `SIGKILL` / OOM 强杀，内核 `.release()` 回调原子归零全部 4 处钩子并还原改写内存；
+  - **Hook B (`full_hook`) 按需动态注册**：仅当 `full_hook=1` 时才 `register_kprobe(&vote_kp)`，默认关闭态零热路径 `BRK` 陷阱开销；
+  - **内核原语与 6 道离线门禁**：改用标准 `DEFINE_SPINLOCK`/`DEFINE_MUTEX` 与 `atomic_t cvchg_exiting`，移除 7 个未用 sysfs 调试参数与死符号；`verify_ko.py` 扩展至 6 道门禁（新增 Dynamic SCS `.init.eh_frame` + `.rela.init.eh_frame` 与 `cvchg_ctl_fops` 严格 kCFI 哈希 `0x9829071d` 校验）。
+- **守护进程两线程解耦与核心调度高危修复**（[`rust/net.rs`](rust/net.rs)、[`rust/icon.rs`](rust/icon.rs)、[`rust/adpf.rs`](rust/adpf.rs)、[`rust/main.rs`](rust/main.rs)）：
+  - **两线程解耦架构**：将 HTTP/UNIX 控制面拆入独立 `feather-srv` 监听线程与有界工作池（`MAX_WORKERS=8`），以不可变 `ServerCtx` + `mpsc::SyncSender` + `wake_pipe` 与主循环通信，静态文件、`/rules`、`/log`、`/icon`、`pm list` 与 Slowloris 慢连接不再阻塞核心调度/快充控制环；
+  - **图标提取重构**：[`rust/icon.rs`](rust/icon.rs) 改用 `OnceLock<Mutex<IconCache>>` + 有界后台线程（`MAX_EXTRACT_WORKERS=2`），根治 `fork()` 缓存丢失、fd 泄漏与孤儿进程；
+  - **修复 ADPF `apply_critical_min()` 单向棘轮锁高（P0-D1）**：当 `cur_min > want` 且内核现值确由本模块写入（`prev_owned == Some(cur_min)`）时主动下调至 `want`（封顶 `cur_max`），彻底根治 `game-adpf` / 高频刷新下 boost 到期后 `uclamp.min` 永久锁死在峰值；同时扩充 `cpu_zones` 上限至 24（完整纳入一加 15 4 颗大核温区）、修复 `shell_back` 壳温注入互踩、收紧空闲判定并豁免 `RenderWorker`/`CompositorTile`；
+  - **系统可靠性加固**：修复 AArch64 `O_NOFOLLOW=0x8000`、跨处 Rust 2024 `st()` 重叠可变借用、子进程 `oom_score_adj=0` 复位、`CLOCK_BOOTTIME` 单调时钟、`POLLERR/POLLHUP/POLLNVAL` 监听恢复、`.daemon.lock` Fail-Closed、`props.rs`/`journal.rs` 失败项保留与 `fg.rs` 双开多用户 `u999` 识别。
+- **快充闭环安全补强与按需加载**（[`rust/cvchg.rs`](rust/cvchg.rs)、[`rust/charge.rs`](rust/charge.rs)、[`rust/chglog.rs`](rust/chglog.rs)）：
+  - **P0 过压与脉冲安全修复**：`FAILSAFE` 锁存严格先置 `CHG_DISABLE=1` 再释放其余强控，且 `write_fail` 下 300ms 急速重试；`ENGAGE` 前新增过压刚性护栏（`>=failsafe` 拒接、`>=instant_fs` 直接锁存）；`TIMER_RESET` 2s 脉冲期持 `feathertune_tr` wakelock 且 `mmi_restore()` 失败持续 500ms 重试；修复离线态 `failsafe_latched` 回落 `<4200mV` 解锁与 `vot_clear` 失败禁清 `force_val=0`；
+  - **按需延迟加载与体验优化**：`cvchg.ko` 仅在 `enable=1 && cvchg_enable=1 && cvchg_kmod_enable=1` 时按需加载（关闭态零内核常驻），插线期关闭仅清钩子延后拔线再 `rmmod`；新增 `wired_online()` 区分有线拔线与无线充切换；修复 `high_temp_hold` 拔线循环、PPS `FV_MAX` 越界与 `chglog` 保护事件即时落盘。
+- **WebUI、脚本、打包与仓库清理**（[`module/webroot/`](module/webroot/)、[`module/service.sh`](module/service.sh)、[`build.py`](build.py)）：
+  - 修复 `#appSheet` 静默覆盖自定义应用规则（新增 `/apprule` 端点回填真实参数与显式「取消/保存」分离）、`exec` 下 `loadRules()` 调错 `doctor`、`.cloud-bolt` 白底白字不可见、滑条拖拽/轮询竞态与画布指针捕获卡死；
+  - 修复 `service.sh restart` 锁释放竞态（等待 `.supervisor.lock`/`.daemon.lock` 空闲）、强化 `customize.sh` 逐键无损迁移、`action.sh` 就绪校验与 `uninstall.sh` 白名单前缀清理；
+  - 移除遗留死脚本 `module/bin/featherd-daemon.sh`、迁移并零 fork 重写 `tools/sample.sh`、清理 10 份 v1.x 过时文档与 11 张旧版截图（`shots/`），并在 `build.py` 补齐 6 处跨文件版本同步强校验。
+
 ## v3.1.4 · 2026-12-16
 
 基于一加 15 ColorOS 17 实机快充日志、充电曲线与 `oplus_chg_v2.ko` 反汇编，彻底修复 UFCS 快充期 **每 ~156 秒误触 `TIMER_RESET` 导致锁屏亮屏弹快充动画、`0.0W` V 字掉功率、以及 45℃ 误断重握手撞上内核 `oplus_spec,ufcs_high_temp` 准入墙跌至 18W QC2 永不恢复** 的连锁问题，并引入 **温度 × 电压耦合动态恒压保护**：
@@ -244,7 +266,7 @@
 
 ## 历史版本摘要
 
-以下按旧版项目记录整理，不表示本轮重新进行过相应真机实验。完整旧说明保留于[v1.5.0 文档存档](docs/HISTORY_1.5.0.md)。
+以下按旧版项目记录整理，不表示本轮重新进行过相应真机实验（过时 v1.x 文档已于 v3.2.0 清理）。
 
 ### v1.5.0
 
@@ -257,7 +279,7 @@
 - 修复安装包 CRLF、可执行权限和部分管理器安装问题。
 - 改善图标读取、原生应用名与图标接口、缓存和回退处理。
 - 补充双电芯功率显示、充电诊断、WALT/触控 boost 探测及 daemon 亲和性配置。
-- 详细记录：[v1.4.1 修复](docs/FIXES_1.4.1.md)、[v1.4.2 修复](docs/FIXES_1.4.2.md)、[兼容演进](docs/COMPAT.md)。
+- 注：上述为 v1.4.x 早期演进摘要（对应遗留脚本与旧文档已于 v3.2.0 归档清理）。
 
 ### v1.2.x–v1.3.x
 

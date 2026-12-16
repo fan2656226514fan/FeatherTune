@@ -10,7 +10,6 @@ use std::ffi::CString;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::io::AsRawFd;
 
 use crate::state::st;
 
@@ -28,19 +27,30 @@ extern "C" {
     pub fn setpgid(pid: CInt, pgid: CInt) -> CInt;
     pub fn _exit(code: CInt) -> !;
     pub fn dup2(a: CInt, b: CInt) -> CInt;
+    pub fn fcntl(fd: CInt, cmd: CInt, arg: CInt) -> CInt;
+    pub fn open(path: *const std::ffi::c_char, flags: CInt, ...) -> CInt;
     pub fn chdir(p: *const u8) -> CInt;
     pub fn close(fd: CInt) -> CInt;
     pub fn read(fd: CInt, buf: *mut std::ffi::c_void, n: usize) -> isize;
+    pub fn write(fd: CInt, buf: *const std::ffi::c_void, n: usize) -> isize;
     pub fn pipe2(fds: *mut CInt, flags: CInt) -> CInt;
     pub fn execvp(file: *const std::ffi::c_char, argv: *const *const std::ffi::c_char) -> CInt;
     pub fn execv(path: *const std::ffi::c_char, argv: *const *const std::ffi::c_char) -> CInt;
     pub fn waitpid(pid: CInt, status: *mut CInt, options: CInt) -> CInt;
     pub fn signal(sig: CInt, handler: usize) -> usize;
     pub fn poll(fds: *mut PollFd, nfds: u64, timeout: CInt) -> CInt;
+    pub fn clock_gettime(clk_id: CInt, tp: *mut Timespec) -> CInt;
     pub fn umask(mask: u32) -> u32;
     pub fn geteuid() -> u32;
     pub fn inotify_init1(flags: CInt) -> CInt;
     pub fn inotify_add_watch(fd: CInt, path: *const std::ffi::c_char, mask: u32) -> CInt;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Timespec {
+    pub tv_sec: i64,
+    pub tv_nsec: i64,
 }
 
 #[repr(C)]
@@ -52,6 +62,13 @@ pub struct PollFd {
 }
 
 pub const POLLIN: i16 = 1;
+pub const POLLERR: i16 = 8;
+pub const POLLHUP: i16 = 16;
+pub const POLLNVAL: i16 = 32;
+pub const CLOCK_BOOTTIME: CInt = 7;
+pub const F_DUPFD_CLOEXEC: CInt = 1030;
+pub const O_WRONLY: CInt = 1;
+pub const EINTR: CInt = 4;
 pub const PR_SET_NAME: CInt = 15;
 pub const PR_SET_TIMERSLACK: CInt = 29;
 pub const LOCK_EX: CInt = 2;
@@ -320,8 +337,33 @@ pub fn set_affinity(tid: i64, mask: u64) -> bool {
     unsafe { sched_setaffinity(tid as CInt, set.len(), set.as_ptr()) == 0 }
 }
 
-pub fn popcount(m: u64) -> u32 {
-    m.count_ones()
+/// 统一读取内核本次启动唯一 ID（优先兼容 FEATHER_PROC_ROOT 测试路径）
+pub fn boot_id() -> String {
+    let p = format!("{}/sys/kernel/random/boot_id", st().p.proc_);
+    rdline(&p)
+        .or_else(|| rdline("/proc/sys/kernel/random/boot_id"))
+        .unwrap_or_default()
+}
+
+/// 跨深度休眠持续计时的单调毫秒时钟（CLOCK_BOOTTIME，至少返回 1 避免与 0 哨兵混淆）
+pub fn now_boottime_ms() -> u64 {
+    let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { clock_gettime(CLOCK_BOOTTIME, &mut ts) } == 0 && ts.tv_sec >= 0 {
+        let ms = (ts.tv_sec as u64).saturating_mul(1000).saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000);
+        return ms.max(1);
+    }
+    1
+}
+
+/// 申请/释放 Android 内核短期 wakelock（仅在真实 /sys 且需要跨越 2s 关键脉冲时调用）
+pub fn acquire_wakelock(name: &str) -> bool {
+    let p = format!("{}/power/wake_lock", st().p.sys);
+    exists(&p) && wrp(&p, name)
+}
+
+pub fn release_wakelock(name: &str) -> bool {
+    let p = format!("{}/power/wake_unlock", st().p.sys);
+    exists(&p) && wrp(&p, name)
 }
 
 pub fn parse_hex(s: &str) -> u64 {
@@ -332,13 +374,11 @@ pub fn parse_hex(s: &str) -> u64 {
 
 pub fn atoi_safe(s: &str, def: i32) -> i32 {
     let t = s.trim();
-    if t.is_empty() {
+    let rest = t.strip_prefix('-').or_else(|| t.strip_prefix('+')).unwrap_or(t);
+    if !rest.as_bytes().first().map(|b| b.is_ascii_digit()).unwrap_or(false) {
         return def;
     }
     let v = parse_leading_num(t);
-    if v == -1 && !t.starts_with('-') {
-        return def;
-    }
     v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
 }
 
@@ -400,6 +440,32 @@ pub fn run_argv_bytes(argv: &[&str], timeout_ms: u64, max_out: usize) -> Option<
     run_argv_impl(argv, timeout_ms, max_out, false)
 }
 
+/// 若 fd 落入 0..=2，将其挪到 >=3（带 CLOEXEC），避免 dup2(x, x) 不清除 O_CLOEXEC 导致子进程丢 stdio
+fn move_above_stdio(fd: CInt) -> CInt {
+    if !(0..3).contains(&fd) {
+        return fd;
+    }
+    let nfd = unsafe { fcntl(fd, F_DUPFD_CLOEXEC, 3) };
+    if nfd >= 3 {
+        unsafe { close(fd) };
+        nfd
+    } else {
+        fd
+    }
+}
+
+/// 在 fork 后的子进程内以 async-signal-safe 方式把 oom_score_adj 复位为 0，
+/// 防止 pm / dumpsys / unzip 继承守护进程的 -1000 不可杀权重
+pub unsafe fn child_reset_oom_adj() {
+    const PATH: &[u8] = b"/proc/self/oom_score_adj\0";
+    const ZERO: &[u8] = b"0";
+    let fd = open(PATH.as_ptr() as *const std::ffi::c_char, O_WRONLY | O_CLOEXEC, 0u32);
+    if fd >= 0 {
+        let _ = write(fd, ZERO.as_ptr() as *const std::ffi::c_void, ZERO.len());
+        close(fd);
+    }
+}
+
 fn run_argv_impl(argv: &[&str], timeout_ms: u64, max_out: usize, merge_stderr: bool) -> Option<(Vec<u8>, i32)> {
     if argv.is_empty() {
         return None;
@@ -409,15 +475,25 @@ fn run_argv_impl(argv: &[&str], timeout_ms: u64, max_out: usize, merge_stderr: b
     ptrs.push(std::ptr::null());
     // execvp 失败（PATH 被管理器裁剪）时再试 /system/bin 下的同名工具
     let fallback = CString::new(format!("/system/bin/{}", argv[0].rsplit('/').next().unwrap_or(argv[0]))).ok()?;
-    let devnull = fs::OpenOptions::new().read(true).write(true).open("/dev/null").ok()?;
-    let dn = devnull.as_raw_fd();
-    let mut fds = [0 as CInt; 2];
-    if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
+    let devnull_raw = unsafe {
+        const DN: &[u8] = b"/dev/null\0";
+        open(DN.as_ptr() as *const std::ffi::c_char, 2 /* O_RDWR */ | O_CLOEXEC, 0u32)
+    };
+    if devnull_raw < 0 {
         return None;
     }
+    let dn = move_above_stdio(devnull_raw);
+    let mut fds = [0 as CInt; 2];
+    if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
+        unsafe { close(dn) };
+        return None;
+    }
+    fds[0] = move_above_stdio(fds[0]);
+    fds[1] = move_above_stdio(fds[1]);
     let pid = unsafe { fork() };
     if pid < 0 {
         unsafe {
+            close(dn);
             close(fds[0]);
             close(fds[1]);
         }
@@ -427,9 +503,12 @@ fn run_argv_impl(argv: &[&str], timeout_ms: u64, max_out: usize, merge_stderr: b
         unsafe {
             setpgid(0, 0);
             signal(SIGPIPE, SIG_DFL);
-            // 守护进程自己钉在两个小核上；外部工具（pm/dumpsys 是 app_process）不继承这个限制
+            signal(SIGTERM, SIG_DFL);
+            signal(SIGINT, SIG_DFL);
+            // 外部工具（pm/dumpsys/unzip）不继承小核绑定与 -1000 OOM 免疫权重
             let all = [0xffu8; 128];
             sched_setaffinity(0, all.len(), all.as_ptr());
+            child_reset_oom_adj();
             dup2(dn, 0);
             dup2(fds[1], 1);
             dup2(if merge_stderr { fds[1] } else { dn }, 2);
@@ -441,6 +520,7 @@ fn run_argv_impl(argv: &[&str], timeout_ms: u64, max_out: usize, merge_stderr: b
     unsafe {
         setpgid(pid, pid); // 与子进程里的 setpgid 互为兜底，保证超时时能整组杀掉
         close(fds[1]);
+        close(dn);
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     let mut out: Vec<u8> = Vec::new();
@@ -462,7 +542,13 @@ fn run_argv_impl(argv: &[&str], timeout_ms: u64, max_out: usize, merge_stderr: b
             continue; // 下一圈判定超时
         }
         let r = unsafe { read(fds[0], buf.as_mut_ptr() as *mut std::ffi::c_void, buf.len()) };
-        if r <= 0 {
+        if r < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+                continue;
+            }
+            break;
+        }
+        if r == 0 {
             break;
         }
         out.extend_from_slice(&buf[..r as usize]);
@@ -476,20 +562,28 @@ fn run_argv_impl(argv: &[&str], timeout_ms: u64, max_out: usize, merge_stderr: b
     let mut status: CInt = 0;
     loop {
         let w = unsafe { waitpid(pid, &mut status, WNOHANG) };
-        if w == pid || w < 0 {
+        if w == pid {
+            break;
+        }
+        if w < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+                continue;
+            }
             break;
         }
         if std::time::Instant::now() >= deadline {
-            unsafe {
-                kill(-pid, SIGKILL);
-                waitpid(pid, &mut status, 0);
+            unsafe { kill(-pid, SIGKILL) };
+            loop {
+                let wr = unsafe { waitpid(pid, &mut status, 0) };
+                if wr == pid || (wr < 0 && std::io::Error::last_os_error().raw_os_error() != Some(EINTR)) {
+                    break;
+                }
             }
             killed = true;
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    drop(devnull);
     let code = if killed {
         -2
     } else if status & 0x7f != 0 {
@@ -554,8 +648,16 @@ impl Regex {
         }
         branches.push(&b[start.min(b.len())..]);
         for br in branches {
-            if let Some(seq) = parse_seq(br) {
-                re.alts.push(seq);
+            if br.is_empty() {
+                re.alts.clear();
+                return re;
+            }
+            match parse_seq(br) {
+                Some(seq) => re.alts.push(seq),
+                None => {
+                    re.alts.clear();
+                    return re;
+                }
             }
         }
         re.valid = !re.alts.is_empty();

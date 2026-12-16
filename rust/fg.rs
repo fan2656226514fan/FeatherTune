@@ -99,13 +99,24 @@ pub fn refresh() -> bool {
         return false;
     }
     st().fg.refreshed = Some(Instant::now());
-    let mut cands = Vec::new();
+    let mut cands: Vec<(i64, String, i32)> = Vec::new();
+    let fake_proc = st().p.proc_ != "/proc";
     for pid in pids {
         if let Some(pkg) = cmdline_pkg(pid) {
-            let adj = rdnum(&format!("{}/{}/oom_score_adj", st().p.proc_, pid));
-            let adj = if adj == -1 && !exists(&format!("{}/{}/oom_score_adj", st().p.proc_, pid)) { 0 } else { adj };
-            if !cands.iter().any(|(_, p, _): &(i64, String, i32)| *p == pkg) {
-                cands.push((pid, pkg, adj as i32));
+            let adj_path = format!("{}/{}/oom_score_adj", st().p.proc_, pid);
+            let adj = match rdline(&adj_path).map(|s| parse_leading_num(&s)) {
+                Some(v) => v as i32,
+                None if fake_proc => 0,
+                None => continue, // 真实 /proc 下进程刚退出：跳过，绝不误赋 adj=0
+            };
+            // 同包多进程（如缓存旧进程 + 新前台主进程）：保留 oom_score_adj 更低者（优先 adj=0）
+            if let Some(slot) = cands.iter_mut().find(|(_, p, _)| *p == pkg) {
+                if adj < slot.2 || (adj == slot.2 && pid > slot.0) {
+                    slot.0 = pid;
+                    slot.2 = adj;
+                }
+            } else {
+                cands.push((pid, pkg, adj));
             }
         }
     }
@@ -124,11 +135,20 @@ fn pick(list: &[&(i64, String, i32)]) -> Option<String> {
 }
 
 fn pkg_from_dumpsys_line(line: &str) -> Option<String> {
-    // "mCurrentFocus=Window{1a2b u0 com.pkg/com.pkg.Act}" / "topResumedActivity=ActivityRecord{.. u0 com.pkg/.Act t42}"
-    let tail = line.split(" u0 ").nth(1).or_else(|| line.split(" u10 ").nth(1))?;
-    let tok = tail.split(|c: char| c.is_whitespace() || c == '}').next()?;
-    let pkg = tok.split('/').next()?.trim();
-    pkg_ok(pkg).then(|| pkg.to_string())
+    // 兼容所有 Android 用户空间：u0（主用户）、u10+（工作/隐私空间）、u999（ColorOS 应用分身）
+    let mut parts = line.split_whitespace();
+    while let Some(tok) = parts.next() {
+        if let Some(rest) = tok.strip_prefix('u') {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                let next = parts.next()?;
+                let pkg = next.trim_end_matches('}').split('/').next()?.trim();
+                if pkg_ok(pkg) {
+                    return Some(pkg.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn from_dumpsys() -> Option<String> {

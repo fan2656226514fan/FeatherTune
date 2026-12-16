@@ -1,12 +1,14 @@
 // ============================================================================
-//  FeatherTune · 羽量调校 v2 —— 事件驱动的场景调度守护进程
+//  FeatherTune · 羽量调校 v3.2 —— 事件驱动双线程解耦守护进程
 //
 //  Target : Snapdragon SM8850（OnePlus 15 等），运行时探测拓扑，不写死机型
 //  Host   : Android 15~17 arm64 · KernelSU / Magisk / APatch · 静态 ELF
 //
-//  结构：单线程 poll 循环，同时等待
-//    控制 socket / HTTP / inotify（top-app、配置、停止标记、背光）/ 输入设备
-//  周期 tick 只做兜底校验（亮屏 1s、熄屏 2s）。设计依据见 docs/REFACTOR_v2.md。
+//  结构：
+//    * 主控制线程（featherd-daemon）：poll 等待 wake_pipe / inotify / uevent / evdev，
+//      零阻塞执行 ADPF 闭环、场景频控与多协议恒压控充；
+//    * 服务线程（feather-srv）：独立承载 UNIX socket / 127.0.0.1 HTTP、Slowloris 超时、
+//      静态资源、异步抠图与耗时子命令（pm list），与主线程通过有界通道通信。
 // ============================================================================
 #![allow(static_mut_refs)]
 
@@ -36,20 +38,34 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use state::st;
 use util::*;
 
 static STOP: AtomicBool = AtomicBool::new(false);
+static SIG_WAKE_WR: AtomicI32 = AtomicI32::new(-1);
+
+fn wake_main_loop() {
+    let fd = SIG_WAKE_WR.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let b = [1u8];
+        unsafe {
+            let _ = write(fd, b.as_ptr() as *const std::ffi::c_void, 1);
+        }
+    }
+}
 
 pub(crate) fn request_stop() {
     STOP.store(true, Ordering::SeqCst);
+    wake_main_loop();
 }
 
 extern "C" fn on_sig(_s: i32) {
     STOP.store(true, Ordering::SeqCst);
+    wake_main_loop();
 }
 
 const TOOL_PATH: &str = "/system/bin:/system/xbin:/vendor/bin:/odm/bin:/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk";
@@ -92,15 +108,24 @@ fn reload_cfg() -> bool {
 
 // ----------------------------------------------------------------- daemon ----
 fn run_daemon() -> i32 {
+    // 仅真正的守护进程改名为 featherd-daemon，避免 feather _lock / CLI 进程误触发 daemon_pid_matches
+    unsafe {
+        let name = cstr("featherd-daemon");
+        prctl(PR_SET_NAME, name.as_ptr() as u64, 0, 0, 0);
+    }
     mkdir_p(&st().p.data.clone());
     let lockp = format!("{}/.daemon.lock", st().p.data);
-    // 句柄必须活到函数结束：File drop 时锁就释放了
-    let lock_file = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&lockp).ok();
-    if let Some(f) = lock_file.as_ref() {
-        if unsafe { flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
-            eprintln!("featherd-daemon: already running");
-            return 3; // service.sh 约定：3 = 已有实例，不再重启
+    // 句柄必须活到函数结束：File drop 时锁就释放了；打开失败 fail-closed 退出
+    let lock_file = match fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&lockp) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("featherd-daemon: cannot open lock {}: {}", lockp, e);
+            return 1;
         }
+    };
+    if unsafe { flock(lock_file.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+        eprintln!("featherd-daemon: already running");
+        return 3; // service.sh 约定：3 = 已有实例，不再重启
     }
     st().daemon = true;
     unsafe {
@@ -148,14 +173,19 @@ fn run_daemon() -> i32 {
     events::init();
     uevent::init();
     input::scan();
-    let lsock = net::sock_listen();
-    let mut hsock = net::http_listen();
-    if hsock.is_none() {
-        logmsg(&format!("http: 127.0.0.1:{} 绑定失败 errno={}，稍后重试", st().http_port, st().http_errno));
+
+    let mut wake_fds = [-1 as CInt; 2];
+    if unsafe { pipe2(wake_fds.as_mut_ptr(), O_CLOEXEC | O_NONBLOCK) } != 0 {
+        logmsg("daemon: 无法创建唤醒管道，退出");
+        drop(lock_file);
+        return 1;
     }
-    if lsock.is_none() {
-        logmsg("socket: control.sock 绑定失败");
-    }
+    let (wake_rd, wake_wr) = (wake_fds[0], wake_fds[1]);
+    SIG_WAKE_WR.store(wake_wr, Ordering::SeqCst);
+
+    let (req_tx, req_rx) = mpsc::sync_channel::<net::SrvReq>(32);
+    let srv = net::start_server(req_tx, wake_wr);
+
     let _ = fs::write(st().p.pid.clone(), format!("{}\n", unsafe { getpid() }));
     st().rt.start_ts = now_s();
     refresh_battery();
@@ -164,6 +194,7 @@ fn run_daemon() -> i32 {
     props::sync(false);
     adpf::tick(start_now);
     cvchg::cvchg_tick(start_now);
+    let mut last_plugged = charge::read_power_state().plugged;
     cmd::state_write(true);
 
     let mut tick: u64 = 0;
@@ -183,14 +214,8 @@ fn run_daemon() -> i32 {
 
         let mut fds: Vec<PollFd> = Vec::with_capacity(8);
         let mut kinds: Vec<(u8, usize)> = Vec::with_capacity(8);
-        if let Some(l) = lsock.as_ref() {
-            fds.push(PollFd { fd: l.as_raw_fd(), events: POLLIN, revents: 0 });
-            kinds.push((0, 0));
-        }
-        if let Some(l) = hsock.as_ref() {
-            fds.push(PollFd { fd: l.as_raw_fd(), events: POLLIN, revents: 0 });
-            kinds.push((1, 0));
-        }
+        fds.push(PollFd { fd: wake_rd, events: POLLIN, revents: 0 });
+        kinds.push((0, 0));
         if events::fd() >= 0 {
             fds.push(PollFd { fd: events::fd(), events: POLLIN, revents: 0 });
             kinds.push((2, 0));
@@ -216,33 +241,31 @@ fn run_daemon() -> i32 {
                 if f.revents == 0 {
                     continue;
                 }
+                let err_ev = (f.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0;
                 match kind {
                     0 => {
-                        if let Some(l) = lsock.as_ref() {
-                            for _ in 0..8 {
-                                match l.accept() {
-                                    Ok((s, _)) => net::sock_handle(s),
-                                    Err(_) => break,
-                                }
+                        let mut drain_buf = [0u8; 64];
+                        loop {
+                            let r = unsafe { read(wake_rd, drain_buf.as_mut_ptr() as *mut std::ffi::c_void, drain_buf.len()) };
+                            if r <= 0 {
+                                break;
                             }
                         }
-                    }
-                    1 => {
-                        if let Some(l) = hsock.as_ref() {
-                            // 每轮最多处理 2 个连接且限 250ms 预算，避免本机慢客户端拖住调度循环
-                            let budget = Instant::now() + Duration::from_millis(250);
-                            for _ in 0..2 {
-                                match l.accept() {
-                                    Ok((s, _)) => net::http_handle(s),
-                                    Err(_) => break,
-                                }
-                                if Instant::now() >= budget {
-                                    break;
-                                }
+                        while let Ok(req) = req_rx.try_recv() {
+                            let out = cmd::run_cmd_with_pkgs(&req.cmd, req.pm_pkgs.as_deref());
+                            let _ = req.reply.send(out);
+                            if STOP.load(Ordering::SeqCst) {
+                                quit = true;
+                                break;
                             }
                         }
                     }
                     2 => {
+                        if err_ev {
+                            logmsg("events: inotify fd 异常，关闭并回退周期轮询");
+                            events::close_and_reset();
+                            continue;
+                        }
                         let fl = events::drain();
                         if fl.stop && stop_marked() {
                             logmsg("daemon: 检测到停止标记，还原并退出");
@@ -255,11 +278,15 @@ fn run_daemon() -> i32 {
                             hyst_due = policy::evaluate(now, false);
                         }
                         if fl.fg || fl.screen {
-                            // 合并一串 cgroup 写入：60ms 后统一求值
                             fg_due = Some(fg_due.unwrap_or(now + Duration::from_millis(60)));
                         }
                     }
                     4 => {
+                        if err_ev {
+                            logmsg("uevent: netlink fd 异常，关闭并回退 sysfs 轮询");
+                            uevent::shutdown();
+                            continue;
+                        }
                         if uevent::drain() {
                             power_evt = true;
                         }
@@ -279,7 +306,6 @@ fn run_daemon() -> i32 {
                 if st().rt.screen {
                     policy::on_touch(now, hit.down);
                 } else {
-                    // 熄屏下的触摸（双击亮屏、屏下指纹）：只复查屏幕，不放开上限
                     policy::on_power_key(now);
                 }
             }
@@ -304,14 +330,19 @@ fn run_daemon() -> i32 {
         }
         if power_evt {
             let ps = charge::read_power_state();
+            let plug_changed = ps.plugged != last_plugged;
+            last_plugged = ps.plugged;
             if !ps.status.is_empty() {
                 st().rt.last_status = ps.status.clone();
             }
-            cvchg::cvchg_tick(now);
+            // 仅在插拔边沿或 cvchg 定时器到期时驱动 cvchg_tick，杜绝 power_supply uevent 洪泛加速 PID / 防抖拍数！
+            if plug_changed || cvchg::next_wake(now).map(|t| now >= t).unwrap_or(true) {
+                cvchg::cvchg_tick(now);
+            }
             let eff_chg = ps.charging || (st().chg.suspended && ps.plugged);
             charge::charge_tick(eff_chg, st().rt.screen);
-            chglog::tick();
-            cmd::state_write(false);
+            chglog::tick_with_ps(&ps);
+            cmd::state_write_with_ps(false, Some(&ps));
         }
         if adpf::next_wake(now).map(|t| now >= t).unwrap_or(false) {
             adpf::tick(now);
@@ -335,7 +366,7 @@ fn run_daemon() -> i32 {
                 refresh_battery();
             }
             eval = true;
-            housekeeping(tick, now, &mut hsock);
+            last_plugged = housekeeping(tick, now);
         }
         if eval {
             hyst_due = policy::evaluate(now, false);
@@ -343,6 +374,12 @@ fn run_daemon() -> i32 {
         }
     }
 
+    SIG_WAKE_WR.store(-1, Ordering::SeqCst);
+    srv.shutdown();
+    unsafe {
+        close(wake_rd);
+        close(wake_wr);
+    }
     policy::restore_all();
     cvchg::cvchg_shutdown();
     chglog::shutdown();
@@ -357,11 +394,10 @@ fn run_daemon() -> i32 {
     0
 }
 
-fn housekeeping(tick: u64, now: Instant, hsock: &mut Option<std::net::TcpListener>) {
+fn housekeeping(tick: u64, now: Instant) -> bool {
     if adpf::next_wake(now).map(|t| now >= t).unwrap_or(true) {
         adpf::tick(now);
     }
-    // 若 cvchg 尚未进入精细定时（未插线/空闲/刚开启），在周期 tick 驱动探测；已进入精细定时则按 next_wake 驱动
     if cvchg::next_wake(now).map(|t| now >= t).unwrap_or(true) {
         cvchg::cvchg_tick(now);
     }
@@ -373,7 +409,7 @@ fn housekeeping(tick: u64, now: Instant, hsock: &mut Option<std::net::TcpListene
     let plugged_suspended = st().chg.suspended && ps.plugged;
     let effective_charging = charging_now || plugged_suspended;
     charge::charge_tick(effective_charging, st().rt.screen);
-    chglog::tick();
+    chglog::tick_with_ps(&ps);
     if charging_now && !ps.net_dischg && tick % 5 == 0 {
         charge::power_sample(true, st().rt.screen);
     } else if !effective_charging && st().chg.peak_w10 != 0 {
@@ -382,17 +418,11 @@ fn housekeeping(tick: u64, now: Instant, hsock: &mut Option<std::net::TcpListene
     if tick % 10 == 0 && st().req_max.iter().any(|&v| v > 0) {
         freq::drift_check();
     }
-    if hsock.is_none() && tick % 15 == 7 {
-        *hsock = net::http_listen();
-        if hsock.is_some() {
-            logmsg(&format!("http: 重试成功 127.0.0.1:{}", st().http_port));
-        }
-    }
     if tick % 60 == 0 {
         mkdir_p(&st().p.data.clone());
         input::rescan_if_needed();
     }
-    icon::reap();
+    ps.plugged
 }
 
 // -------------------------------------------------------------------- CLI ----
@@ -454,9 +484,19 @@ fn cli_daemonize() -> i32 {
         let _ = chdir(cstr("/").as_ptr());
         if let Ok(f) = fs::OpenOptions::new().read(true).write(true).open("/dev/null") {
             let fd = f.as_raw_fd();
-            dup2(fd, 0);
-            dup2(fd, 1);
-            dup2(fd, 2);
+            if fd != 0 {
+                dup2(fd, 0);
+            }
+            if fd != 1 {
+                dup2(fd, 1);
+            }
+            if fd != 2 {
+                dup2(fd, 2);
+            }
+            if fd <= 2 {
+                // 避免 drop(f) 反手关闭 stdin/stdout/stderr
+                std::mem::forget(f);
+            }
         }
         if let (Some(e), Some(r)) = (exe_c.as_ref(), run_c.as_ref()) {
             let argv = [e.as_ptr(), r.as_ptr(), std::ptr::null()];
@@ -489,13 +529,21 @@ fn do_stop() {
 
 fn do_reset() -> i32 {
     let moddir = st().p.moddir.clone();
-    for f in ["config.ini", "games.conf", "rules.conf"] {
+    let mut ok_all = true;
+    for f in ["config.ini", "games.conf", "rules.conf", "apps.conf"] {
         if let Ok(b) = fs::read(format!("{}/etc/{}", moddir, f)) {
-            write_atomic(&format!("{}/{}", st().p.data, f), &b, true);
+            if !write_atomic(&format!("{}/{}", st().p.data, f), &b, true) {
+                ok_all = false;
+            }
         }
     }
-    println!("ok=reset");
-    0
+    if ok_all {
+        println!("ok=reset");
+        0
+    } else {
+        println!("err=write");
+        1
+    }
 }
 
 /// 跨 shell 便携文件锁执行器：替代 `exec 8>file; flock -x 8`，避免 Android mksh 对高号 fd 默认加
@@ -586,9 +634,17 @@ fn do_pid_is(args: &[String]) -> i32 {
             }
         }
         "daemon" => {
+            // 明确排除监督器常驻的 `feather _lock` 进程，杜绝 PID 复用误杀
+            if cmd.contains(" _lock ") || cmd.ends_with(" _lock") {
+                return 1;
+            }
             let own = !moddir.is_empty() && cmd.contains(&format!("{}/bin/feather run", moddir));
             if own || cmd.contains("/feather_tune/bin/feather run") {
                 return 0;
+            }
+            let comm = fs::read_to_string(format!("/proc/{}/comm", pid)).unwrap_or_default();
+            if comm.trim() != "featherd-daemon" {
+                return 1;
             }
             let exe = fs::read_link(format!("/proc/{}/exe", pid))
                 .map(|p| p.to_string_lossy().into_owned())
@@ -641,8 +697,15 @@ fn cli_main() -> i32 {
         }
         "reset" => return do_reset(),
         "journal-restore" => {
-            // 卸载脚本使用：守护进程不在时回放遗留的还原日志
-            if daemon_pid_matches(rdnum(&st().p.pid)) {
+            // 卸载脚本使用：同时校验 PID 与 .daemon.lock 排他锁，防止守护进程仍在运行时并发回放
+            let lockp = format!("{}/.daemon.lock", st().p.data);
+            let lock_busy = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lockp)
+                .map(|f| unsafe { flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) != 0 })
+                .unwrap_or(false);
+            if lock_busy || daemon_pid_matches(rdnum(&st().p.pid)) {
                 println!("err=daemon_running");
                 return 1;
             }
@@ -678,10 +741,6 @@ fn cli_main() -> i32 {
 }
 
 fn main() {
-    unsafe {
-        let name = cstr("featherd-daemon");
-        prctl(PR_SET_NAME, name.as_ptr() as u64, 0, 0, 0);
-    }
     state::state_init();
     std::process::exit(cli_main());
 }

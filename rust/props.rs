@@ -42,10 +42,6 @@ pub struct PropState {
     pub adreno_live: String,
 }
 
-fn boot_id() -> String {
-    rdline("/proc/sys/kernel/random/boot_id").unwrap_or_default()
-}
-
 fn journal_path() -> String {
     format!("{}/.prop.journal", st().p.data)
 }
@@ -89,21 +85,41 @@ fn find_resetprop() -> Option<String> {
     None
 }
 
-pub fn prop_get(name: &str) -> Option<String> {
+/// 读取允许的属性当前值：
+/// - Ok(Some(v))：属性存在且非空
+/// - Ok(None)：确认属性当前未定义（空值或 resetprop 明确返回 rc=1）
+/// - Err(())：工具执行失败/超时，调用方应放弃写入，避免误记 __UNSET__ 而在还原时误删原厂属性
+fn prop_get_checked(name: &str) -> Result<Option<String>, ()> {
     if !is_allowed(name) {
-        return None;
+        return Err(());
     }
+    let mut rp_unset = false;
     if let Some(rp) = find_resetprop() {
-        if let Some((out, 0)) = run_argv(&[&rp, name], 1500, 256) {
-            let v = out.trim().to_string();
-            return if v.is_empty() { None } else { Some(v) };
+        match run_argv(&[&rp, name], 1500, 256) {
+            Some((out, 0)) => {
+                let v = out.trim().to_string();
+                return Ok(if v.is_empty() { None } else { Some(v) });
+            }
+            Some((_, 1)) => {
+                // Magisk/KSU resetprop 对不存在属性返回 rc=1；再经 getprop 交叉确认
+                rp_unset = true;
+            }
+            _ => {}
         }
     }
     if let Some((out, 0)) = run_argv(&["getprop", name], 1500, 256) {
         let v = out.trim().to_string();
-        return if v.is_empty() { None } else { Some(v) };
+        return Ok(if v.is_empty() { None } else { Some(v) });
     }
-    None
+    if rp_unset {
+        Ok(None)
+    } else {
+        Err(())
+    }
+}
+
+pub fn prop_get(name: &str) -> Option<String> {
+    prop_get_checked(name).ok().flatten()
 }
 
 fn prop_set_mem(name: &str, val: &str) -> bool {
@@ -158,9 +174,13 @@ fn persist() -> bool {
 }
 
 fn parse_journal(text: &str) -> Option<Vec<PropEntry>> {
+    let cur = boot_id();
+    if cur.is_empty() {
+        return None;
+    }
     let first = text.lines().next()?;
     let hb = first.split("boot=").nth(1).unwrap_or("").trim();
-    if hb != boot_id() {
+    if hb != cur {
         return None;
     }
     let mut out = Vec::new();
@@ -205,7 +225,7 @@ pub fn adopt_boot_journal() {
     }
 }
 
-/// 离线回放（卸载脚本 / 守护进程崩溃兜底 / journal-restore）
+/// 离线回放（卸载脚本 / 守护进程崩溃兜底 / journal-restore）；失败项保留落盘不静默丢弃
 pub fn replay_leftover() -> usize {
     let p = journal_path();
     let Ok(text) = fs::read_to_string(&p) else { return 0 };
@@ -214,17 +234,21 @@ pub fn replay_leftover() -> usize {
         return 0;
     };
     let n = entries.len();
+    let mut remain_rev = Vec::new();
     for e in entries.iter().rev() {
         if !restore_one(e) {
             logmsg(&format!("props: 回放还原失败 {}", e.name));
+            remain_rev.push(e.clone());
         }
     }
-    let _ = fs::remove_file(&p);
-    st().props.entries.clear();
+    remain_rev.reverse();
+    let ok = n - remain_rev.len();
+    st().props.entries = remain_rev;
+    let _ = persist();
     if n > 0 {
-        logmsg(&format!("props: 回放还原 {} 项一次性内存属性", n));
+        logmsg(&format!("props: 回放还原 {}/{} 项一次性内存属性", ok, n));
     }
-    n
+    ok
 }
 
 fn desired_list() -> [(&'static str, bool); 3] {
@@ -260,7 +284,10 @@ pub fn sync(boot_stage: bool) {
                 set_live_slot(name, "true");
                 continue;
             }
-            let orig = prop_get(name);
+            let Ok(orig) = prop_get_checked(name) else {
+                logmsg(&format!("props: 读取当前值失败，跳过设置 {}（避免误记原值）", name));
+                continue;
+            };
             let already_true = orig.as_deref() == Some("true");
             st().props.entries.push(PropEntry {
                 name: name.to_string(),
@@ -282,21 +309,26 @@ pub fn sync(boot_stage: bool) {
                     ));
                 }
             } else {
-                logmsg(&format!("props: 设置失败 {}", name));
+                // 写入失败立即回滚内存与磁盘 journal，绝不残留假条目谎报已生效
+                st().props.entries.pop();
+                let _ = persist();
+                set_live_slot(name, "");
+                logmsg(&format!("props: 设置失败 {}（已回滚日志）", name));
             }
         } else if let Some(idx) = existing_idx {
-            let entry = st().props.entries.remove(idx);
+            let entry = st().props.entries[idx].clone();
             if restore_one(&entry) {
+                st().props.entries.remove(idx);
                 set_live_slot(&entry.name, entry.orig.as_deref().unwrap_or(""));
                 logmsg(&format!(
                     "props: 已还原内存属性 {} -> {}",
                     entry.name,
                     entry.orig.as_deref().unwrap_or("<unset>")
                 ));
+                let _ = persist();
             } else {
-                logmsg(&format!("props: 还原失败 {}", entry.name));
+                logmsg(&format!("props: 还原失败 {}（保留日志待重试）", entry.name));
             }
-            let _ = persist();
         }
     }
 }
@@ -310,7 +342,7 @@ fn set_live_slot(name: &str, val: &str) {
     }
 }
 
-/// 还原全部由本模块修改过的内存属性（原值恢复或 resetprop -d 彻底删除）
+/// 还原全部由本模块修改过的内存属性（原值恢复或 resetprop -d 彻底删除；失败项保留落盘重试）
 pub fn restore_all() {
     adopt_boot_journal();
     if st().props.entries.is_empty() {
@@ -318,6 +350,7 @@ pub fn restore_all() {
         return;
     }
     let items = std::mem::take(&mut st().props.entries);
+    let mut remain_rev = Vec::new();
     for e in items.iter().rev() {
         if restore_one(e) {
             set_live_slot(&e.name, e.orig.as_deref().unwrap_or(""));
@@ -327,10 +360,13 @@ pub fn restore_all() {
                 e.orig.as_deref().unwrap_or("<unset>")
             ));
         } else {
-            logmsg(&format!("props: 还原失败 {}", e.name));
+            logmsg(&format!("props: 还原失败 {}（保留日志待重试）", e.name));
+            remain_rev.push(e.clone());
         }
     }
-    let _ = fs::remove_file(journal_path());
+    remain_rev.reverse();
+    st().props.entries = remain_rev;
+    let _ = persist();
 }
 
 pub fn boot_props_cli() -> i32 {
@@ -348,8 +384,9 @@ pub fn boot_props_cli() -> i32 {
 }
 
 pub fn status_lines() -> String {
-    let c = &st().c;
-    let p = &st().props;
+    let s = &*st();
+    let c = &s.c;
+    let p = &s.props;
     let sf_boot = p.entries.iter().any(|e| e.name == PROP_SF_ADPF && e.boot_stage) as i32;
     format!(
         "cfg_prop_sf_adpf={}\ncfg_prop_hwui_hint={}\ncfg_prop_adreno_no_aff={}\nprop_sf_live={}\nprop_hwui_live={}\nprop_adreno_live={}\nprop_sf_boot={}\nprop_journal={}\n",

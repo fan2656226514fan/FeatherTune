@@ -33,7 +33,6 @@ const KEYS: &[(&str, Kind)] = &[
     ("hmbird_tune", Kind::Bool),
     ("hmbird_coeff", Kind::Csv(2, 8, 4096)),
     ("hmbird_high_ratio", Kind::Csv(2, 1, 100)),
-    ("hmbird_reserved", Kind::Int(0, 255)),
     ("hmbird_heavy", Kind::Csv(3, 0, 4096)),
     ("hmbird_frame_per_sec", Kind::Int(-1, 240)),
     ("io_tune", Kind::Bool),
@@ -97,6 +96,12 @@ pub fn validate(key: &str, val: &str) -> Result<(), &'static str> {
         Kind::Int(lo, hi) => {
             if key == "adpf_target_fps" {
                 int_ok(val, 0, 0) || int_ok(val, 30, 240)
+            } else if key == "cvchg_setpoint" {
+                int_ok(val, 0, 0) || int_ok(val, 4300, 4580)
+            } else if key == "cvchg_pps_setpoint" {
+                int_ok(val, 0, 0) || int_ok(val, 4200, 4580)
+            } else if key == "cvchg_cap_max" {
+                int_ok(val, 0, 0) || int_ok(val, 500, 13700)
             } else {
                 int_ok(val, *lo, *hi)
             }
@@ -106,10 +111,23 @@ pub fn validate(key: &str, val: &str) -> Result<(), &'static str> {
             let parts: Vec<&str> = val.split(',').collect();
             parts.len() == *n && parts.iter().all(|p| int_ok(p.trim(), *lo, *hi))
         }
-        Kind::Curve => val.split(',').all(|t| match t.split_once(':') {
-            Some((a, b)) => int_ok(a.trim(), 0, 90) && int_ok(b.trim(), 20, 100),
-            None => false,
-        }),
+        Kind::Curve => {
+            let mut prev = i64::MIN;
+            let mut count = 0usize;
+            val.split(',').all(|t| match t.split_once(':') {
+                Some((a, b)) => {
+                    if let (Ok(ta), Ok(pb)) = (a.trim().parse::<i64>(), b.trim().parse::<i64>()) {
+                        let valid = (0..=90).contains(&ta) && (20..=100).contains(&pb) && ta > prev;
+                        prev = ta;
+                        count += 1;
+                        valid
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            }) && count > 0
+        }
     };
     if ok {
         Ok(())
@@ -124,11 +142,10 @@ fn clamp_cfg(c: &mut Cfg) {
     c.boost_ms = c.boost_ms.clamp(500, 10000);
     c.game_min_pct = c.game_min_pct.clamp(0, 90);
     c.log_level = c.log_level.clamp(0, 2);
-    c.hmbird_reserved = c.hmbird_reserved.clamp(0, 255);
     c.hmbird_frame = c.hmbird_frame.clamp(-1, 240);
     c.charge_knee_soc = c.charge_knee_soc.clamp(0, 100);
     c.charge_temp_wall = c.charge_temp_wall.clamp(35, 55);
-    c.charge_resume_temp = c.charge_resume_temp.clamp(30, 50);
+    c.charge_resume_temp = c.charge_resume_temp.clamp(30, (c.charge_temp_wall - 1).clamp(30, 50));
     c.battery_cells = c.battery_cells.clamp(0, 4);
     c.cvchg_enable = if c.cvchg_enable != 0 { 1 } else { 0 };
     c.cvchg_thermal_target = c.cvchg_thermal_target.clamp(350, 490);
@@ -217,7 +234,6 @@ pub fn cfg_load() -> bool {
                 "hmbird_tune" => c.hmbird_tune = b(0),
                 "hmbird_coeff" => c.hm_coeff = v.to_string(),
                 "hmbird_high_ratio" => c.hm_high = v.to_string(),
-                "hmbird_reserved" => c.hmbird_reserved = b(192),
                 "hmbird_heavy" => c.hm_heavy = v.to_string(),
                 "hmbird_frame_per_sec" => c.hmbird_frame = b(0),
                 "io_tune" => c.io_tune = b(0),

@@ -288,6 +288,24 @@ class WebBridgeTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn('err=bad_file', body)
 
+    def test_12_apprule_and_rules_endpoints(self):
+        headers = {'X-Feather-Token': self.token}
+        self.assertEqual(self.request('/apprule?p=com.test.custom')[0], 403)
+        status, _, body = self.request('/apprule?p=com.test.custom', headers)
+        self.assertEqual(status, 200)
+        self.assertIn('found=0', body)
+        status, _, body = self.request('/app?op=set&p=com.test.custom&m=custom&a=78&b=64&c=25&d=0', headers)
+        self.assertEqual(status, 200)
+        status, _, body = self.request('/apprule?p=com.test.custom', headers)
+        self.assertEqual(status, 200)
+        self.assertIn('found=1', body)
+        self.assertIn('mode=custom', body)
+        self.assertIn('perf=78', body)
+        self.assertIn('prime=64', body)
+        self.assertIn('floor=25', body)
+        self.assertIn('threads=0', body)
+        self.request('/app?op=del&p=com.test.custom', headers)
+
 
 JS_TEST = r'''
 const assert = require('node:assert/strict');
@@ -554,6 +572,37 @@ function make(hash = '', store = new Map()) {
   assert.equal(g.nodes.get('#chgHero').dataset.mode, 'slow');
   assert(g.nodes.get('#chgModeHint').textContent.includes('净耗 1.4W'));
   assert.equal(g.nodes.get('#hero').dataset.scene, 'game');
+
+  // 回归 9：v3.2.0 rules/apprule 路由、exec 模式 loadRules 不调错 doctor、prime1+preempt 高亮与 #appSheet 无静默覆盖
+  assert.equal(g.run("httpMap('rules')"), '/rules');
+  assert.equal(g.run("httpMap('apprule com.test.custom')"), '/apprule?p=com.test.custom');
+  g.run("renderRules('* GameThread prime1+preempt\\n* AudioOut low');");
+  assert.equal(g.nodes.get('#rulesView').children[0].children[1].className, 'tag t-game');
+  assert.equal(g.nodes.get('#rulesView').children[1].children[1].className, 'tag');
+  const h = make('#token=' + tok64);
+  h.run("TRANSPORT='exec';");
+  const execLog = [];
+  h.context.window.ksu = {
+    exec(cmd, opts, cb) {
+      execLog.push(cmd);
+      if (cmd.includes("'rules'")) h.context.window[cb](0, '* GameThread prime1+preempt\n', '');
+      else if (cmd.includes("'apprule'")) h.context.window[cb](0, 'found=1\nmode=custom\nperf=77\nprime=63\nfloor=22\nthreads=0\n', '');
+      else h.context.window[cb](0, 'ok=done\n', '');
+    }
+  };
+  await h.run('loadRules()');
+  assert(execLog.some(c => c.includes("'rules'")));
+  assert(!execLog.some(c => c.includes("'doctor'")));
+  execLog.length = 0;
+  h.run("appListCache=[{pkg:'com.test.custom',mode:'custom',game:false,label:'测试'}]; openSheet('com.test.custom');");
+  await new Promise(r => setImmediate(r));
+  assert.equal(h.nodes.get('#sPerf').value, '77');
+  assert.equal(h.nodes.get('#sPrime').value, '63');
+  assert.equal(h.nodes.get('#sFloor').value, '22');
+  assert.equal(h.nodes.get('#sThreads').checked, false);
+  // 未修改直接点保存绝不发出冗余 app set 覆盖
+  await h.nodes.get('#sheetClose').listeners.click();
+  assert(!execLog.some(c => c.includes("'app'")));
 
   console.log('PASS WebUI fragment/session token, authenticated fetch, no false success, string callbacks, errors/timeouts/cleanup, shell quoting, KSU io/bootstrap fast-path, ColorOS 17 restore guard, chglog curve and DOM XSS safety');
 })().catch(e=>{console.error(e);process.exitCode=1;});

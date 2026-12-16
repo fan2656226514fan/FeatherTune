@@ -68,11 +68,12 @@ pub fn scan() {
         let name = rdline(&format!("{}/name", base)).unwrap_or_else(|| n.clone());
         if touch {
             st().input.touch_ok = true;
-        } else {
+        }
+        if power {
             st().input.key_ok = true;
         }
         logv(&format!("input: {} ({}) touch={} power={}", path, name, touch, power));
-        st().input.devs.push(InputDev { file, path, name, touch, muted_until: None });
+        st().input.devs.push(InputDev { file, path, name, touch, power, muted_until: None });
     }
 }
 
@@ -83,7 +84,11 @@ pub fn poll_set(now: Instant) -> Vec<(i32, usize)> {
         .devs
         .iter()
         .enumerate()
-        .filter(|(_, d)| (!d.touch || touch_wanted) && d.muted_until.map(|t| now >= t).unwrap_or(true))
+        .filter(|(_, d)| {
+            let needed = d.power || (d.touch && touch_wanted);
+            let unmuted = d.power || d.muted_until.map(|t| now >= t).unwrap_or(true);
+            needed && unmuted
+        })
         .map(|(i, d)| (d.file.as_raw_fd(), i))
         .collect()
 }
@@ -100,13 +105,16 @@ pub struct Hit {
     pub dead: bool,
 }
 
-/// 读空某个设备的事件队列
+/// 读空某个设备的事件队列（避免跨 `st()` 重叠借用）
 pub fn handle(idx: usize, now: Instant) -> Hit {
     let mut hit = Hit::default();
-    let Some(dev) = st().input.devs.get_mut(idx) else { return hit };
-    let fd = dev.file.as_raw_fd();
+    let (fd, is_touch, is_power) = match st().input.devs.get(idx) {
+        Some(d) => (d.file.as_raw_fd(), d.touch, d.power),
+        None => return hit,
+    };
     let mut buf = [0u8; 24 * 64];
     let mut count = 0u64;
+    let mut saw_touch_activity = false;
     loop {
         let n = unsafe { read(fd, buf.as_mut_ptr() as *mut std::ffi::c_void, buf.len()) };
         if n == 0 {
@@ -126,13 +134,18 @@ pub fn handle(idx: usize, now: Instant) -> Hit {
             let ty = u16::from_ne_bytes([buf[off + 16], buf[off + 17]]);
             let code = u16::from_ne_bytes([buf[off + 18], buf[off + 19]]);
             let val = i32::from_ne_bytes(buf[off + 20..off + 24].try_into().unwrap());
-            if dev.touch {
-                hit.touch = true;
+            if is_power && ty == EV_KEY && (code == KEY_POWER || code == KEY_WAKEUP) && val == 1 {
+                hit.power = true;
+            }
+            if is_touch {
                 if ty == EV_KEY && code == BTN_TOUCH {
                     hit.down = Some(val != 0);
+                    if val != 0 {
+                        saw_touch_activity = true;
+                    }
+                } else if ty != 0 {
+                    saw_touch_activity = true;
                 }
-            } else if ty == EV_KEY && (code == KEY_POWER || code == KEY_WAKEUP) && val == 1 {
-                hit.power = true;
             }
             off += 24;
         }
@@ -141,23 +154,27 @@ pub fn handle(idx: usize, now: Instant) -> Hit {
             break;
         }
     }
-    if dev.touch && !hit.dead {
-        dev.muted_until = Some(now + MUTE);
+    hit.touch = saw_touch_activity || hit.down.is_some();
+    if is_touch && !is_power && !hit.dead {
+        if let Some(dev) = st().input.devs.get_mut(idx) {
+            dev.muted_until = Some(now + MUTE);
+        }
     }
     st().input.events += count;
     if hit.dead {
-        let name = dev.name.clone();
-        st().input.devs.remove(idx);
+        let name = st().input.devs.remove(idx).name;
         st().input.touch_ok = st().input.devs.iter().any(|d| d.touch);
-        st().input.key_ok = st().input.devs.iter().any(|d| !d.touch);
+        st().input.key_ok = st().input.devs.iter().any(|d| d.power);
         logv(&format!("input: 设备 {} 已失效，移除", name));
     }
     hit
 }
 
-/// 触摸屏缺失时周期性重新扫描（驱动晚注册、设备重建）
+/// 触摸屏或电源键缺失时周期性重新扫描（驱动晚注册、设备重建）
 pub fn rescan_if_needed() {
-    if !st().input.touch_ok && st().c.touch_aware != 0 {
+    let need_touch = !st().input.touch_ok && st().c.touch_aware != 0;
+    let need_key = !st().input.key_ok;
+    if need_touch || need_key {
         st().input.scanned = false;
         scan();
     }

@@ -28,6 +28,8 @@ pid_is() {
     case "$exe" in
       "$BIN/feather"|"$BIN/feather (deleted)"|*/feather_tune/bin/feather|*/feather_tune/bin/feather" (deleted)") return 0 ;;
     esac
+  elif [ "$2" = "supervisor" ]; then
+    grep -a -q -- '--supervise' "/proc/$1/cmdline" 2>/dev/null && return 0
   fi
   return 1
 }
@@ -42,6 +44,20 @@ wait_dead() {
     n=$((n + 1))
   done
   return 0
+}
+wait_lock_free() {
+  [ -x "$BIN/feather" ] || return 0
+  lockf="$1"
+  [ -e "$lockf" ] || return 0
+  w=0
+  while [ "$w" -lt 30 ]; do
+    "$BIN/feather" _lock -n "$lockf" true >/dev/null 2>&1
+    rc=$?
+    [ "$rc" != "75" ] && return 0
+    sleep 0.1 2>/dev/null || { sleep 1; w=$((w + 9)); }
+    w=$((w + 1))
+  done
+  return 1
 }
 stop_all() {
   : > "$STOP" || return 1
@@ -62,6 +78,9 @@ stop_all() {
     log "stop failed: process still alive"
     return 1
   fi
+  # 等待外层 feather _lock 彻底释放 .supervisor.lock / .daemon.lock，避免 restart 竞态拿到 EWOULDBLOCK(75) 静默退出
+  wait_lock_free "$DATA/.supervisor.lock" || log "warning: .supervisor.lock still busy after stop"
+  wait_lock_free "$DATA/.daemon.lock" || log "warning: .daemon.lock still busy after stop"
   rm -f "$SUPPID" "$DATA/featherd-daemon.pid" "$DATA/control.sock"
   return 0
 }
@@ -182,10 +201,17 @@ case "${1:-boot}" in
     fi
     ;;
 esac
+check_not_disabled() {
+  if [ -e "$MODDIR/disable" ] || [ -e "$MODDIR/remove" ]; then
+    echo "! module is disabled or pending removal ($MODDIR); enable in manager first" >&2
+    return 1
+  fi
+  return 0
+}
 case "${1:-boot}" in
   stop) stop_all ;;
-  restart) stop_all && enable_in_config && rm -f "$STOP" && start_supervisor ;;
-  start) enable_in_config && rm -f "$STOP" && start_supervisor ;;
+  restart) check_not_disabled && stop_all && enable_in_config && rm -f "$STOP" && start_supervisor ;;
+  start) check_not_disabled && enable_in_config && rm -f "$STOP" && start_supervisor ;;
   ensure|boot) start_supervisor ;;
   --supervise) supervise ;;
   *) echo "usage: service.sh [start|stop|restart|ensure]" >&2; exit 2 ;;

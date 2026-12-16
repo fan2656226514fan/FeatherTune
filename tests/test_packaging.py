@@ -50,5 +50,11 @@ class Packaging(unittest.TestCase):
         self.assertEqual(upd['versionCode'], int(c))
         self.assertTrue(upd['zipUrl'].endswith(f'/releases/download/{v}/FeatherTune_{v}.zip'))
         self.assertTrue(upd['changelog'].endswith('/CHANGELOG.md'))
+    def test_cross_file_version_sync_and_clean_layout(self):
+        v, c = build.version()
+        build.check_version_sync(str(ROOT), v, c)
+        self.assertFalse((ROOT / 'module/bin/featherd-daemon.sh').exists())
+        self.assertFalse((ROOT / 'module/bin/sample.sh').exists())
+        self.assertTrue((ROOT / 'tools/sample.sh').exists())
 
 if __name__ == '__main__': unittest.main(verbosity=2)

@@ -46,4 +46,11 @@ v3.0.0 编码完成后经独立研究子代理全量审计，检出的 **4 项 P
 - **真机原生环境摸底**：运行态 `sched_schedstats=1` 已默认启用，原生 `performance_hint` 在线，`shell_back`/`shell_front`/`cpu-*` 温区自动探测成功（`skin=27.3℃`、`cpu=33.2℃`、`headroom=100%`）。
 - **首帧抬升与持久化**：进入测试应用后立即执行单轴 `sched_setattr(MIN=480)`（`syscalls=1/0` 零错误、`touched=1`），`.adpf.journal` 正确写入 `boot_id` 与线程 `starttime`（`9724 9724 3288095 480 -1`）。
 - **TTL 到期自动归零**：600ms 后自动执行单轴 `UCLAMP_RESET_NONE (-1)` 重置（`syscalls=2/0`、`uclamp_min=0`、`touched=0`），`.adpf.journal` 自动删除，退出后机内零残留。
-- **自动化回归**：`cargo clippy --all-targets -- -D warnings` 0 警告；x86_64（117 项）+ AArch64 `qemu-aarch64-static`（85 项）共 **202 项全通过**。
+- **自动化回归**：`cargo clippy --all-targets -- -D warnings` 0 警告；x86_64 与 AArch64 `qemu-aarch64-static` 全套回归全部通过。
+
+---
+
+## 5. v3.2.0 深度审计加固补充
+
+- **修复 `apply_critical_min()` 单向棘轮锁高（P0-D1）**：旧实现遇 `cur_min >= want` 一律跳过，导致在 `game-adpf` 或持续活跃场景下，触摸/首帧 boost 到期或热裕量收紧后 `uclamp.min` 永远锁死在高位；v3.2.0 改为仅当外部高于 `want`（`prev_owned != Some(cur_min)`）时退让，若内核现值正是本模块前一次写入的 `owned_min` 且 `cur_min > want`，则主动平滑下调至 `want`（并封顶不超过当前 `cur_max`）。
+- **热裕量传感器与渲染线程完善**：`cpu_zones` 上限从 8 增至 24 并按编号排序（完整覆盖一加 15 的 4 颗超大核 `cpu-1-*` 温区）；开启 `cvchg_shell_inject` 时自动跳过 `shell_back` 防止温区互踩；`scan_threads()` 显式纳入主线程 `fg_pid`；移除过宽的 `"Worker"` 匹配并豁免 `RenderWorker`/`CompositorTile`。

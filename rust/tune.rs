@@ -68,9 +68,12 @@ pub fn set_uclamp(group: &str, pct: i32) {
         return;
     }
     if !wrp(&path, &val) || !parse_pct(&rdline(&path).unwrap_or_default(), percent).map(|v| (v - pct as f64).abs() < 1.0).unwrap_or(false) {
-        st().uclamp_ok = false;
-        uclamp_restore();
-        logmsg(&format!("uclamp: {} 写入/读回异常，已还原并停用 uclamp 调整", path));
+        // 仅在写入本身失败或二次重试仍不一致时停用，避免系统服务并发改写偶发竞态导致整次启动永久禁用 uclamp
+        if !wrp(&path, &val) || !parse_pct(&rdline(&path).unwrap_or_default(), percent).map(|v| (v - pct as f64).abs() < 1.0).unwrap_or(false) {
+            st().uclamp_ok = false;
+            uclamp_restore();
+            logmsg(&format!("uclamp: {} 写入/读回连续异常，已还原并停用 uclamp 调整", path));
+        }
     }
 }
 
@@ -202,22 +205,22 @@ pub fn boost_attempted() -> bool {
 // ---------------------------------------------------------------- I/O ----
 /// UFS 预读 256KB、关 iostats（默认关闭的可选项）
 pub fn io_tune(on: bool) {
+    if !on {
+        if st().journal.iter().any(|e| e.path.contains("/queue/read_ahead_kb") || e.path.contains("/queue/iostats")) {
+            journal::restore_where(|p| p.contains("/queue/read_ahead_kb") || p.contains("/queue/iostats"));
+        }
+        return;
+    }
     let sys = st().p.sys.clone();
-    let mut nodes = Vec::new();
     for i in 0..8u8 {
         let d = format!("{}/block/sd{}/queue", sys, (b'a' + i) as char);
-        if is_dir(&d) {
-            nodes.push((format!("{}/read_ahead_kb", d), "256"));
-            nodes.push((format!("{}/iostats", d), "0"));
+        if !is_dir(&d) {
+            continue;
         }
-    }
-    if on {
-        for (p, v) in nodes {
+        for (p, v) in [(format!("{}/read_ahead_kb", d), "256"), (format!("{}/iostats", d), "0")] {
             if rdline(&p).map(|c| c != v).unwrap_or(false) && journal::record_current(&p) {
                 wrp(&p, v);
             }
         }
-    } else {
-        journal::restore_where(|p| p.contains("/queue/read_ahead_kb") || p.contains("/queue/iostats"));
     }
 }

@@ -1,5 +1,5 @@
 /* ============================================================================
-   羽量调校 · ColorOS 17 Living Flow WebUI 逻辑  (v3.1.0)
+   羽量调校 · ColorOS 17 Living Flow WebUI 逻辑  (v3.2.0)
    ---------------------------------------------------------------------------
    通道策略：
      1. 浏览器托管同源 HTTP（action.sh 带 #token=...）
@@ -42,10 +42,10 @@ const MOCK_STATE = {
   chglog_active: 'chg_20261216_170000.csv', chglog_rows: '42',
   adpf_active: '1', adpf_mode: 'daily', adpf_uclamp_min: '0', adpf_worker_max: '512',
   adpf_jank: 'light', adpf_headroom: '96', adpf_crit_tids: '4', adpf_work_tids: '6',
-  games: '175'
+  games: '328'
 };
-const MOCK_RULES = `*  RenderThread|UnityGfx|RHIThread|rhi.thread|VulkanThread  prime
-*  GameThread|UnityMain|main  prime
+const MOCK_RULES = `*  RenderThread|UnityGfx|RHIThread|rhi.thread|VulkanThread  prime2+preempt
+*  GameThread|UnityMain|main  prime1+preempt
 *  AudioTrack|AudioOut_\\d|AAudio|oboe  low
 *  Loading|AsyncLoading|TaskGraphThread|FileIO  perf
 *  Network|Socket|NetThread  low`;
@@ -56,7 +56,10 @@ let initialStatusTxt = '';
 let hasLoadedOnce = false;
 let consecutiveFails = 0;
 let refreshInFlight = false;
+let refreshQueued = false;
+let mutateGen = 0;
 let lastProbeReason = '';
+const sliderDragging = { intensity: false, cvThermal: false };
 
 /* ------------------------------------------------------------------ 通道 1 */
 let execCallbackCounter = 0;
@@ -73,8 +76,8 @@ function isValidStatus(txt) {
     && /^(?:runner|profile|mode)=/m.test(txt);
 }
 function isReadOnlyCmd(cmd) {
-  return cmd === 'status' || cmd === 'doctor' || cmd === 'adpf' || cmd === 'charge'
-    || cmd === 'labels' || cmd === 'apps' || cmd === 'pkg list' || cmd === 'version'
+  return cmd === 'status' || cmd === 'doctor' || cmd === 'adpf' || cmd === 'rules'
+    || cmd === 'labels' || cmd === 'apps' || cmd === 'version' || cmd.startsWith('apprule ')
     || cmd.startsWith('log') || cmd === 'chglog list' || cmd.startsWith('chglog read');
 }
 function shellQuote(value) {
@@ -88,7 +91,7 @@ function ctlCommand(cmd) {
   }
   return [BIN, ...parts].map(shellQuote).join(' ');
 }
-function ksuExecOnce(command, variant = 3, timeoutMs = 8000) {
+function ksuExecOnce(command, timeoutMs = 8000) {
   return new Promise((resolve) => {
     if (!hasKsuExec()) return resolve(null);
     let done = false;
@@ -105,8 +108,7 @@ function ksuExecOnce(command, variant = 3, timeoutMs = 8000) {
       ? (typeof stdout === 'string' ? stdout : '')
       : 'err=exec_failed\n' + (stderr || 'shell exit ' + errno));
     try {
-      if (variant === 2) window.ksu.exec(command, name);
-      else window.ksu.exec(command, '{}', name);
+      window.ksu.exec(command, '{}', name);
     } catch (e) { finish(null); }
   });
 }
@@ -184,22 +186,19 @@ function httpMap(cmd) {
   if (cmd === 'status') return '/status';
   if (cmd === 'doctor') return '/doctor';
   if (cmd === 'adpf')   return '/adpf';
-  if (cmd === 'charge') return '/charge';
-  if (cmd === 'apply')  return '/apply';
+  if (cmd === 'rules')  return '/rules';
   if (cmd === 'restore') return '/restore';
   if (cmd === 'restore-sched') return '/restore-sched';
   if (cmd === 'chglog list') return '/chglog';
   if (cmd.startsWith('chglog read ')) return '/chglog/read?f=' + q(cmd.slice(12).trim());
   if (cmd.startsWith('chglog del '))  return '/chglog/del?f=' + q(cmd.slice(11).trim());
-  if (cmd === 'pkg list') return '/games';
   if (cmd === 'apps') return '/apps';
   if (cmd === 'labels') return '/labels';
+  if (cmd.startsWith('apprule ')) return '/apprule?p=' + q(cmd.slice(8).trim());
   if (cmd.startsWith('app ')) return '/app?' + cmd.slice(4).split(/\s+/)
       .map((v, i) => (i === 0 ? 'op=' : i === 1 ? 'p=' : i === 2 ? 'm=' : i === 3 ? 'a=' : i === 4 ? 'b=' : i === 5 ? 'c=' : 'd=') + q(v))
       .join('&');
   if (cmd.startsWith('log')) return '/log?n=' + (cmd.split(/\s+/)[1] || 60);
-  if (cmd.startsWith('pkg add ')) return '/games/add?p=' + q(cmd.slice(8).trim());
-  if (cmd.startsWith('pkg del ')) return '/games/del?p=' + q(cmd.slice(8).trim());
   if (cmd.startsWith('set ')) {
     const [, k, v] = cmd.split(/\s+/);
     return `/set?k=${q(k)}&v=${q(v || '')}`;
@@ -244,6 +243,7 @@ function operationFailed(result) {
   return false;
 }
 async function mutate(cmd) {
+  mutateGen++;
   const result = await api(cmd);
   if (result === null || !result || /^err=/m.test(result)) return operationFailed(result);
   return true;
@@ -281,7 +281,7 @@ function tryUpgradeToHttp() {
 async function bootstrapKsuExec() {
   const cmd = `t=$(cat ${shellQuote(TOKEN_FILE)} 2>/dev/null); printf '${BOOT_MARK}%s\\n' "$t"; ${shellQuote(BIN)} 'status'`;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const raw = await ksuExecOnce(cmd, 3, attempt === 0 ? 4500 : 6000);
+    const raw = await ksuExecOnce(cmd, attempt === 0 ? 4500 : 6000);
     const parsed = parseBootstrapOutput(raw);
     if (parsed.status) return parsed;
     if (raw && /^err=exec_failed/m.test(raw)) {
@@ -291,6 +291,11 @@ async function bootstrapKsuExec() {
     if (attempt === 0) await new Promise((r) => setTimeout(r, 250));
   }
   return { token: '', status: '' };
+}
+
+function clearInvalidStoredToken() {
+  WEB_TOKEN = '';
+  try { sessionStorage.removeItem(TOKEN_STORAGE); } catch (e) {}
 }
 
 function probe() {
@@ -307,6 +312,10 @@ function probe() {
         initialStatusTxt = s0;
         return TRANSPORT;
       }
+      if (s0 && /^err=(unauthorized|http_403)/m.test(s0)) {
+        clearInvalidStoredToken();
+        lastProbeReason = 'WebUI 授权令牌已失效，请点击模块「操作」按钮重新打开授权入口。';
+      }
     }
 
     if (hasKsuExec()) {
@@ -320,7 +329,7 @@ function probe() {
           initialStatusTxt = h0;
           return TRANSPORT;
         }
-        if (h0 && /^err=(unauthorized|http_403)/m.test(h0)) WEB_TOKEN = '';
+        if (h0 && /^err=(unauthorized|http_403)/m.test(h0)) clearInvalidStoredToken();
       }
       const boot = await bootstrapKsuExec();
       if (boot.status) {
@@ -342,7 +351,11 @@ function probe() {
         initialStatusTxt = h;
         return TRANSPORT;
       }
-    } else if (!hasKsuExec()) {
+      if (h && /^err=(unauthorized|http_403)/m.test(h)) {
+        clearInvalidStoredToken();
+        lastProbeReason = 'WebUI 授权令牌已失效，请点击模块「操作」按钮重新打开授权入口。';
+      }
+    } else if (!hasKsuExec() && !lastProbeReason) {
       const v = await httpGetOn(location.protocol === 'http:' ? '' : HTTP_BASE, '/version', 1200);
       if (v && /v\d/.test(v)) {
         lastProbeReason = '已检测到守护进程，但缺少 WebUI 授权令牌。请点击模块「操作」按钮打开带令牌的入口。';
@@ -467,16 +480,24 @@ $('#themeBtn')?.addEventListener('click', () => {
   toast(cur === 'auto' ? '浅色' : cur === 'light' ? '深色' : '跟随系统');
 });
 
+let toastEl = null;
+let toastFadeTimer = null;
+let toastHideTimer = null;
 function toast(msg) {
   if (hasKsuExec() && window.ksu && window.ksu.toast) { window.ksu.toast(msg); return; }
-  const el = document.createElement('div');
-  el.textContent = msg;
-  el.style.cssText = 'position:fixed;left:50%;bottom:96px;transform:translateX(-50%);' +
-    'background:rgba(20,22,27,.92);color:#fff;padding:9px 16px;border-radius:999px;' +
-    'font-size:13px;font-weight:500;z-index:99;pointer-events:none;transition:opacity .25s';
-  document.body.appendChild(el);
-  setTimeout(() => { el.style.opacity = '0'; }, 1400);
-  setTimeout(() => el.remove(), 1750);
+  clearTimeout(toastFadeTimer);
+  clearTimeout(toastHideTimer);
+  if (!toastEl || !toastEl.isConnected) {
+    toastEl = document.createElement('div');
+    toastEl.style.cssText = 'position:fixed;left:50%;bottom:96px;transform:translateX(-50%);' +
+      'background:rgba(20,22,27,.92);color:#fff;padding:9px 16px;border-radius:999px;' +
+      'font-size:13px;font-weight:500;z-index:99;pointer-events:none;transition:opacity .25s';
+    document.body.appendChild(toastEl);
+  }
+  toastEl.textContent = msg;
+  toastEl.style.opacity = '1';
+  toastFadeTimer = setTimeout(() => { if (toastEl) toastEl.style.opacity = '0'; }, 1400);
+  toastHideTimer = setTimeout(() => { if (toastEl) { toastEl.remove(); toastEl = null; } }, 1750);
 }
 
 /* ---------------------------------------------------------------- 状态刷新 */
@@ -491,7 +512,7 @@ function showBlocker(on, msg) {
 }
 
 async function refresh() {
-  if (refreshInFlight) return;
+  if (refreshInFlight) { refreshQueued = true; return; }
   refreshInFlight = true;
   try {
     if (TRANSPORT === 'demo') {
@@ -510,6 +531,7 @@ async function refresh() {
       showBlocker(false);
     }
 
+    const myMutGen = mutateGen;
     let txt = '';
     if (initialStatusTxt) {
       txt = initialStatusTxt;
@@ -550,6 +572,12 @@ async function refresh() {
       return;
     }
 
+    // 若请求在途期间用户触发了写操作，丢弃过时快照并立即补拉最新状态，防止开关/滑条瞬时回弹
+    if (myMutGen !== mutateGen) {
+      refreshQueued = true;
+      return;
+    }
+
     consecutiveFails = 0;
     hasLoadedOnce = true;
     showBlocker(false);
@@ -558,7 +586,39 @@ async function refresh() {
     maybeRefreshLiveCurve();
   } finally {
     refreshInFlight = false;
+    if (refreshQueued) {
+      refreshQueued = false;
+      setTimeout(refresh, 80);
+    }
   }
+}
+
+function updateChargeCloud() {
+  const w10 = parseInt(state.chg_w || '0', 10);
+  const dw10 = parseInt(state.chg_dischg_w || '0', 10);
+  const wStr = (w10 / 10).toFixed(1);
+  const dwStr = (dw10 / 10).toFixed(1);
+  const isPlugged = state.plugged === '1' || state.charging === '1' || state.cvchg_engaged === '1';
+  const isChg = state.charging === '1' || state.cvchg_engaged === '1';
+  const isNetDischg = isPlugged && state.chg_net_dischg === '1';
+  const liveProto = (state.cvchg_proto && state.cvchg_proto !== '-')
+    ? state.cvchg_proto
+    : (state.chg_proto || (isChg ? '充电中' : (isPlugged ? '已插线' : '')));
+  const chgCloud = $('#chargeCloud');
+  if (chgCloud) {
+    const showCloud = isChg && activeTab !== 'charge';
+    chgCloud.classList.toggle('hidden', !showCloud);
+    if (showCloud) {
+      const proto = PROTO_MAP[liveProto] || liveProto || '充电中';
+      const rows = parseInt(state.chglog_rows || '0', 10);
+      const tStr = state.temp ? `${state.temp}℃` : '';
+      const pwrPart = isNetDischg
+        ? `${proto} 慢充${dw10 > 0 ? ' · 净耗 ' + dwStr + 'W' : ''}`
+        : `${proto} ${wStr}W`;
+      setText($('#chargeCloudText'), `${pwrPart}${tStr ? ' · ' + tStr : ''}${rows > 0 ? ' · 已录 ' + rows + ' 点' : ''} · 查看曲线`);
+    }
+  }
+  return { w10, dw10, wStr, dwStr, isPlugged, isChg, isNetDischg, liveProto };
 }
 
 function render() {
@@ -601,30 +661,7 @@ function render() {
   }
 
   // 充电流体云胶囊（基于内核 uevent + power_supply 三态真源：未插电 / 充电中 / 电脑USB慢充净耗）
-  const w10 = parseInt(state.chg_w || '0', 10);
-  const dw10 = parseInt(state.chg_dischg_w || '0', 10);
-  const wStr = (w10 / 10).toFixed(1);
-  const dwStr = (dw10 / 10).toFixed(1);
-  const isPlugged = state.plugged === '1' || state.charging === '1' || state.cvchg_engaged === '1';
-  const isChg = state.charging === '1' || state.cvchg_engaged === '1';
-  const isNetDischg = isPlugged && state.chg_net_dischg === '1';
-  const liveProto = (state.cvchg_proto && state.cvchg_proto !== '-')
-    ? state.cvchg_proto
-    : (state.chg_proto || (isChg ? '充电中' : (isPlugged ? '已插线' : '')));
-  const chgCloud = $('#chargeCloud');
-  if (chgCloud) {
-    const showCloud = isChg && activeTab !== 'charge';
-    chgCloud.classList.toggle('hidden', !showCloud);
-    if (showCloud) {
-      const proto = PROTO_MAP[liveProto] || liveProto || '充电中';
-      const rows = parseInt(state.chglog_rows || '0', 10);
-      const tStr = state.temp ? `${state.temp}℃` : '';
-      const pwrPart = isNetDischg
-        ? `${proto} 慢充${dw10 > 0 ? ' · 净耗 ' + dwStr + 'W' : ''}`
-        : `${proto} ${wStr}W`;
-      setText($('#chargeCloudText'), `${pwrPart}${tStr ? ' · ' + tStr : ''}${rows > 0 ? ' · 已录 ' + rows + ' 点' : ''} · 查看曲线`);
-    }
-  }
+  const { w10, dw10, wStr, dwStr, isPlugged, isChg, isNetDischg, liveProto } = updateChargeCloud();
 
   setText($('#restartTitle'), disabled ? '恢复启用并重启' : (schedPaused ? '恢复调度并重启' : '重启守护进程'));
   setText($('#restartSub'), disabled
@@ -704,7 +741,7 @@ function render() {
   const bEl = $('#stBoost');
   if (bEl) {
     setText(bEl, state.cfg_kill_boost !== '1' ? '保留厂商' : (bk > 0 ? bk + ' 项' : (bp > 0 ? '不可写' : '无节点')));
-    if (bk > 0) bEl.title = `来源 ${bsrc}，候选 ${bp} 个`;
+    bEl.title = bk > 0 ? `来源 ${bsrc}，候选 ${bp} 个` : '';
     bEl.classList.toggle('on', bk > 0);
   }
   const tc = $('#stTransport');
@@ -831,22 +868,23 @@ function render() {
     cvEl.classList.toggle('on', ph === 'engaged' || ph === 'cv_only');
     const thTgt = parseInt(state.cfg_cvchg_thermal_target || '450', 10);
     const cvSlider = $('#cvThermal');
-    if (cvSlider && document.activeElement !== cvSlider) {
+    if (cvSlider && !sliderDragging.cvThermal && document.activeElement !== cvSlider) {
       cvSlider.value = thTgt;
       syncSliderTrack(cvSlider);
+      setText($('#cvThVal'), (thTgt / 10).toFixed(1) + '℃');
     }
-    setText($('#cvThVal'), (thTgt / 10).toFixed(1) + '℃');
     const kmodOn = state.cvchg_kmod === '1';
     const kmodEn = state.cfg_cvchg_kmod_enable === '1';
     const nodesOk = state.cvchg_nodes_ok !== '0';
     const kmodErr = (state.cvchg_kmod_err || '').trim();
     if ($('#cvKmodSub')) {
       setText($('#cvKmodSub'), kmodOn
-        ? `cvchg.ko 已就绪 · 钩子 ${state.cvchg_hooks || '0000'} (阶/满/温/PDO)${en ? '' : ' · 闭环未开，钩子待命'}`
+        ? `cvchg.ko 已就绪 · 钩子 ${state.cvchg_hooks || '0000'} (阶/满/温/PDO)${en ? '' : ' · 闭环未开，拔线后卸载'}`
         : !kmodEn ? '内核协同已关闭（纯用户态模式，PPS 上限 ≤4480mV）'
         : !nodesOk ? '当前固件缺少一加充电节点，未加载'
         : kmodErr ? `cvchg.ko 加载失败（已退纯用户态）：${kmodErr}`
-        : 'cvchg.ko 未加载（等待探测或已退纯用户态）');
+        : en ? 'cvchg.ko 未加载（等待按需加载或已退纯用户态）'
+        : '开启闭环控充时按需加载（4 钩子默认全 0 + 看门狗保活）');
     }
     if ($('#cvTrSub')) {
       const trOn = state.cfg_cvchg_timer_reset !== '0';
@@ -937,12 +975,14 @@ function render() {
   // 强度滑条
   const iv = parseInt(state.cfg_intensity ?? state.intensity ?? '50', 10);
   const slider = $('#intensity');
-  if (slider && document.activeElement !== slider) {
+  if (slider && !sliderDragging.intensity && document.activeElement !== slider) {
     slider.value = iv;
     syncSliderTrack(slider);
+    setText($('#intVal'), iv + '%');
   }
-  setText($('#intVal'), iv + '%');
-  renderSceneTable(iv, p);
+  const curIv = slider && (sliderDragging.intensity || document.activeElement === slider)
+    ? (parseInt(slider.value, 10) || iv) : iv;
+  renderSceneTable(curIv, p, gm);
 }
 
 const MODE_DESC = {
@@ -960,16 +1000,24 @@ const GAME_MODE_DESC = {
 };
 
 let lastSceneKey = '';
-function renderSceneTable(iv, curProfile) {
-  const key = `${iv}|${curProfile}`;
+function renderSceneTable(iv, curProfile, gameMode) {
+  const gm = gameMode || state.cfg_game_mode || 'official';
+  const key = `${iv}|${curProfile}|${gm}`;
   if (key === lastSceneKey) return;
   lastSceneKey = key;
   const shift = (v) => Math.max(15, Math.min(100, v + Math.trunc((50 - iv) * 2 / 5)));
+  const gameDesc = gm === 'adpf'
+    ? 'ADPF 线程闭环接管（单轴 uclamp PID + 热裕量）'
+    : gm === 'light'
+      ? '100% 释放 + 风驰同步面板刷新率'
+      : gm === 'aggressive'
+        ? '地板抬升 + rules.conf 线程归位（实验）'
+        : '默认 100% 释放，完整交给风驰引擎';
   const rows = [
     ['daily',   '日常（离手空闲）', `性能 ${shift(72)}% / 超大 ${shift(62)}% · 触摸 100%`],
     ['battery', '省电（低电自动）', `性能 ${shift(50)}% / 超大 ${shift(45)}% · 触摸 75/65%`],
     ['sleep',   '熄屏 3 秒后',      `性能 ${shift(60)}% / 超大 ${shift(50)}% · 亮屏即退`],
-    ['game',    '游戏（命中名单）', '默认 100% 释放，完整交给风驰引擎']
+    ['game',    '游戏（命中名单）', gameDesc]
   ];
   const host = $('#sceneRows');
   if (!host) return;
@@ -1009,6 +1057,7 @@ let chgCurrentFile = '';
 let chgDetail = null;        // { file, kv, points }
 let chgLoaded = false;
 let chgLoading = false;
+let chgFileReqSeq = 0;
 let chgLastRowSeen = -1;
 let chgLastLivePull = 0;
 let chgSeriesOn = { power: true, current: true, temp: true, soc: false, vbat: false };
@@ -1152,9 +1201,11 @@ async function loadChgSessions(autoLoadFirst = true) {
   chgLoading = true;
   try {
     const raw = await api('chglog list');
-    if (raw && !/^err=/m.test(raw)) {
-      chgSessions = parseChgList(raw);
+    if (!raw || /^err=/m.test(raw)) {
+      if (!chgDetail) renderChgEmpty('读取充电记录列表失败，点击刷新重试');
+      return;
     }
+    chgSessions = parseChgList(raw);
     if (!chgSessions.length) {
       chgCurrentFile = '';
       chgDetail = null;
@@ -1177,7 +1228,9 @@ async function loadChgSessions(autoLoadFirst = true) {
 
 async function loadChgFile(filename) {
   if (!filename) { renderChgEmpty(); return; }
+  const seq = ++chgFileReqSeq;
   const raw = await api(`chglog read ${filename}`);
+  if (seq !== chgFileReqSeq) return;
   if (!raw || /^err=/m.test(raw)) {
     renderChgEmpty('读取充电记录失败');
     return;
@@ -1206,8 +1259,12 @@ function maybeRefreshLiveCurve() {
     return;
   }
   if (!actFile || rows <= 0) return;
+  const hasActInList = chgSessions.some((s) => s.file === actFile);
   const isViewingLive = !chgCurrentFile || chgCurrentFile === actFile;
-  if (isViewingLive && rows !== chgLastRowSeen && Date.now() - chgLastLivePull >= 4500) {
+  if (!hasActInList) {
+    // 正在浏览历史记录期间新接入充电：静默刷新会话下拉列表而不强行切走当前历史视图
+    loadChgSessions(isViewingLive);
+  } else if (isViewingLive && rows !== chgLastRowSeen && Date.now() - chgLastLivePull >= 4500) {
     loadChgSessions(true);
   }
 }
@@ -1351,6 +1408,7 @@ function rebuildChartBase(cssW, cssH, dpr) {
   maxP = Math.max(maxP, parseFloat(kv.PEAK_W || '0') || 0, 10);
   const axP = niceCeil(maxP * 1.08, [20, 30, 40, 60, 80, 100, 120, 150, 200]);
   const domains = {
+    power: { lo: 0, hi: axP },
     temp: tempBucketDomain(points),
     soc: { lo: 0, hi: 100 },
     vbat: { lo: 2.8, hi: 5.0 },
@@ -1369,16 +1427,9 @@ function rebuildChartBase(cssW, cssH, dpr) {
     px[i] = padL + Math.max(0, Math.min(1, rx)) * plotW;
     for (let j = 0; j < active.length; j++) {
       const m = active[j];
-      let ry;
-      if (m.key === 'power') ry = pt.power / axP;
-      else {
-        const d = domains[m.key];
-        ry = (getPointVal(pt, m.key) - d.lo) / (d.hi - d.lo || 1);
-      }
-      ry = Math.max(0, Math.min(1, ry));
-      ys[m.key][i] = m.key === 'power'
-        ? (cssH - padB - ry * plotH)
-        : (padT + (1 - ry) * plotH * 0.92);
+      const d = domains[m.key];
+      const ry = Math.max(0, Math.min(1, (getPointVal(pt, m.key) - d.lo) / (d.hi - d.lo || 1)));
+      ys[m.key][i] = cssH - padB - ry * plotH;
     }
   }
   chgPlot = { W: cssW, H: cssH, padL, padR, padT, padB, active, px, ys, rect: null };
@@ -1394,7 +1445,14 @@ function rebuildChartBase(cssW, cssH, dpr) {
   const lineCol = readCssColor('--line', 'rgba(128,128,128,0.16)');
   const muteCol = readCssColor('--mute', '#8e96a8');
 
-  // 水平网格与功率左轴
+  // 水平网格与动态左轴（优先功率；若关闭功率则自动采用首个启用指标的真实量程）
+  const leftAxis = active[0];
+  const leftDom = domains[leftAxis.key];
+  const fmtAxisTick = (v) => {
+    if (leftAxis.key === 'current') return v >= 1000 ? (v / 1000).toFixed(v % 1000 === 0 ? 0 : 1) + 'k' : String(Math.round(v));
+    if (leftAxis.key === 'vbat') return v.toFixed(1);
+    return String(Math.round(v));
+  };
   ctx.strokeStyle = lineCol;
   ctx.lineWidth = 1;
   ctx.font = '600 9.5px system-ui, -apple-system, sans-serif';
@@ -1405,17 +1463,14 @@ function rebuildChartBase(cssW, cssH, dpr) {
     ctx.moveTo(padL, gy);
     ctx.lineTo(cssW - padR, gy);
     ctx.stroke();
-    if (chgSeriesOn.power) {
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(String(Math.round(axP * (4 - g) / 4)), padL - 5, gy);
-    }
+    const tickVal = leftDom.lo + (leftDom.hi - leftDom.lo) * (4 - g) / 4;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(fmtAxisTick(tickVal), padL - 5, gy);
   }
-  if (chgSeriesOn.power) {
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'top';
-    ctx.fillText('功率 W', 6, 6);
-  }
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillText(`${leftAxis.label} ${leftAxis.unit}`, 6, 6);
 
   // 功率柔光面积填充（ColorOS 17 流光层次）
   if (chgSeriesOn.power && ys.power && points.length > 1) {
@@ -1432,11 +1487,18 @@ function rebuildChartBase(cssW, cssH, dpr) {
     ctx.fill();
   }
 
-  // 多指标折线
+  // 多指标折线（单点会话显式绘制可见圆点）
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
   active.forEach((m) => {
     const arr = ys[m.key];
+    if (points.length === 1) {
+      ctx.beginPath();
+      ctx.arc(px[0], arr[0], 3.5, 0, Math.PI * 2);
+      ctx.fillStyle = m.color;
+      ctx.fill();
+      return;
+    }
     ctx.beginPath();
     ctx.strokeStyle = m.color;
     ctx.lineWidth = m.key === 'power' ? 2.1 : 1.45;
@@ -1486,28 +1548,38 @@ function rebuildChartBase(cssW, cssH, dpr) {
     if (loIdx !== hiIdx && points.length > 3) drawTag(loIdx, false);
   });
 
-  // X 轴时间刻度
+  // X 轴时间刻度（仅 RTC 墙钟做 HH:MM 精简；非 RTC 相对秒保留完整时长不被截断）
   const xShort = (t1 - t0) < 120;
-  const fmtX = (ts) => { const s = fmtClock(ts, false); return xShort ? s : s.slice(0, 5); };
+  const fmtX = (ts) => {
+    const s = fmtClock(ts, false);
+    if (Number(ts) < 1000000000) return s;
+    return xShort ? s : s.slice(0, 5);
+  };
   ctx.fillStyle = muteCol;
   ctx.font = '500 9.5px system-ui, -apple-system, sans-serif';
   ctx.textBaseline = 'bottom';
-  ctx.textAlign = 'left';
-  ctx.fillText(fmtX(t0), padL, cssH - 4);
-  if (points.length > 2) {
-    const midTs = useTs ? (t0 + (t1 - t0) * 0.5) : points[Math.floor(points.length / 2)].ts;
+  if (points.length === 1) {
     ctx.textAlign = 'center';
-    ctx.fillText(fmtX(midTs), padL + plotW / 2, cssH - 4);
+    ctx.fillText(fmtX(t0), padL + plotW / 2, cssH - 4);
+  } else {
+    ctx.textAlign = 'left';
+    ctx.fillText(fmtX(t0), padL, cssH - 4);
+    if (points.length > 2) {
+      const midTs = useTs ? (t0 + (t1 - t0) * 0.5) : points[Math.floor(points.length / 2)].ts;
+      ctx.textAlign = 'center';
+      ctx.fillText(fmtX(midTs), padL + plotW / 2, cssH - 4);
+    }
+    ctx.textAlign = 'right';
+    ctx.fillText(fmtX(t1), cssW - padR, cssH - 4);
   }
-  ctx.textAlign = 'right';
-  ctx.fillText(fmtX(t1), cssW - padR, cssH - 4);
 
   const noteParts = [];
-  if (chgSeriesOn.power) noteParts.push(`左轴 功率 0–${axP}W`);
-  if (chgSeriesOn.current) noteParts.push(`电流 0–${Math.round(domains.current.hi)}mA`);
-  if (chgSeriesOn.temp) noteParts.push(`温度 ${domains.temp.lo}–${domains.temp.hi}℃`);
-  if (chgSeriesOn.soc) noteParts.push('SOC 0–100%');
-  if (chgSeriesOn.vbat) noteParts.push('单芯电压 2.8–5.0V');
+  const prefix = (k, txt) => (leftAxis.key === k ? '左轴 ' + txt : txt);
+  if (chgSeriesOn.power) noteParts.push(prefix('power', `功率 0–${axP}W`));
+  if (chgSeriesOn.current) noteParts.push(prefix('current', `电流 0–${Math.round(domains.current.hi)}mA`));
+  if (chgSeriesOn.temp) noteParts.push(prefix('temp', `温度 ${domains.temp.lo}–${domains.temp.hi}℃`));
+  if (chgSeriesOn.soc) noteParts.push(prefix('soc', 'SOC 0–100%'));
+  if (chgSeriesOn.vbat) noteParts.push(prefix('vbat', '单芯电压 2.8–5.0V'));
   setText($('#csvAxisNote'), '量程：' + noteParts.join(' · '));
   chgBaseDirty = false;
 }
@@ -1619,10 +1691,7 @@ function showTab(name) {
   if (dock && dock.style && typeof dock.style.setProperty === 'function') {
     dock.style.setProperty('--dock-idx', String(idx));
   }
-  if ($('#chargeCloud')) {
-    const isChg = state.charging === '1' || state.cvchg_engaged === '1';
-    $('#chargeCloud').classList.toggle('hidden', !(isChg && name !== 'charge'));
-  }
+  updateChargeCloud();
   if (name === 'charge') {
     chgChartVisible = true;
     chgBaseDirty = true;
@@ -1663,12 +1732,13 @@ $('#csvSeriesBar')?.addEventListener('click', (e) => {
   scheduleChartDraw();
 });
 
-// 单指 120Hz 曲线滑查（touch-action: pan-y 保证竖向滚动不冲突）
+// 单指 120Hz 曲线滑查（touch-action: pan-y 保证竖向滚动不冲突，指针捕获 + window 兜底防卡死）
 const chgCanvas = $('#chgCanvas');
 if (chgCanvas) {
   chgCanvas.addEventListener('pointerdown', (e) => {
     if (!chgDetail || !chgDetail.points.length) return;
     chgScrubbing = true;
+    try { if (typeof chgCanvas.setPointerCapture === 'function') chgCanvas.setPointerCapture(e.pointerId); } catch (_) {}
     if (chgPlot) chgPlot.rect = null;
     scrubAtClientX(e.clientX);
   }, { passive: true });
@@ -1676,9 +1746,23 @@ if (chgCanvas) {
     if (!chgScrubbing) return;
     scrubAtClientX(e.clientX);
   }, { passive: true });
-  const endScrub = () => { chgScrubbing = false; };
+  const endScrub = (e) => {
+    if (!chgScrubbing) return;
+    chgScrubbing = false;
+    try {
+      if (e && e.pointerId !== undefined && typeof chgCanvas.releasePointerCapture === 'function') {
+        chgCanvas.releasePointerCapture(e.pointerId);
+      }
+    } catch (_) {}
+  };
   chgCanvas.addEventListener('pointerup', endScrub, { passive: true });
   chgCanvas.addEventListener('pointercancel', endScrub, { passive: true });
+  chgCanvas.addEventListener('lostpointercapture', endScrub, { passive: true });
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('pointerup', endScrub, { passive: true });
+    window.addEventListener('pointercancel', endScrub, { passive: true });
+    window.addEventListener('blur', endScrub);
+  }
 }
 
 // 历史会话选择与删除
@@ -1766,14 +1850,29 @@ $$('#gameModeSeg button').forEach((b) => b.addEventListener('click', async () =>
 const sliderEl = $('#intensity');
 if (sliderEl) {
   syncSliderTrack(sliderEl);
+  const startDrag = () => { sliderDragging.intensity = true; };
+  const endDrag = () => { sliderDragging.intensity = false; };
+  sliderEl.addEventListener('pointerdown', startDrag, { passive: true });
+  sliderEl.addEventListener('pointerup', endDrag, { passive: true });
+  sliderEl.addEventListener('pointercancel', endDrag, { passive: true });
+  sliderEl.addEventListener('blur', endDrag);
   sliderEl.addEventListener('input', () => {
+    sliderDragging.intensity = true;
     const v = parseInt(sliderEl.value, 10);
     syncSliderTrack(sliderEl);
     setText($('#intVal'), v + '%');
-    renderSceneTable(v, state.profile || 'daily');
+    renderSceneTable(v, state.profile || 'daily', state.cfg_game_mode || 'official');
   });
   sliderEl.addEventListener('change', async () => {
-    if (!await mutate('set intensity ' + sliderEl.value)) return;
+    sliderDragging.intensity = false;
+    if (!await mutate('set intensity ' + sliderEl.value)) {
+      const oldIv = parseInt(state.cfg_intensity ?? state.intensity ?? '50', 10);
+      sliderEl.value = oldIv;
+      syncSliderTrack(sliderEl);
+      setText($('#intVal'), oldIv + '%');
+      renderSceneTable(oldIv, state.profile || 'daily', state.cfg_game_mode || 'official');
+      return;
+    }
     toast('强度已设为 ' + sliderEl.value + '%');
     setTimeout(refresh, 500);
   });
@@ -1783,12 +1882,26 @@ if (sliderEl) {
 const cvThEl = $('#cvThermal');
 if (cvThEl) {
   syncSliderTrack(cvThEl);
+  const startDrag = () => { sliderDragging.cvThermal = true; };
+  const endDrag = () => { sliderDragging.cvThermal = false; };
+  cvThEl.addEventListener('pointerdown', startDrag, { passive: true });
+  cvThEl.addEventListener('pointerup', endDrag, { passive: true });
+  cvThEl.addEventListener('pointercancel', endDrag, { passive: true });
+  cvThEl.addEventListener('blur', endDrag);
   cvThEl.addEventListener('input', () => {
+    sliderDragging.cvThermal = true;
     syncSliderTrack(cvThEl);
     setText($('#cvThVal'), (parseInt(cvThEl.value, 10) / 10).toFixed(1) + '℃');
   });
   cvThEl.addEventListener('change', async () => {
-    if (!await mutate('set cvchg_thermal_target ' + cvThEl.value)) return;
+    sliderDragging.cvThermal = false;
+    if (!await mutate('set cvchg_thermal_target ' + cvThEl.value)) {
+      const oldTh = parseInt(state.cfg_cvchg_thermal_target || '450', 10);
+      cvThEl.value = oldTh;
+      syncSliderTrack(cvThEl);
+      setText($('#cvThVal'), (oldTh / 10).toFixed(1) + '℃');
+      return;
+    }
     toast('闭环目标温度已设为 ' + (parseInt(cvThEl.value, 10) / 10).toFixed(1) + '℃');
     setTimeout(refresh, 500);
   });
@@ -1799,8 +1912,12 @@ let appsLoaded = false;
 let appListCache = [];
 let appFilterKey = 'all';
 let sheetPkg = '';
+let sheetReqSeq = 0;
+let sheetInitial = null;
 let labelsMap = {};
 let appRenderGen = 0;
+let appSearchTimer = null;
+const ksuLabelChecked = new Set();
 
 async function loadLabels() {
   if (TRANSPORT === 'demo') return;
@@ -1813,20 +1930,35 @@ async function loadLabels() {
   });
   labelsMap = m;
 }
-function ksuPkgInfo(pkg) {
-  try {
-    if (window.ksu && typeof window.ksu.getPackagesInfo === 'function') {
-      const r = JSON.parse(window.ksu.getPackagesInfo(JSON.stringify([pkg])));
-      if (Array.isArray(r) && r[0]) return r[0];
+function fillKsuLabelsBatch(list) {
+  if (!window.ksu || typeof window.ksu.getPackagesInfo !== 'function') return;
+  const missing = [];
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    if (!a.label && !labelsMap[a.pkg] && !ksuLabelChecked.has(a.pkg)) {
+      missing.push(a);
+      ksuLabelChecked.add(a.pkg);
     }
-  } catch (e) {}
-  return null;
+  }
+  const byPkg = new Map(missing.map((a) => [a.pkg, a]));
+  for (let i = 0; i < missing.length; i += 64) {
+    const chunk = missing.slice(i, i + 64).map((a) => a.pkg);
+    try {
+      const res = JSON.parse(window.ksu.getPackagesInfo(JSON.stringify(chunk)));
+      if (Array.isArray(res)) {
+        res.forEach((info) => {
+          if (info && info.packageName && info.appLabel) {
+            const item = byPkg.get(info.packageName);
+            if (item) item.label = info.appLabel;
+          }
+        });
+      }
+    } catch (e) {}
+  }
 }
 function appLabel(a) {
   if (a.label) return a.label;
   if (labelsMap[a.pkg]) return labelsMap[a.pkg];
-  const info = ksuPkgInfo(a.pkg);
-  if (info && info.appLabel) { a.label = info.appLabel; return a.label; }
   return '';
 }
 function hasKsuIcon() {
@@ -1846,7 +1978,22 @@ function appIcon(pkg) {
 const iconQueue = [];
 let iconInFlight = 0;
 const ICON_CONCURRENCY = 4;
+const ICON_CACHE_MAX = 180;
 const iconBlobCache = new Map();
+function putIconBlob(url, objUrl) {
+  if (iconBlobCache.has(url)) {
+    const prev = iconBlobCache.get(url);
+    if (prev && prev !== objUrl) { try { URL.revokeObjectURL(prev); } catch (e) {} }
+    iconBlobCache.delete(url);
+  }
+  iconBlobCache.set(url, objUrl);
+  while (iconBlobCache.size > ICON_CACHE_MAX) {
+    const oldest = iconBlobCache.keys().next().value;
+    const oldVal = iconBlobCache.get(oldest);
+    iconBlobCache.delete(oldest);
+    if (oldVal) { try { URL.revokeObjectURL(oldVal); } catch (e) {} }
+  }
+}
 function pumpIconQueue() {
   while (iconInFlight < ICON_CONCURRENCY && iconQueue.length) {
     const img = iconQueue.shift();
@@ -1871,7 +2018,7 @@ function pumpIconQueue() {
           return;
         }
         const obj = URL.createObjectURL(blob);
-        iconBlobCache.set(url, obj);
+        putIconBlob(url, obj);
         if (img.isConnected) img.src = obj;
       })
       .catch(() => { if (img.parentNode) img.parentNode.classList.add('ph'); })
@@ -1928,6 +2075,7 @@ async function loadApps() {
     const [pkg, mode, game, label] = line.split('|');
     return { pkg, mode: mode === '-' ? 'follow' : mode, game: game === '1', label: label || '' };
   });
+  fillKsuLabelsBatch(appListCache);
   appsLoaded = true;
   renderApps();
   return true;
@@ -1936,9 +2084,7 @@ async function loadApps() {
 async function loadRules() {
   let txt = MOCK_RULES;
   if (TRANSPORT !== 'demo') {
-    const r = TRANSPORT === 'http'
-      ? await httpGet('/rules')
-      : await execApi('doctor');
+    const r = await api('rules');
     if (r && !/^err=/m.test(r)) txt = r;
   }
   renderRules(txt);
@@ -1959,13 +2105,13 @@ function renderRules(txt) {
     const pat = parts.length >= 3 ? parts.slice(1, -1).join(' ') : l;
     const row = dom('div', 'rule-row');
     row.appendChild(dom('code', '', pat));
-    row.appendChild(dom('span', 'tag' + (tgt === 'prime' ? ' t-game' : ''), tgt));
+    row.appendChild(dom('span', 'tag' + (tgt.startsWith('prime') ? ' t-game' : ''), tgt));
     frag.appendChild(row);
   });
   replaceDom(box, frag);
 }
 
-const MODE_CN = { follow: '跟随场景', game: '游戏', battery: '省电', perf: '满速', custom: '自定义' };
+const MODE_CN = { follow: '跟随场景', daily: '均衡', sleep: '熄屏', game: '游戏', battery: '省电', perf: '满速', custom: '自定义' };
 
 function buildAppRow(a) {
   const label = appLabel(a);
@@ -2018,6 +2164,8 @@ function renderApps() {
   const box = $('#appList');
   if (!box) return;
   const myGen = ++appRenderGen;
+  if (iconIO) iconIO.disconnect();
+  iconQueue.length = 0;
   box.textContent = '';
   if (!list.length) {
     box.appendChild(dom('div', 'empty', appListCache.length ? '没有匹配的应用' : '未能读取已安装应用列表'));
@@ -2043,13 +2191,52 @@ function renderApps() {
   }
 }
 
-// ---- 应用策略底部弹层
+// ---- 应用策略底部弹层（按真实 apprule 回填，未改不落盘）
+function setSheetSliders(perf, prime, floor, threads) {
+  const sp = $('#sPerf'), sm = $('#sPrime'), sf = $('#sFloor'), st = $('#sThreads');
+  if (sp) { sp.value = String(perf); syncSliderTrack(sp); }
+  if (sm) { sm.value = String(prime); syncSliderTrack(sm); }
+  if (sf) { sf.value = String(floor); syncSliderTrack(sf); }
+  setText($('#vPerf'), perf + '%');
+  setText($('#vPrime'), prime + '%');
+  setText($('#vFloor'), floor + '%');
+  if (st) st.checked = !!threads;
+}
+function readSheetSnapshot() {
+  return {
+    mode: ($('#sheetMode')?.dataset?.cur) || 'follow',
+    perf: +($('#sPerf')?.value || 100),
+    prime: +($('#sPrime')?.value || 100),
+    floor: +($('#sFloor')?.value || 0),
+    threads: !!($('#sThreads')?.checked)
+  };
+}
 function openSheet(pkg) {
   sheetPkg = pkg;
-  const rec = appListCache.find((a) => a.pkg === pkg) || { pkg, mode: 'follow' };
-  setText($('#sheetPkg'), pkg);
-  setSheetMode(rec.mode === 'follow' && rec.game ? 'game' : rec.mode);
+  const reqSeq = ++sheetReqSeq;
+  const rec = appListCache.find((a) => a.pkg === pkg) || { pkg, mode: 'follow', game: false };
+  setText($('#sheetPkg'), pkg + (rec.game && rec.mode === 'follow' ? ' · 游戏名单' : ''));
+  const initMode = rec.mode || 'follow';
+  setSheetMode(initMode);
+  setSheetSliders(100, 100, 0, true);
+  sheetInitial = { mode: initMode, perf: 100, prime: 100, floor: 0, threads: true };
   $('#appSheet')?.classList.remove('hidden');
+
+  if (TRANSPORT !== 'demo' && initMode !== 'follow') {
+    api(`apprule ${pkg}`).then((raw) => {
+      if (reqSeq !== sheetReqSeq || sheetPkg !== pkg || !raw || /^err=/m.test(raw)) return;
+      const kv = parseKV(raw);
+      if (kv.found !== '1') return;
+      const m = kv.mode || initMode;
+      const perf = Math.max(30, Math.min(100, parseInt(kv.perf || '100', 10) || 100));
+      const prime = Math.max(30, Math.min(100, parseInt(kv.prime || '100', 10) || 100));
+      const floor = Math.max(0, Math.min(80, parseInt(kv.floor || '0', 10) || 0));
+      const threads = kv.threads !== '0';
+      setSheetMode(m);
+      setSheetSliders(perf, prime, floor, threads);
+      sheetInitial = { mode: m, perf, prime, floor, threads };
+    }).catch(() => {});
+  }
 }
 function setSheetMode(mode) {
   const btns = $$('#sheetMode button');
@@ -2070,7 +2257,10 @@ async function saveApp(pkg, mode, perf, prime, floor, threads) {
   return mutate(`app set ${pkg} ${mode} ${perf} ${prime} ${floor} ${threads ? 1 : 0}`);
 }
 
-$('#appSearch')?.addEventListener('input', renderApps);
+$('#appSearch')?.addEventListener('input', () => {
+  clearTimeout(appSearchTimer);
+  appSearchTimer = setTimeout(renderApps, 150);
+});
 $('#appFilter')?.addEventListener('click', (e) => {
   const b = e.target.closest('button');
   if (!b) return;
@@ -2101,15 +2291,28 @@ $('#sheetMode')?.addEventListener('click', (e) => {
     setText(lbl, el.value + '%');
   });
 });
+$('#sheetCancel')?.addEventListener('click', () => {
+  $('#appSheet')?.classList.add('hidden');
+});
 $('#sheetClose')?.addEventListener('click', async () => {
-  const mode = $('#sheetMode').dataset.cur || 'follow';
-  if (!await saveApp(sheetPkg, mode,
-    +$('#sPerf').value, +$('#sPrime').value, +$('#sFloor').value, $('#sThreads').checked)) return;
+  const cur = readSheetSnapshot();
+  const same = sheetInitial
+    && cur.mode === sheetInitial.mode
+    && (cur.mode !== 'custom'
+      || (cur.perf === sheetInitial.perf
+        && cur.prime === sheetInitial.prime
+        && cur.floor === sheetInitial.floor
+        && cur.threads === sheetInitial.threads));
+  if (same) {
+    $('#appSheet')?.classList.add('hidden');
+    return;
+  }
+  if (!await saveApp(sheetPkg, cur.mode, cur.perf, cur.prime, cur.floor, cur.threads)) return;
   const rec = appListCache.find((a) => a.pkg === sheetPkg);
-  if (rec) rec.mode = mode;
+  if (rec) rec.mode = cur.mode;
   $('#appSheet')?.classList.add('hidden');
   renderApps();
-  toast(mode === 'follow' ? '已恢复跟随场景' : '已保存');
+  toast(cur.mode === 'follow' ? '已恢复跟随场景' : '已保存');
 });
 $('#sheetReset')?.addEventListener('click', async () => {
   if (!await saveApp(sheetPkg, 'follow', 100, 100, 0, 1)) return;
@@ -2169,6 +2372,12 @@ $('#btnRestart')?.addEventListener('click', async () => {
   }
   const r = await execApi('restart');
   if (r === null || /^err=/m.test(r)) { operationFailed(r); return; }
+  // 重启后复位通道状态以重新探测新令牌并升级高速回环 HTTP
+  WEB_TOKEN = '';
+  KSU_HTTP = false;
+  TRANSPORT = '';
+  probePromise = null;
+  initialStatusTxt = '';
   toast('守护进程已重启并恢复启用');
   setTimeout(refresh, 1500);
 });
@@ -2181,26 +2390,39 @@ function isChargingControlActive() {
   const pluggedKmod = state.charging === '1' && state.cvchg_kmod === '1';
   return cvActive || legacyActive || pluggedKmod;
 }
-function openRestoreSheet() {
+function openRestoreSheet(chargingActive) {
   const sheet = $('#restoreSheet');
   if (!sheet) return false;
+  const titleEl = $('#restoreSheetTitle');
   const msgEl = $('#restoreSheetMsg');
-  if (msgEl) {
-    if (state.cvchg_phase === 'failsafe') {
-      setText(msgEl, '当前正处于电芯过压 FAILSAFE 锁存保护！若选择全部停用，模块将释放调流与内核钩子，但强制保留 CHG_DISABLE=1 直至拔线或电芯回落至安全电压，绝不裸奔。');
-    } else {
-      const w10 = parseInt(state.chg_w || '0', 10);
-      const proto = state.cvchg_proto && state.cvchg_proto !== '-' ? state.cvchg_proto + ' ' : '';
-      const pwr = w10 > 0 ? `${(w10 / 10).toFixed(1)}W` : '充电中';
-      setText(msgEl, `检测到当前处于快充受控会话（${proto}${pwr}）。推荐仅还原调度与频率参数以保持充电稳定；若全部停用，将先平滑交还电流/电压给原厂再归零钩子，cvchg.ko 延后至拔线后卸载。`);
+  const schedBtn = $('#btnRestoreSched');
+  const allBtn = $('#btnRestoreAll');
+  if (chargingActive) {
+    setText(titleEl, '当前正在执行充电控制');
+    if (schedBtn) schedBtn.classList.remove('hidden');
+    setText(allBtn, '全部停用并软移交原厂充电');
+    if (msgEl) {
+      if (state.cvchg_phase === 'failsafe') {
+        setText(msgEl, '当前正处于电芯过压 FAILSAFE 锁存保护！若选择全部停用，模块将释放调流与内核钩子，但强制保留 CHG_DISABLE=1 直至拔线或电芯回落至安全电压，绝不裸奔。');
+      } else {
+        const w10 = parseInt(state.chg_w || '0', 10);
+        const proto = state.cvchg_proto && state.cvchg_proto !== '-' ? state.cvchg_proto + ' ' : '';
+        const pwr = w10 > 0 ? `${(w10 / 10).toFixed(1)}W` : '充电中';
+        setText(msgEl, `检测到当前处于快充受控会话（${proto}${pwr}）。推荐仅还原调度与频率参数以保持充电稳定；若全部停用，将先平滑交还电流/电压给原厂再归零钩子，cvchg.ko 延后至拔线后卸载。`);
+      }
     }
+  } else {
+    setText(titleEl, '确认还原全部频率与参数？');
+    if (schedBtn) schedBtn.classList.add('hidden');
+    setText(allBtn, '确认还原并停用模块');
+    setText(msgEl, '将立刻释放所有频率上限、ADPF 线程 uclamp、一次性内存属性与温控改动并暂停模块；后续可在顶部胶囊一键恢复启用。');
   }
   sheet.classList.remove('hidden');
   return true;
 }
 
 $('#btnRestore')?.addEventListener('click', async () => {
-  if (isChargingControlActive() && openRestoreSheet()) return;
+  if (openRestoreSheet(isChargingControlActive())) return;
   if (!await mutate('restore')) return;
   toast('已还原频率与参数');
   setTimeout(refresh, 800);

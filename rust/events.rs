@@ -47,9 +47,10 @@ pub fn init() {
     let topapp = crate::fg::topapp_procs_path();
     let w = add(fd, &topapp, IN_MODIFY);
     if w >= 0 {
-        st().ev.wd_topapp.push(w);
+        st().ev.wd_topapp = w;
     }
     let data = st().p.data.clone();
+    // 监听数据目录用于配置变更与 stop 标记（drain 中按白名单过滤，避免日志/状态/csv 写入反复触发）
     st().ev.wd_data = add(fd, &data, IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE);
     let moddir = st().p.moddir.clone();
     if is_dir(&moddir) {
@@ -62,11 +63,26 @@ pub fn init() {
     st().ev.ok = true;
     logv(&format!(
         "events: inotify topapp={} data={} mod={} bright={}",
-        !st().ev.wd_topapp.is_empty(),
+        st().ev.wd_topapp >= 0,
         st().ev.wd_data >= 0,
         st().ev.wd_mod >= 0,
         st().ev.wd_bright >= 0
     ));
+}
+
+pub fn close_and_reset() {
+    let fd = st().ev.ino_fd;
+    if fd >= 0 {
+        unsafe { close(fd) };
+    }
+    st().ev = crate::state::EventState {
+        ino_fd: -1,
+        wd_topapp: -1,
+        wd_data: -1,
+        wd_mod: -1,
+        wd_bright: -1,
+        ok: false,
+    };
 }
 
 pub fn fd() -> i32 {
@@ -95,7 +111,7 @@ pub fn drain() -> Flags {
             let raw = &buf[off + 16..name_end];
             let name = String::from_utf8_lossy(raw.split(|&c| c == 0).next().unwrap_or(&[])).to_string();
             let ev = &st().ev;
-            if ev.wd_topapp.contains(&wd) {
+            if ev.wd_topapp >= 0 && wd == ev.wd_topapp {
                 f.fg = true;
             } else if wd == ev.wd_bright {
                 f.screen = true;

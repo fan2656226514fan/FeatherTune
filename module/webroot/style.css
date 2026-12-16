@@ -1,5 +1,5 @@
 /* ============================================================================
-   羽量调校 · ColorOS 17 Living Flow（光场水生）界面样式  (v3.1.0)
+   羽量调校 · ColorOS 17 Living Flow（光场水生）界面样式  (v3.2.0)
    ---------------------------------------------------------------------------
    性能与动效原则：
      1. 滚动区域 0 backdrop-filter（仅独立合成层的底部悬浮胶囊与弹层遮罩轻度模糊）
@@ -59,7 +59,6 @@
     --violet: #7c3aed;
     --violet-soft: rgba(124, 58, 237, 0.12);
     --cyan: #00a8c6;
-    --cyan-soft: rgba(0, 168, 198, 0.13);
 
     --hero-a: rgba(0, 102, 255, 0.17);
     --hero-b: rgba(0, 196, 178, 0.11);
@@ -99,7 +98,6 @@
       --violet: #a78bfa;
       --violet-soft: rgba(167, 139, 250, 0.18);
       --cyan: #22d3ee;
-      --cyan-soft: rgba(34, 211, 238, 0.18);
 
       --hero-a: rgba(64, 140, 255, 0.24);
       --hero-b: rgba(34, 211, 238, 0.13);
@@ -108,7 +106,6 @@
     }
   }
 
-  :root:has(> head > meta[name="color-scheme"][content="dark"]),
   :root[data-theme="dark"] {
     --bg: #000000;
     --bg-glow-a: rgba(64, 140, 255, 0.13);
@@ -135,7 +132,6 @@
     --violet: #a78bfa;
     --violet-soft: rgba(167, 139, 250, 0.18);
     --cyan: #22d3ee;
-    --cyan-soft: rgba(34, 211, 238, 0.18);
 
     --hero-a: rgba(64, 140, 255, 0.24);
     --hero-b: rgba(34, 211, 238, 0.13);
@@ -306,7 +302,7 @@
     width: 20px;
     height: 20px;
     border-radius: 50%;
-    background: currentColor;
+    background: var(--green);
     color: #fff;
     display: grid;
     place-items: center;
@@ -1020,8 +1016,8 @@
   .aurora-orb {
     position: absolute;
     border-radius: 50%;
-    will-change: transform;
   }
+  .chg-hero[data-active="1"] .aurora-orb { will-change: transform; }
   .aurora-orb.o1 {
     width: 190px;
     height: 190px;
@@ -1086,8 +1082,6 @@
   .chg-hero[data-active="1"][data-mode="slow"] .chg-flow-rail i {
     background: linear-gradient(90deg, var(--accent), var(--orange));
   }
-  .proto-pill.slow { background: var(--accent-soft); color: var(--accent); }
-  .proto-pill.idle { background: var(--surface-tint); color: var(--sub); }
   .chg-hero-top {
     display: flex;
     align-items: flex-start;
@@ -1117,6 +1111,8 @@
     background: var(--green-soft);
     color: var(--green);
   }
+  .proto-pill.slow { background: var(--accent-soft); color: var(--accent); }
+  .proto-pill.idle { background: var(--surface-tint); color: var(--sub); }
   .chg-quad {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1174,6 +1170,7 @@
   }
   .tool-ico svg { width: 14px; height: 14px; }
   .tool-ico.danger { color: var(--red); background: var(--red-soft); }
+  .tool-ico:disabled { opacity: 0.38; cursor: not-allowed; pointer-events: none; }
   .tool-ico:active, .tool-pill:active { transform: scale(0.93); }
 
   .stat-chips {
@@ -1565,6 +1562,7 @@
     margin-bottom: 12px;
   }
   .sheet-head b { font-size: 15.5px; font-weight: 700; word-break: break-all; }
+  .sheet-head-acts { display: flex; align-items: center; gap: 6px; flex: none; }
   .sheet-desc { margin: 0 0 16px; font-size: 13px; color: var(--sub); line-height: 1.6; }
   .sheet-actions { display: flex; flex-direction: column; gap: 9px; }
   .sheet-sliders { margin-top: 8px; }

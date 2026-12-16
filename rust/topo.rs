@@ -84,7 +84,7 @@ pub fn freq_ge(idx: usize, target: i64) -> i64 {
 
 pub fn pct_to_khz(idx: usize, pct: i32) -> i64 {
     let max = st().pol[idx].max;
-    max / 100 * pct.clamp(1, 100) as i64
+    max.saturating_mul(pct.clamp(1, 100) as i64) / 100
 }
 
 pub fn gov_of(idx: isize) -> String {
@@ -126,6 +126,8 @@ pub fn mask_str(cpus: &[u32]) -> String {
 pub fn target_mask(t: &str) -> Option<String> {
     let perf = perf_cpus();
     let prime = prime_cpus();
+    let low = pol_cpus(st().idx_low);
+    let low_base = if !low.is_empty() && st().idx_low != st().idx_perf { &low } else { &perf };
     let pick = |v: &[u32]| if v.is_empty() { None } else { Some(mask_str(v)) };
     match t {
         "prime" => pick(&prime),
@@ -147,13 +149,17 @@ pub fn target_mask(t: &str) -> Option<String> {
             }
         }
         "low" => {
-            let n = perf.len();
-            pick(&perf[..(n * 2 / 3).max(1).min(n)])
+            let n = low_base.len();
+            if st().idx_low != st().idx_perf {
+                pick(low_base)
+            } else {
+                pick(&low_base[..(n * 2 / 3).max(1).min(n)])
+            }
         }
-        "bg" => pick(&perf[..perf.len().min(2)]),
+        "bg" => pick(&low_base[..low_base.len().min(2)]),
         "all" => {
-            let mut a = perf.clone();
-            a.extend(prime.iter().copied());
+            // 合并全部 policy 簇（兼容 2/3/4 簇 SoC，不遗漏小核簇）
+            let mut a: Vec<u32> = st().pol.iter().flat_map(|p| p.cpus.iter().copied()).collect();
             a.sort_unstable();
             a.dedup();
             pick(&a)
@@ -205,7 +211,7 @@ pub fn masks_lines() -> String {
     o
 }
 
-/// 面板最高刷新率（仅供 light/aggressive 实验参考，不等于游戏目标帧率）
+/// 面板最高刷新率（用于 ADPF 帧时间目标与 light/aggressive 实验档）
 pub fn detect_refresh() {
     if st().refresh != 0 {
         return;

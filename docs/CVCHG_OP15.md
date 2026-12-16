@@ -1,6 +1,6 @@
 # 一加 15（ColorOS 17 / GKI 6.12）多协议恒压充电与速度型 PI 温控闭环移植说明
 
-> 本文档记录 FeatherTune v2.1.x（最新 `v2.1.1`）移植并整合 [`aapplle/op13-cvchg`](https://github.com/aapplle/op13-cvchg) 的核心设计与一加 15（`PLK110` / SM8850 / ColorOS 17 / Linux `6.12.69-android16-6`）实机只读逆向与内核 ABI 校验结论。
+> 本文档记录 FeatherTune v2.1–v3.2（最新 `v3.2.0`）移植并整合 [`aapplle/op13-cvchg`](https://github.com/aapplle/op13-cvchg) 的核心设计与一加 15（`PLK110` / SM8850 / ColorOS 17 / Linux `6.12.69-android16-6`）实机只读逆向、内核 ABI 校验与 v3.2.0 安全边界加固结论。
 
 ---
 
@@ -55,11 +55,11 @@ FeatherTune v2.1.0 在 `rust/cvchg.rs` 中默认 `cvchg_setpoint=0`（设备树�
 
 ---
 
-## 4. 离线 5 项 `.ko` ABI / CRC / kCFI / BTI 门禁
+## 4. 离线 6 项 `.ko` ABI / CRC / kCFI / PAC / Dynamic SCS 门禁
 
-一加 15 ColorOS 17 内核启用了严格 `CONFIG_CFI_CLANG=y`、`CONFIG_CFI_ICALL_NORMALIZE_INTEGERS=y`（非 permissive）、`CONFIG_ARM64_PTR_AUTH_KERNEL=y`、`CONFIG_ARM64_BTI=y`、`CONFIG_MODVERSIONS=y` 与 `CONFIG_EXTENDED_MODVERSIONS=y`（未强制模块签名，`# CONFIG_MODULE_SIG_FORCE is not set`）。
+一加 15 ColorOS 17 内核启用了严格 `CONFIG_CFI_CLANG=y`、`CONFIG_CFI_ICALL_NORMALIZE_INTEGERS=y`（非 permissive）、`CONFIG_ARM64_PTR_AUTH_KERNEL=y`、`CONFIG_DYNAMIC_SCS=y`、`CONFIG_MODVERSIONS=y` 与 `CONFIG_EXTENDED_MODVERSIONS=y`（`CONFIG_ARM64_BTI_KERNEL=n`，未强制模块签名，`# CONFIG_MODULE_SIG_FORCE is not set`）。
 
-[`tools/verify_ko.py`](../tools/verify_ko.py) 对任何编出的 `cvchg.ko` 在加载前离线强制执行 5 项门禁：
+[`tools/verify_ko.py`](../tools/verify_ko.py) 对任何编出的 `cvchg.ko` 在加载前离线强制执行 6 项门禁：
 
 1. **`.modinfo` vermagic 标志**：严格匹配 `SMP preempt mod_unload modversions aarch64`。
 2. **`.gnu.linkonce.this_module` 布局**：大小必须为 `0x640`，`init_module` 在 `+0x188`，`cleanup_module` 在 `+0x5f8`。
@@ -67,9 +67,13 @@ FeatherTune v2.1.0 在 `rust/cvchg.rs` 中默认 `cvchg_setpoint=0`（设备树�
 4. **严格 kCFI 前导哈希逐位匹配**：
    - `init_module`: `0x6fbb3035`
    - `cleanup_module`: `0xe5c47d60`
-   - 全部 7 个 `kprobe->pre_handler`: `0xc073bc77`
-   - 全部 10 个 `kernel_param_ops.set`/`.get`: `0xdcf05a8a` / `0x38f99aad`
-5. **ARM64 PAC/BTI 入口序言**：全部 19 个间接调用目标首条指令必须属于 `{paciasp, pacibsp, bti c, bti jc}`。
+   - 全部 `kprobe->pre_handler`: `0xc073bc77`
+   - 全部 `kernel_param_ops.set`/`.get`: `0xdcf05a8a` / `0x38f99aad`
+   - `cvchg_ctl_fops.open` / `.release`: `0x9829071d`（与真机 `camera_extension.ko` 实采一致）
+5. **ARM64 PAC 入口序言**：所有非叶间接调用目标首条指令必须属于 `{paciasp, pacibsp, bti c, bti jc}`（严格校验纯叶函数无 `BL`/`BLR` 例外）。
+6. **Dynamic Shadow Call Stack (`.init.eh_frame`)**：校验 `.init.eh_frame` 与 `.rela.init.eh_frame` 完整存在，确保 6.12 内核加载期动态重写 `scs` 成功。
+
+> **v3.2.0 内核模块加固亮点**：全部跨模块内存读取改走 `copy_from_kernel_nofault()`；新增 `/dev/cvchg_ctl` 进程保活看门狗（守护被强杀时内核 `.release()` 原子归零 4 处钩子）；`full_hook` 改为按需动态 `register_kprobe(&vote_kp)` / `unregister_kprobe(&vote_kp)`（关闭态零 `BRK` 陷阱）；`cvchg.ko` 改为仅在 `enable=1 && cvchg_enable=1 && cvchg_kmod_enable=1` 时按需延迟加载。
 
 ---
 

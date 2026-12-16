@@ -10,8 +10,8 @@
 use std::fs::File;
 use std::time::Instant;
 
-pub const APP_VER: &str = "v3.1.4";
-pub const APP_VC: i32 = 30104;
+pub const APP_VER: &str = "v3.2.0";
+pub const APP_VC: i32 = 30200;
 pub const MAX_POL: usize = 8;
 pub const MAX_RULES: usize = 64;
 pub const MAX_SEEN: usize = 4096;
@@ -113,7 +113,6 @@ pub struct Cfg {
     pub hmbird_tune: i32,
     pub hm_coeff: String,
     pub hm_high: String,
-    pub hmbird_reserved: i32,
     pub hm_heavy: String,
     pub hmbird_frame: i32,
     pub io_tune: i32,
@@ -181,7 +180,6 @@ impl Default for Cfg {
             hmbird_tune: 0,
             hm_coeff: "1152,1024".into(),
             hm_high: "56,60".into(),
-            hmbird_reserved: 192,
             hm_heavy: "0,360,128".into(),
             hmbird_frame: 0,
             io_tune: 0,
@@ -320,9 +318,8 @@ pub struct HmState {
     pub seen: Vec<i64>,
     pub seen_pid: i64,
     pub threads_pinned: i64,
-    pub prop_tids: Vec<(String, i64)>, // (节点, tid)：退出游戏时清除
-    pub aff_tids: Vec<i64>,
-    pub pin_kind: i32,
+    pub prop_tids: Vec<(String, i64, u64)>, // (节点, tid, starttime)：退出游戏时先验 starttime 再清除
+    pub aff_tids: Vec<(i64, u64)>,          // (tid, starttime)
 }
 
 #[derive(Default)]
@@ -339,6 +336,7 @@ pub struct InputDev {
     pub path: String,
     pub name: String,
     pub touch: bool,
+    pub power: bool,
     pub muted_until: Option<Instant>,
 }
 
@@ -354,7 +352,7 @@ pub struct InputState {
 #[derive(Default)]
 pub struct EventState {
     pub ino_fd: i32,
-    pub wd_topapp: Vec<i32>,
+    pub wd_topapp: i32,
     pub wd_data: i32,
     pub wd_mod: i32,
     pub wd_bright: i32,
@@ -364,7 +362,6 @@ pub struct EventState {
 #[derive(Clone, Default)]
 pub struct ChgNode {
     pub path: String,
-    pub orig: String,
     pub valid: bool,
     pub kind: i32, // 0=µA 1=mA 2=charger v2 current_now（息屏 HIDL 限流）
 }
@@ -438,9 +435,6 @@ pub struct State {
     pub http_port: i32,
     pub http_errno: i32,
     pub web_token: Option<String>,
-    pub unzip: String,
-    pub unzip_none: bool,
-    pub icon_ver_checked: bool,
 }
 
 impl State {
@@ -471,7 +465,7 @@ impl State {
             hm: HmState { seen_pid: -1, ..Default::default() },
             boost: BoostState::default(),
             input: InputState::default(),
-            ev: EventState { ino_fd: -1, wd_data: -1, wd_mod: -1, wd_bright: -1, ..Default::default() },
+            ev: EventState { ino_fd: -1, wd_topapp: -1, wd_data: -1, wd_mod: -1, wd_bright: -1, ..Default::default() },
             uev: crate::uevent::UeventState::fresh(),
             chg: ChargeState { last_pct: -1, ..Default::default() },
             chglog: crate::chglog::ChgLogState::default(),
@@ -490,9 +484,6 @@ impl State {
             http_port: 7891,
             http_errno: 0,
             web_token: None,
-            unzip: String::new(),
-            unzip_none: false,
-            icon_ver_checked: false,
         }
     }
 }

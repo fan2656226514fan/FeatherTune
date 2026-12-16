@@ -6,7 +6,7 @@
 
 Zero-dependency Rust Daemon · Google ADPF Per-Task UClamp PID & Thermal Headroom · Event-Driven (`poll` + `inotify` + `evdev`) · Multi-Protocol CV & Velocity-PI Charging · Live Charging Curve Recorder · ColorOS 17 Living Flow WebUI
 
-[![Version](https://img.shields.io/badge/version-v3.1.4-2563eb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v3.2.0-2563eb.svg)](CHANGELOG.md)
 [![Language](https://img.shields.io/badge/Rust-0_external_crates-dea584.svg)](Cargo.toml)
 [![Target](https://img.shields.io/badge/target-AArch64_static--pie-10b981.svg)](tools/build_arm64.sh)
 [![Android](https://img.shields.io/badge/Android-15--17_(SDK_35--37)-3ddc84.svg)](docs/USAGE.md)
@@ -17,7 +17,7 @@ Zero-dependency Rust Daemon · Google ADPF Per-Task UClamp PID & Thermal Headroo
 </div>
 
 > [!NOTE]
-> **当前版本：v3.1.4**。基于一加 15 ColorOS 17 实机快充日志与 `oplus_chg_v2.ko` 反汇编，重构 **UFCS `TIMER_RESET` 防误触与低温自愈机制**（消除 75–82W 稳态误断充导致的亮屏快充弹窗、`0.0W` V 字跌落及 45℃ 误断跌回 18W QC2 锁死），并引入 **温度 × 电压耦合动态恒压保护**（`≥45/47/48.5℃` 同步收紧恒压点与 `FV_MAX` `-15/-30/-45mV` 并带 `1.0℃` 滞回恢复，电压优先防抖消除恒压锯齿），同时在 WebUI「充电」页开放「UFCS 掉档自动重协商」与「壳温 45℃ 墙保护（`shell_back`）」开关。已完成独立代码审计、Rust 单元测试、x86_64 与 AArch64 (`qemu-aarch64-static`) 全量回归测试及一加 15 ColorOS 17 真机验证。
+> **当前版本：v3.2.0**。面向全项目完成 4 路深度代码审计与架构加固：升级为 **两线程零阻塞架构**（控制面 HTTP/UNIX 与 APK 图标提取彻底剥离主事件循环），为 `cvchg.ko` 引入 **`copy_from_kernel_nofault()` 全量容错读、`/dev/cvchg_ctl` 进程保活看门狗与 `full_hook` 按需动态注册**（通过 6 道离线 ABI/kCFI/Dynamic SCS 门禁，仅开启闭环控充时按需加载）；根治 ADPF `apply_critical_min` 单向棘轮锁高、`FAILSAFE` 先禁充再释放、接管前过压护栏、`TIMER_RESET` wakelock 防挂死与 WebUI `#appSheet` 静默覆盖等全部高危/低危缺陷，并清理历史过时文档与死代码。已完成 Rust 单元测试、`clippy -D warnings` 零告警、x86_64 与 AArch64 (`qemu-aarch64-static`) 全量回归测试。
 
 ---
 
@@ -27,7 +27,7 @@ FeatherTune v2.x 不依赖「玄学参数」或激进篡改系统机制，所有
 
 - **日常交互优先，空闲只裁顶端**：手指在屏幕上或应用切换启动窗口（3s）内完全放开上限，保持与原厂一致的流畅度；仅在空闲期裁掉频率表顶端能效最差的高频段，并适度收紧非 `top-app` cgroup 的 `cpu.uclamp.max`。
 - **游戏不与风驰（`hmbird_II`）对抗**：默认 `game_mode=official` 进入游戏后彻底释放模块施加的全部频率上限、地板、`uclamp` 与 `boost` 修改，将选频与任务放置完整交还系统风驰框架，避免两套调度逻辑互相拉扯导致掉帧和升温。
-- **极低开销的纯事件驱动守护进程**：单线程 `poll()` 同时监听 `inotify`、`evdev`（触摸屏/电源键）、UNIX socket 与回环 HTTP；不再周期性调用 `dumpsys window`（避免持有 WindowManager 全局锁引发游戏卡顿），不再遍历 `/proc`。
+- **极低开销的两线程事件驱动守护进程**：主控制线程单线程 `poll()` 同时监听 `inotify`、`evdev`（触摸屏/电源键）、`NETLINK_KOBJECT_UEVENT` 与内部唤醒管；独立控制面线程（`feather-srv` + 有界工作池）承接 UNIX socket、回环 HTTP 与异步图标提取，彻底消除网络慢连接与 `pm list` 对实时调度/快充环的阻塞。
 - **可证伪、可回滚、Fail-Closed**：每个内核节点首次修改前先落盘持久化还原日志（绑定 `boot_id`）；持久化失败即拒绝写入；正常退出、禁用、卸载或守护进程被 `kill -9` 强杀均可完整还原。
 
 ---
@@ -36,10 +36,10 @@ FeatherTune v2.x 不依赖「玄学参数」或激进篡改系统机制，所有
 
 ```mermaid
 flowchart LR
-    subgraph Events["事件输入（单线程 poll）"]
+    subgraph Events["事件输入（主控制环 poll + 独立 feather-srv 控制面线程）"]
         E1["evdev 只读监听<br/>触摸屏(250ms静默) / 电源键"]
-        E2["inotify 监听<br/>top-app/cgroup.procs · 配置 · 停止标记 · 背光"]
-        E3["控制入口<br/>UNIX Socket (0600) · 127.0.0.1 HTTP (Token)"]
+        E2["inotify + uevent 监听<br/>top-app/cgroup.procs · 配置 · 背光 · 电源插拔"]
+        E3["独立控制面 (feather-srv)<br/>UNIX Socket (0600) · 127.0.0.1 HTTP (Token)"]
     end
 
     subgraph Daemon["feather (Rust 静态 ELF · 0 外部依赖 · 钉低容量双核 · 50ms timer slack)"]
@@ -99,7 +99,7 @@ v3.0 将 Google ADPF 的核心范式沉淀为主调度引擎（详述与审计�
 | **自定义 (`custom`)** | `apps.conf` 按应用配置 | 自定义 `20–100%` + 可选地板 | 同自定义值 | `30 / 40 / 55 / 100` | 覆盖自动场景，改动即时生效 |
 
 > [!TIP]
-> `games.conf` 已合并 AsoulOpt 公开游戏清单（175+ 完整包名，严格按完整包名精确匹配，避免子串误判），也可通过 WebUI「应用」页或 `ctl.sh pkg add <包名>` 自由增删。
+> `games.conf` 已合并 AsoulOpt 公开游戏清单（328 个完整包名，严格按完整包名精确匹配，避免子串误判），也可通过 WebUI「应用」页或 `ctl.sh pkg add <包名>` 自由增删。
 
 ---
 
@@ -112,11 +112,11 @@ v3.0 将 Google ADPF 的核心范式沉淀为主调度引擎（详述与审计�
 | **受控与让渡协议** | 仅接管 `UFCS (15)` 与 `PPS (8)`；原厂 `SVOOC (14)`、`PD (6)`、5V 充电及 ColorOS 旁路充电（`common/plc status=3/4`）全量交还原厂 |
 | **设备树自适应标定** | 启动自动读取 `oplus_spec,vbatt-ov-thr-mv` / `fv-mv` / `ufcs_full_normal_hw_vbat`；一加 15（`OV=4600mV`、`FV=4530mV`）自动收敛至 UFCS `4530mV`、PPS `4520mV`、`FAILSAFE 4550mV`（较一加 13 低 30 mV） |
 | **速度型 PI 温控外环** | 30 秒滑动窗口斜率预测 + 非对称死区 + $I^2 R$ 电流缩放 + Anti-Windup；显著回温区（低于目标 ≥2.0℃）快速解封天花板、`cv_only` 迟滞解锁（`setpoint-15mV`）并按需自愈低功率重协商（免拔插线）；电池温度 `≥50.0℃` 强制释放全部强控与钩子（`≤48.0℃` 恢复） |
-| **可逆内核模块 `cvchg.ko`** | 当 `enable=1`、`cvchg_kmod_enable=1` 且检测到一加充电节点时**启动即预加载**（4 处 kprobe 钩子默认全 `0` 旁路待命，仅在 UFCS/PPS 接管期按需激活）；失败自动 30s 退避重试（最多 3 次）并向 WebUI/`doctor` 透出真实报错，无 `.ko` 或内核不匹配时平滑退回纯用户态（PPS 上限 `≤4480mV`）；插线期停用/还原仅先归还 votable 再清零钩子旁路，延后至拔线或守护退出时安全 `rmmod` |
+| **可逆内核模块 `cvchg.ko`** | 仅在 `enable=1`、`cvchg_enable=1` 且 `cvchg_kmod_enable=1` 并检测到一加充电节点时**按需延迟加载**（关闭态零内核常驻；4 处 kprobe 钩子默认全 `0`，其中 `full_hook` 按需动态注册，跨模块读取全走 `copy_from_kernel_nofault()`）；加载后绑定 `/dev/cvchg_ctl` 看门狗（守护崩溃自动归零钩子），插线期关闭仅清钩子延后至拔线/退出再 `rmmod`；通过 6 道离线 ABI/kCFI/Dynamic SCS 门禁，无 `.ko` 或不匹配时自动回退纯用户态（PPS 上限 `≤4480mV`） |
 | **崩溃兜底与充电期安全还原** | 所有 `oplus-votable`（含 `0444` 节点）与钩子写入均记入 `.restore.journal`，`SIGKILL` 强杀或卸载均可完整归还原厂；充电中点击还原提供「仅还原调度（`restore-sched`）/ 软移交全部停用」双路径，若处 `FAILSAFE` 过压期强制保留 `CHG_DISABLE=1` 直至拔线或电芯回落安全电压 |
 | **全协议充电曲线记录（`chglog.rs`）** | 移植自 `op13-cvchg`，自动记录每次充电（含原厂 SVOOC/PD 与 UFCS/PPS 闭环）的 9 列 CSV（3s 采样、内存缓冲 30s 落盘、保留最近 20 会话），服务端计算梯形积分 Ah/Wh/等效容量与极值保真降采样，独立「充电」页提供 120Hz 双缓冲 Canvas 多维交互曲线（功率/电流/温度/SOC/单芯电压）与历史会话管理 |
 
-详述、实机反汇编分析与 5 项离线 `.ko` 门禁见 [docs/CVCHG_OP15.md](docs/CVCHG_OP15.md)。
+详述、实机反汇编分析与 6 项离线 `.ko` 门禁见 [docs/CVCHG_OP15.md](docs/CVCHG_OP15.md)。
 
 ---
 
@@ -124,7 +124,7 @@ v3.0 将 Google ADPF 的核心范式沉淀为主调度引擎（详述与审计�
 
 | 维度 | v1.x 旧实现 | v2.x 重构实现 |
 | --- | --- | --- |
-| **代码架构** | 单文件 `rust/cpu.rs` + 遗留 C / Shell 后端 | 18 个模块化 Rust 源码（0 外部 crate，静态 PIE ELF）+ 独立 GPL-2.0 `kmod/cvchg.c` |
+| **代码架构** | 单文件 `rust/cpu.rs` + 遗留 C / Shell 后端 | 22 个模块化 Rust 源码（0 外部 crate，静态 PIE ELF）+ 独立 GPL-2.0 `kmod/cvchg.c` |
 | **频率释放语义** | 依赖 `scaling_max_freq` 读回值判归属，温控降频后永久漏释放 | 直接写回 `cpuinfo_max_freq` / `cpuinfo_min_freq`，兼容 `freq_qos` 聚合语义 |
 | **前台与交互感知** | 每 10 秒 `dumpsys window` + 每秒扫 `/proc`，高开销且有锁竞争 | `inotify` 监听 `top-app/cgroup.procs` + `oom_score_adj` + `evdev` 触控/电源键 |
 | **日常功耗与流畅度** | 固定上限 + 默认关闭厂商输入加速（首帧响应变差） | 触控/启动放开上限 + 空闲裁顶；默认保留厂商输入加速（`kill_boost=0`） |
@@ -160,12 +160,12 @@ v3.0 将 Google ADPF 的核心范式沉淀为主调度引擎（详述与审计�
 - **硬件拓扑**：运行时自动探测 cpufreq policy、频点表、核心容量与屏幕刷新率，不硬编码机型
 
 ### 安装步骤
-1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v3.1.4.zip`（已装 `v2.1.2+` 可直接在 ROOT 管理器内在线更新），刷入并重启。
-   - 覆盖升级会无损保留用户配置，自动备份旧配置（`config.ini.v2.bak`）并补全 `v3.0` ADPF 配置段与新版游戏名单。
+1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v3.2.0.zip`（已装 `v2.1.2+` 可直接在 ROOT 管理器内在线更新），刷入并重启。
+   - 覆盖升级会无损保留用户配置，逐键补全缺失配置项并合并新版游戏名单。
 2. **打开 WebUI**：
    - **KernelSU / SukiSU / APatch**：直接在模块列表点击「WebUI」。
    - **Magisk（或禁用 `ksu.exec` 的环境）**：点击模块「操作」按钮，自动唤起带鉴权令牌的本地浏览器界面（`http://127.0.0.1:7891/`）。
-3. **推荐配置**：调度保持默认的 `mode=auto` + `game_mode=official` + `touch_aware=1` 即可；需要第三方 UFCS/PPS 快充温控闭环时再于 WebUI「充电」卡片开启「多协议恒压与温控闭环」（默认 `cvchg_kmod_enable=1` 会在兼容一加设备启动时自动预加载 `cvchg.ko` 且保持 4 钩子 `0000` 待命）。
+3. **推荐配置**：调度保持默认的 `mode=auto` + `game_mode=official` + `touch_aware=1` 即可；需要第三方 UFCS/PPS 快充温控闭环时再于 WebUI「充电」页开启「多协议恒压与温控闭环」（默认 `cvchg_kmod_enable=1` 将在开启闭环控充后按需加载 `cvchg.ko` 并绑定 `/dev/cvchg_ctl` 看门狗）。
 
 ### 常用命令（Android Root Shell）
 ```sh
@@ -208,25 +208,25 @@ FeatherTune/
 │   ├── cvchg.rs         # UFCS/PPS 恒压 PID + 速度型 PI 温控闭环（DT 自动标定 & cvchg.ko 生命周期）
 │   ├── chglog.rs        # 全协议充电会话 9 列 CSV 曲线记录、梯形积分分析与极值保真降采样
 │   ├── charge.rs        # 电池遥测归一化与兼容降流保护（默认关闭）
-│   ├── net.rs           # 0600 UNIX socket + 令牌认证回环 HTTP
-│   ├── icon.rs          # 参数数组 + 异步子进程 APK 图标提取
+│   ├── net.rs           # 独立 feather-srv 控制面线程（0600 UNIX socket + 令牌认证回环 HTTP + 有界工作池）
+│   ├── icon.rs          # 线程安全缓存 + 有界后台线程 APK 图标提取（参数数组防注入）
 │   └── cfg.rs / cmd.rs / topo.rs / state.rs / util.rs
-├── kmod/                # 独立 GPL-2.0 可逆内核辅助模块 cvchg.c 与 ColorOS 17 6.12 符号 CRC 表
+├── kmod/                # 独立 GPL-2.0 可逆内核辅助模块 cvchg.c（含 /dev/cvchg_ctl 看门狗）与 6.12 符号 CRC 表
 ├── module/              # 可刷入模块文件（service/customize/uninstall/action/webroot/etc/bin）
-├── tests/               # 假 Android 树 + 端到端(61) / 策略(19) / ADPF(13) / 控充与曲线(16) / WebUI 桥(12) / 打包(8)回归测试
-├── tools/               # ARM64 交叉编译、cvchg.ko 构建与 5 项离线门禁校验、全量发布验证脚本
+├── tests/               # 假 Android 树 + 端到端 / 策略 / ADPF / 控充与曲线 / WebUI 桥 / 打包回归测试
+├── tools/               # ARM64 交叉编译、cvchg.ko 构建与 6 道离线门禁校验、只读采样脚本与全量发布验证
 ├── docs/                # 重构设计、控充移植、代码审计、验证记录与使用/构建文档
-└── build.py             # LF 归一化、ELF/.ko 校验、Unix 权限打包与源码归档
+└── build.py             # LF 归一化、6 处版本同步、ELF/.ko 校验、Unix 权限打包与源码归档
 ```
 
 ### 一键验证与打包（Linux / WSL）
 需要 `rustc`（含 `aarch64-unknown-linux-gnu` target）、`aarch64-linux-gnu-gcc`、`qemu-aarch64-static`、`python3`、`node`：
 
 ```bash
-# 全量验证（check + x86 129 项回归 + 编译静态 ARM64 + qemu-aarch64 90 项回归 + cvchg.ko 5 项门禁 + 哈希校验）
+# 全量验证（clippy -D warnings + Rust 单测 + x86 全套回归 + 静态 ARM64 + qemu-aarch64 全套回归 + cvchg.ko 6 道门禁 + 打包自检）
 bash tools/validate_release.sh
 
-# 单独校验 cvchg.ko（vermagic / this_module 0x640 / 双 MODVERSIONS CRC / 严格 kCFI / PAC+BTI）
+# 单独校验 cvchg.ko（vermagic / this_module 0x640 / 双 MODVERSIONS CRC / 严格 kCFI / PAC / Dynamic SCS）
 python3 tools/verify_ko.py module/bin/cvchg.ko kmod/op15_6.12.symvers
 
 # 打包模块 ZIP、SHA-256 校验与 GPL 对应源码包（输出至 dist/）

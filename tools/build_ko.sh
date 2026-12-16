@@ -13,7 +13,18 @@ OUT="$ROOT/module/bin/cvchg.ko"
 [ -f "$SRC" ] || { echo "ERROR: missing $SRC" >&2; exit 2; }
 [ -f "$SYMVERS" ] || { echo "ERROR: missing $SYMVERS" >&2; exit 2; }
 
-# Sync exact device CRCs into kernel tree Module.symvers (avoid duplicate KBUILD_EXTRA_SYMBOLS load)
+# 备份并在退出时无损恢复内核树原始 Module.symvers，避免污染其它外部模块构建
+ORIG_SYMVERS_BAK=""
+cleanup() {
+  if [ -n "$ORIG_SYMVERS_BAK" ] && [ -f "$ORIG_SYMVERS_BAK" ]; then
+    mv -f "$ORIG_SYMVERS_BAK" "$KT/Module.symvers"
+  fi
+}
+trap cleanup EXIT
+if [ -f "$KT/Module.symvers" ]; then
+  ORIG_SYMVERS_BAK="$(mktemp /tmp/kbuild_symvers.XXXXXX)"
+  cp -f "$KT/Module.symvers" "$ORIG_SYMVERS_BAK"
+fi
 cp -f "$SYMVERS" "$KT/Module.symvers"
 
 rm -rf "$BUILD"
@@ -30,7 +41,7 @@ KO="$BUILD/cvchg.ko"
 echo "== Stripping debug info =="
 llvm-strip"$LLVM_VER" --strip-debug "$KO"
 
-echo "== Verifying 5 offline ABI/CRC/kCFI gates =="
+echo "== Verifying 6 offline ABI/CRC/kCFI/SCS gates =="
 python3 "$ROOT/tools/verify_ko.py" "$KO" "$SYMVERS"
 
 mkdir -p "$(dirname "$OUT")"
@@ -38,3 +49,10 @@ cp -f "$KO" "$OUT"
 chmod 0644 "$OUT"
 echo "== Installed verified kernel module -> $OUT ($(stat -c%s "$OUT") B) =="
 sha256sum "$OUT"
+
+if [ -f "$ROOT/module/bin/feather" ]; then
+  PATH="/root/.cargo/bin:$PATH"
+  if command -v rustc >/dev/null 2>&1; then
+    python3 "$ROOT/tools/build_info.py"
+  fi
+fi

@@ -463,6 +463,43 @@ class AdpfTests(unittest.TestCase):
             mn, mx, _ = self.fake.get_mock_uclamp(3500, tid)
             self.assertEqual((mn, mx), (0, 1024), f"Audio worker tid={tid} must remain strictly exempt")
 
+    def test_14_owned_min_steps_down_after_boost_and_renderworker_exempt(self):
+        """P0-D1 regression: owned uclamp.min MUST step DOWN after launch boost expires in game-adpf (no one-way ratchet), and RenderWorker/CompositorTile remain exempt."""
+        self.fake.add_proc(
+            3600,
+            "com.test.ratchetgame",
+            0,
+            [
+                (3600, "main", 0),
+                (3601, "GameThread", 0),
+                (3602, "RenderThread", 0),
+                (3603, "GfxRenderWorker", 0),
+                (3604, "CompositorTile", 0),
+                (3605, "BackgroundWorke", 0),
+            ],
+        )
+        wr(self.fake.data / "games.conf", "com.test.ratchetgame\n")
+        self.start_daemon()
+        self.cli("set", "game_mode", "adpf")
+        self.fake.set_top_app([900, 3600])
+        self.cli("apply")
+
+        # Immediately after launch, CPU_LOAD_RESET raises GameThread to >= 512
+        mn_boost, mx_boost, _ = self.fake.get_mock_uclamp(3600, 3601)
+        self.assertGreaterEqual(mn_boost, 512, f"expected launch boost >= 512, got {mn_boost}")
+        self.assertEqual(mx_boost, 1024)
+        # RenderWorker and CompositorTile must NOT be MAX-clamped
+        self.assertEqual(self.fake.get_mock_uclamp(3600, 3603)[:2], (0, 1024))
+        self.assertEqual(self.fake.get_mock_uclamp(3600, 3604)[:2], (0, 1024))
+        self.assertLess(self.fake.get_mock_uclamp(3600, 3605)[1], 1024)
+
+        # Wait out 600ms launch boost; game-adpf idle floor (~224) is lower than 512 -> MUST step down!
+        time.sleep(0.75)
+        self.cli("apply")
+        mn_after, _, _ = self.fake.get_mock_uclamp(3600, 3601)
+        self.assertLess(mn_after, mn_boost, f"P0-D1 ratchet bug: uclamp.min stayed stuck at {mn_after} (was {mn_boost})")
+        self.assertGreater(mn_after, 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

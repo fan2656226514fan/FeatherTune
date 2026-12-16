@@ -23,11 +23,32 @@ fn pol_max(idx: isize) -> i64 {
     pol(idx).map(|p| p.max).unwrap_or(0)
 }
 
-/// 核心状态（WebUI 依赖这些键名）
-pub fn core_status() -> String {
-    let s = st();
-    let (ip, ipr) = (s.idx_perf, s.idx_prime);
-    let ps = read_power_state();
+/// 核心状态（WebUI 依赖这些键名；先收集外部派生读数再只读借用 st()，彻底消除重叠 &mut 别名 UB）
+pub fn core_status_with_ps(ps_opt: Option<&PowerState>) -> String {
+    let (ip, ipr, pol_n) = (st().idx_perf, st().idx_prime, st().pol.len());
+    let ps = match ps_opt {
+        Some(p) => p.clone(),
+        None => read_power_state(),
+    };
+    let cap_p = freq::cap_khz(ip);
+    let cap_pr = freq::cap_khz(ipr);
+    let max_p = pol_max(ip);
+    let max_pr = pol_max(ipr);
+    let gov_p = gov_of(ip);
+    let gov_pr = if ipr == ip { gov_p.clone() } else { gov_of(ipr) };
+    let hm_live = if pol_n <= 2 {
+        gov_p.contains("hmbird") || gov_p.contains("scx") || gov_pr.contains("hmbird") || gov_pr.contains("scx")
+    } else {
+        hmbird::live()
+    };
+    let uclamp_act = tune::uclamp_touched();
+    let cells = battery_cells();
+    let (cl_act, cl_rows) = crate::chglog::active_status();
+    let adpf_s = crate::adpf::status_lines();
+    let props_s = crate::props::status_lines();
+    let cvchg_s = crate::cvchg::status_lines();
+
+    let s = &*st();
     let profile = if s.daemon {
         if s.rt.cur.is_empty() {
             "starting".to_string()
@@ -54,19 +75,19 @@ pub fn core_status() -> String {
     kv("interactive", b(s.rt.interactive || s.rt.burst_until.map(|t| Instant::now() < t).unwrap_or(false)).to_string());
     kv("battery", s.rt.last_batt.to_string());
     kv("temp", s.rt.last_temp.to_string());
-    kv("cap_perf", freq::cap_khz(ip).to_string());
-    kv("cap_prime", freq::cap_khz(ipr).to_string());
+    kv("cap_perf", cap_p.to_string());
+    kv("cap_prime", cap_pr.to_string());
     kv("cap_perf_pct", s.rt.cap_pct.0.to_string());
     kv("cap_prime_pct", s.rt.cap_pct.1.to_string());
-    kv("max_perf", pol_max(ip).to_string());
-    kv("max_prime", pol_max(ipr).to_string());
-    kv("gov_perf", gov_of(ip));
-    kv("gov_prime", gov_of(ipr));
+    kv("max_perf", max_p.to_string());
+    kv("max_prime", max_pr.to_string());
+    kv("gov_perf", gov_p);
+    kv("gov_prime", gov_pr);
     kv("hmbird", b(s.hm.present).to_string());
-    kv("hmbird_live", b(hmbird::live()).to_string());
+    kv("hmbird_live", b(hm_live).to_string());
     kv("hmbird_tuned", b(s.hm.tuned).to_string());
     kv("threads", s.hm.threads_pinned.to_string());
-    kv("uclamp_active", b(tune::uclamp_touched()).to_string());
+    kv("uclamp_active", b(uclamp_act).to_string());
     kv("boost_killed", s.boost.killed.to_string());
     kv("boost_probed", s.boost.probed.to_string());
     kv("boost_mode", s.boost.mode.to_string());
@@ -87,13 +108,12 @@ pub fn core_status() -> String {
     kv("chg_peak_off", s.chg.peak_off_w10.to_string());
     kv("plugged", b(ps.plugged).to_string());
     kv("charging", b(ps.charging).to_string());
-    kv("cells", battery_cells().to_string());
+    kv("cells", cells.to_string());
     kv("chg_status", ps.status);
     kv("chg_gear", s.chg.gear.to_string());
     kv("chg_node", if s.chg.cur.valid { chg_kind_name(s.chg.cur.kind).to_string() } else { "none".into() });
     kv("chg_suspend", b(s.chg.suspended).to_string());
     kv("chg_last_pct", s.chg.last_pct.to_string());
-    let (cl_act, cl_rows) = crate::chglog::active_status();
     kv("chglog_active", cl_act);
     kv("chglog_rows", cl_rows.to_string());
     kv("intensity", c.intensity.to_string());
@@ -111,10 +131,14 @@ pub fn core_status() -> String {
     kv("cfg_game_mode", c.game_mode.clone());
     kv("cfg_log_level", c.log_level.to_string());
     kv("version", APP_VER.to_string());
-    o.push_str(&crate::adpf::status_lines());
-    o.push_str(&crate::props::status_lines());
-    o.push_str(&crate::cvchg::status_lines());
+    o.push_str(&adpf_s);
+    o.push_str(&props_s);
+    o.push_str(&cvchg_s);
     o
+}
+
+pub fn core_status() -> String {
+    core_status_with_ps(None)
 }
 
 fn volatile(line: &str) -> bool {
@@ -145,9 +169,9 @@ fn volatile(line: &str) -> bool {
     .any(|k| line.starts_with(k))
 }
 
-/// 只有内容（去掉易变字段）变化，或距上次写入超过 60 秒时才落盘
-pub fn state_write(force: bool) {
-    let mut s = core_status();
+/// 只有内容（去掉易变字段）变化，或距上次写入超过 60 秒时才落盘；支持复用本拍 PowerState
+pub fn state_write_with_ps(force: bool, ps_opt: Option<&PowerState>) {
+    let mut s = core_status_with_ps(ps_opt);
     let sig = s.lines().filter(|l| !volatile(l)).fold(0xcbf29ce484222325u64, |h, l| {
         l.bytes().fold(h, |h, c| (h ^ c as u64).wrapping_mul(0x100000001b3))
     });
@@ -161,6 +185,10 @@ pub fn state_write(force: bool) {
         st().rt.state_sig = sig;
         st().rt.state_written = Some(now);
     }
+}
+
+pub fn state_write(force: bool) {
+    state_write_with_ps(force, None);
 }
 
 pub fn write_stopped_state(profile: &str) {
@@ -182,7 +210,13 @@ fn cmd_status() -> String {
         let mut t = fs::read_to_string(&st().p.state).unwrap_or_else(|_| "profile=stopped\n".into());
         t = t
             .lines()
-            .filter(|l| !l.starts_with("runner=") && !l.starts_with("pid="))
+            .filter(|l| {
+                !l.starts_with("runner=")
+                    && !l.starts_with("pid=")
+                    && !l.starts_with("cfg_enable=")
+                    && !l.starts_with("cfg_mode=")
+                    && !l.starts_with("cfg_game_mode=")
+            })
             .map(|l| if l.starts_with("profile=") && l != "profile=off" { "profile=stopped".to_string() } else { l.to_string() })
             .collect::<Vec<_>>()
             .join("\n");
@@ -202,7 +236,8 @@ fn cmd_status() -> String {
         let n = st().pol[i].name.clone();
         out.push_str(&format!("gov_{}={}\nmax_{}={}\n", n, gov_of(i as isize), n, cur_max(i as isize)));
     }
-    let s = st();
+    let scx = hmbird::scx_ops();
+    let s = &*st();
     out.push_str(&format!(
         "market={}\nmodel={}\ndevice={}\nplatform={}\nandroid={}\ngames={}\nscx_ops={}\n",
         s.market,
@@ -211,9 +246,9 @@ fn cmd_status() -> String {
         s.platform,
         s.android,
         s.games.len(),
-        hmbird::scx_ops()
+        scx
     ));
-    if !st().daemon {
+    if !s.daemon {
         out.push_str(&format!("cfg_enable={}\ncfg_mode={}\ncfg_game_mode={}\n", s.c.enable, s.c.mode, s.c.game_mode));
     }
     out
@@ -333,7 +368,7 @@ fn cmd_pkg(args: &[&str]) -> String {
     let p = st().p.games.clone();
     let ok = match a1 {
         "add" => is_game(pkg) || rewrite_lines(&p, |_| false, Some(pkg.to_string())),
-        "del" => rewrite_lines(&p, |l| l.trim() == pkg, None),
+        "del" => rewrite_lines(&p, |l| l.split('#').next().unwrap_or("").trim() == pkg, None),
         _ => return "err=usage\n".into(),
     };
     st().games_mtime = Some((-1, -1));
@@ -347,7 +382,7 @@ fn cmd_pkg(args: &[&str]) -> String {
     format!("ok={}:{}\n", if a1 == "add" { "added" } else { "removed" }, pkg)
 }
 
-fn cmd_apps(args: &[&str]) -> String {
+fn cmd_apps(args: &[&str], pre_pkgs: Option<&[String]>) -> String {
     let a1 = args.get(1).copied().unwrap_or("");
     let papps = st().p.apps.clone();
     if a1 == "set" || a1 == "del" {
@@ -384,18 +419,32 @@ fn cmd_apps(args: &[&str]) -> String {
         }
         return format!("ok=app:{} mode={} perf={} prime={} floor={} thr={}\n", pkg, mode, pp, pr, fl, th);
     }
-    // apps [list]：第三方应用 + 已有策略
+    // apps [list]：优先使用服务线程预取的 pm 包名表（避免主线程阻塞 10s），离线 CLI 回退同步执行
     let mut out = String::new();
-    if let Some((t, 0)) = run_argv(&["pm", "list", "packages", "-3"], 10000, 1024 * 1024) {
-        for ln in t.lines() {
-            let p = ln.trim().strip_prefix("package:").unwrap_or(ln.trim());
-            if !pkg_ok(p) || out.len() > 120_000 {
-                continue;
+    let fallback_pkgs: Vec<String>;
+    let pkg_slice: &[String] = match pre_pkgs {
+        Some(v) => v,
+        None => {
+            let mut v = Vec::new();
+            if let Some((t, 0)) = run_argv(&["pm", "list", "packages", "-3"], 10000, 1024 * 1024) {
+                for ln in t.lines() {
+                    let p = ln.trim().strip_prefix("package:").unwrap_or(ln.trim());
+                    if pkg_ok(p) {
+                        v.push(p.to_string());
+                    }
+                }
             }
-            let ar = app_find(p);
-            let mode = if ar >= 0 { st().apps[ar as usize].mode.clone() } else { "-".into() };
-            out.push_str(&format!("{}|{}|{}|{}\n", p, mode, b(is_game(p)), label_of(p).unwrap_or_default()));
+            fallback_pkgs = v;
+            &fallback_pkgs
         }
+    };
+    for p in pkg_slice {
+        if out.len() > 120_000 {
+            break;
+        }
+        let ar = app_find(p);
+        let mode = if ar >= 0 { st().apps[ar as usize].mode.clone() } else { "-".into() };
+        out.push_str(&format!("{}|{}|{}|{}\n", p, mode, b(is_game(p)), label_of(p).unwrap_or_default()));
     }
     if out.is_empty() {
         for a in st().apps.clone() {
@@ -420,10 +469,17 @@ fn cmd_charge() -> String {
     } else {
         String::new()
     };
-    let c = &st().chg;
+    let cap = battery_cap();
+    let temp = battery_temp();
+    let status = battery_status();
+    let pw10 = power_w10(mv, ma);
+    let cells = battery_cells();
+    let adap10 = adapter_power_w10();
+    let s = &*st();
+    let c = &s.chg;
     let mut o = format!(
         "enabled={} active={} suspended={} gear={} last_pct={}\nnode={} kind={} orig={}\nsuspend_node={}\nsoc={} temp={} status={} knee={} wall={} resume={} curve={}\npower={:.1}W cells={} vbat={}mV ibat={:+}mA adapter={:.1}W peak={:.1}W on={:.1}W off={:.1}W\n",
-        st().c.charge_ctrl,
+        s.c.charge_ctrl,
         b(c.active),
         b(c.suspended),
         c.gear,
@@ -432,18 +488,18 @@ fn cmd_charge() -> String {
         chg_kind_name(c.cur.kind),
         orig,
         if c.suspend.valid { c.suspend.path.as_str() } else { "-" },
-        battery_cap(),
-        battery_temp(),
-        battery_status(),
-        st().c.charge_knee_soc,
-        st().c.charge_temp_wall,
-        st().c.charge_resume_temp,
-        st().c.chg_curve,
-        power_w10(mv, ma) as f64 / 10.0,
-        battery_cells(),
+        cap,
+        temp,
+        status,
+        s.c.charge_knee_soc,
+        s.c.charge_temp_wall,
+        s.c.charge_resume_temp,
+        s.c.chg_curve,
+        pw10 as f64 / 10.0,
+        cells,
         voltage_mv(mv),
         current_ma(ma),
-        adapter_power_w10() as f64 / 10.0,
+        adap10 as f64 / 10.0,
         c.peak_w10 as f64 / 10.0,
         c.peak_on_w10 as f64 / 10.0,
         c.peak_off_w10 as f64 / 10.0
@@ -517,6 +573,10 @@ fn apply_now() -> String {
 }
 
 pub fn run_cmd(line: &str) -> String {
+    run_cmd_with_pkgs(line, None)
+}
+
+pub fn run_cmd_with_pkgs(line: &str, pre_pkgs: Option<&[String]>) -> String {
     let args: Vec<&str> = line.split_whitespace().collect();
     let Some(&cmd) = args.first() else { return "err=empty\n".into() };
     cfg_load();
@@ -527,6 +587,7 @@ pub fn run_cmd(line: &str) -> String {
     match cmd {
         "status" => cmd_status(),
         "doctor" | "probe" => cmd_doctor(),
+        "rules" => fs::read_to_string(&st().p.rules).unwrap_or_default(),
         "apply" => {
             st().rt.sched_paused = false;
             apply_now()
@@ -557,8 +618,10 @@ pub fn run_cmd(line: &str) -> String {
             if st().daemon {
                 policy::restore_sched_only();
                 state_write(true);
+                "ok=restored_sched\n".into()
+            } else {
+                "err=daemon_down\n".into()
             }
-            "ok=restored_sched\n".into()
         }
         "restore" => {
             if cfg_set("enable", "0").is_err() {
@@ -583,8 +646,22 @@ pub fn run_cmd(line: &str) -> String {
         }
         "log" => cmd_log(args.get(1).map(|s| atoi_safe(s, 60)).unwrap_or(60)),
         "games" | "pkg" => cmd_pkg(&args),
-        "apps" | "app" => cmd_apps(&args),
-        "apprule" => st().apps.iter().map(|a| format!("{}|{}|{}|{}|{}|{}\n", a.pkg, a.mode, a.perf, a.prime, a.floor, a.threads)).collect(),
+        "apps" | "app" => cmd_apps(&args, pre_pkgs),
+        "apprule" => match args.get(1) {
+            Some(p) => {
+                if !pkg_ok(p) {
+                    "err=bad_pkg\n".into()
+                } else if let Some(a) = st().apps.iter().find(|a| a.pkg == *p) {
+                    format!(
+                        "found=1\npkg={}\nmode={}\nperf={}\nprime={}\nfloor={}\nthreads={}\n",
+                        a.pkg, a.mode, a.perf, a.prime, a.floor, a.threads
+                    )
+                } else {
+                    "found=0\n".into()
+                }
+            }
+            None => st().apps.iter().map(|a| format!("{}|{}|{}|{}|{}|{}\n", a.pkg, a.mode, a.perf, a.prime, a.floor, a.threads)).collect(),
+        },
         "labels" => st().labels.iter().map(|l| format!("{}={}\n", l.pkg, l.name)).collect(),
         "icon" => match args.get(1) {
             Some(p) => match icon::icon_get(p, matches!(args.get(2), Some(&"force") | Some(&"1") | Some(&"-f"))) {
@@ -609,7 +686,6 @@ pub fn run_cmd(line: &str) -> String {
         "masks" => masks_lines(),
         "journal" => {
             if !st().daemon {
-                // 守护进程不在：直接显示磁盘上的遗留日志
                 return fs::read_to_string(&st().p.journal).unwrap_or_else(|_| "entries=0\n".into());
             }
             let mut o = format!("entries={}\n", st().journal.len());

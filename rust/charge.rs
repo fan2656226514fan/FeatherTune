@@ -20,11 +20,9 @@ pub fn battery_cap() -> i64 {
 }
 
 pub fn battery_temp() -> i64 {
-    let v = rdnum(&ps("battery/temp"));
-    if v > -400 && v != -1 {
-        v / 10
-    } else {
-        -1
+    match rdline(&ps("battery/temp")).and_then(|s| s.trim().parse::<i64>().ok()) {
+        Some(v) if (-400..=1000).contains(&v) => v / 10,
+        _ => -1,
     }
 }
 
@@ -32,7 +30,22 @@ pub fn battery_status() -> String {
     rdline(&ps("battery/status")).unwrap_or_default()
 }
 
-/// 检查外接供电是否在线（用于在 input_suspend=1 暂停充电时区分「主动停充」和「拔线」）
+/// 仅检查有线供电口在线状态（供 cvchg.rs 区分有线拔线与切换无线充）
+pub fn wired_online() -> Option<bool> {
+    let mut found = false;
+    for n in ["usb/online", "ac/online", "dc/online"] {
+        let p = ps(n);
+        if let Some(v) = rdline(&p) {
+            found = true;
+            if parse_leading_num(&v) == 1 {
+                return Some(true);
+            }
+        }
+    }
+    if found { Some(false) } else { None }
+}
+
+/// 检查任意外接供电是否在线（用于在 input_suspend=1 暂停充电时区分「主动停充」和「拔线」）
 pub fn usb_online() -> Option<bool> {
     let mut found = false;
     for n in ["usb/online", "ac/online", "wireless/online", "dc/online"] {
@@ -132,7 +145,22 @@ pub fn chg_read_power() -> (i64, i64) {
     (rdnum(&ps("battery/voltage_now")), rdnum(&ps("battery/current_now")))
 }
 
+fn oplus_adapter_power_mw() -> i64 {
+    let sys = st().p.sys.clone();
+    for rel in ["class/oplus_chg/common/adapter_power", "devices/virtual/oplus_chg/common/adapter_power"] {
+        let v = rdnum(&format!("{}/{}", sys, rel));
+        if v > 0 {
+            return v;
+        }
+    }
+    0
+}
+
 pub fn adapter_power_w10() -> i64 {
+    let ap_mw = oplus_adapter_power_mw();
+    if ap_mw >= 5_000 {
+        return ap_mw / 100;
+    }
     let v = rdnum(&ps("usb/voltage_max"));
     let i = rdnum(&ps("usb/current_max"));
     if v <= 0 || i <= 0 {
@@ -184,16 +212,17 @@ pub struct PowerState {
     pub temp01: i64,
 }
 
+/// 对齐一加 15 oplus_wired_chg_type_text 权威枚举，与 cvchg::proto_name 完全一致
 fn proto_from_chgtype(t: i64) -> &'static str {
     match t {
         1 => "USB",
-        2 => "CDP",
-        3 => "DCP",
-        4 => "QC",
-        5 => "QC3",
+        2 => "DCP",
+        3 => "CDP",
         6 => "PD",
-        7 => "VOOC",
         8 => "PPS",
+        11 => "QC2",
+        12 => "QC3",
+        13 => "VOOC",
         14 => "SVOOC",
         15 => "UFCS",
         _ => "",
@@ -395,14 +424,14 @@ pub fn charge_init() {
         let p = resolve(rel);
         if writable(&p) && rdline(&p).is_some() {
             // 不在探测阶段冻结 orig：拔线时节点可能为 0 或待机值，真正限流前再采样
-            st().chg.cur = ChgNode { path: p, orig: String::new(), valid: true, kind };
+            st().chg.cur = ChgNode { path: p, valid: true, kind };
             break;
         }
     }
     for rel in SUSPEND_CANDS {
         let p = resolve(rel);
         if writable(&p) && rdline(&p).is_some() {
-            st().chg.suspend = ChgNode { path: p, orig: String::new(), valid: true, kind: 0 };
+            st().chg.suspend = ChgNode { path: p, valid: true, kind: 0 };
             break;
         }
     }
@@ -452,8 +481,8 @@ fn base_ma() -> i64 {
     if st().chg.base_ma >= 1500 {
         return st().chg.base_ma;
     }
-    // 优先读取一加适配器功率推算，避免 usb/current_max 仅报 500mA 时误按 500mA 算限流
-    let ap_mw = rdnum(&format!("{}/class/oplus_chg/common/adapter_power", st().p.sys));
+    // 优先读取一加适配器功率推算，兼容 /class 与 /devices/virtual 路径
+    let ap_mw = oplus_adapter_power_mw();
     if ap_mw >= 15_000 {
         return (ap_mw / 11).clamp(1500, 10900);
     }
@@ -486,11 +515,9 @@ fn set_pct(pct: i32) {
     } else {
         let Some(live) = rdline(&n.path) else { return };
         st().chg.orig_cur = parse_leading_num(&live).abs();
-        st().chg.cur.orig = live.clone();
         live
     };
     let v: i64 = match n.kind {
-        2 if pct >= 100 => 0,
         2 => (base_ma() * pct as i64 / 100).max(500),
         1 => ((if st().chg.orig_cur > 0 { st().chg.orig_cur } else { 3000 }) * pct as i64 / 100).max(500),
         _ => ((if st().chg.orig_cur > 0 { st().chg.orig_cur } else { 3_000_000 }) / 100 * pct as i64).max(100_000),
@@ -514,7 +541,6 @@ fn release_cur() {
     st().chg.v2_written = 0;
     st().chg.last_pct = -1;
     st().chg.orig_cur = 0;
-    st().chg.cur.orig.clear();
 }
 
 fn suspend(on: bool) {
@@ -540,9 +566,9 @@ fn suspend(on: bool) {
     }
 }
 
-/// 每个 tick 调用；停用或不充电或由 cvchg 闭环接管时立即交还
+/// 每个 tick 调用；停用、不充电或 cvchg 处于接管/过渡态时立即交还，杜绝双控互搏
 pub fn charge_tick(charging: bool, screen: bool) {
-    if st().c.enable == 0 || st().c.charge_ctrl == 0 || !charging || crate::cvchg::is_engaged() {
+    if st().c.enable == 0 || st().c.charge_ctrl == 0 || !charging || crate::cvchg::is_managing() {
         if st().chg.active || st().chg.suspended {
             charge_restore();
         }
@@ -554,8 +580,12 @@ pub fn charge_tick(charging: bool, screen: bool) {
     }
     let v2_screen_on = st().chg.cur.valid && st().chg.cur.kind == 2 && screen;
     if st().chg.cur.valid && st().chg.cur.kind == 2 {
-        let ma = current_ma(rdnum(&ps("battery/current_now"))).abs();
-        st().chg.base_ma = st().chg.base_ma.max(ma);
+        // 仅采信正向充入电流（一加负号为充入，正号为净放电，防止净放电污染基准电流）
+        let raw_ma = current_ma(rdnum(&ps("battery/current_now")));
+        let chg_ma = if raw_ma < 0 { -raw_ma } else { 0 };
+        if chg_ma > 0 {
+            st().chg.base_ma = st().chg.base_ma.max(chg_ma);
+        }
         if screen && st().chg.v2_written != 0 {
             // 亮屏时内核把 current_now 写入当作取消投票：释放，交还厂商 HAL
             release_cur();

@@ -19,9 +19,6 @@ tests/fakebin/
 tests/topo44/
 tests/data44/
 
-# 本地调试脚本生成的产物
-shots/*.tmp
-
 # 系统垃圾
 .DS_Store
 Thumbs.db
@@ -33,6 +30,3 @@ __pycache__/
 
 # 测试编译产物
 tests/feather_x86
-
-# 一次性推送脚本（网络受限时用 REST API 代替 git push）
-tools/push_via_api.py

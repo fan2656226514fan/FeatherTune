@@ -1,12 +1,17 @@
 // ============================================================================
-//  icon.rs —— 从 APK 抠应用图标（WebUI 在管理器原生接口不可用时的兜底）
+//  icon.rs —— 从 APK 抠应用图标（线程安全缓存 + 有界后台线程提取）
 //
-//  v2.0：所有外部命令用参数数组执行（不经 shell）；APK 路径与条目名做白名单
-//  校验。旧版把 APK 条目名拼进 shell 命令，恶意资源名可导致 root 命令注入。
+//  v3.2 重构：
+//    * 取消 fork 子进程抠图，改用进程内 Mutex<IconCache> + 有界后台线程（最多 2 路），
+//      彻底解决子进程退出丢弃 unzip 探针缓存、高号 fd 泄漏、孤儿进程与 .miss 竞态；
+//    * 同一包名并发请求自动去重，.miss 改用 write_atomic 原子写；
+//    * 兼容 AAB split APK（不再在低分条目上过早 break），修复 JPEG 0xFF 填充解析，
+//      即使高分条目也强制校验图片头维度有效（杜绝脏文本写入缓存）。
 // ============================================================================
+use std::collections::HashSet;
 use std::fs;
+use std::sync::{Mutex, OnceLock};
 
-use crate::state::st;
 use crate::util::*;
 
 const UNZIP_CANDS: [&[&str]; 6] = [
@@ -19,6 +24,20 @@ const UNZIP_CANDS: [&[&str]; 6] = [
 ];
 const ICON_MISS_TTL: i64 = 30 * 60;
 const ICON_CACHE_VER: &str = "4";
+const MAX_EXTRACT_WORKERS: usize = 2;
+
+#[derive(Default)]
+struct IconCache {
+    unzip: Option<Vec<String>>,
+    unzip_none: bool,
+    ver_checked_dir: String,
+    in_flight: HashSet<String>,
+}
+
+fn cache() -> &'static Mutex<IconCache> {
+    static CACHE: OnceLock<Mutex<IconCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(IconCache::default()))
+}
 
 fn safe_path(p: &str) -> bool {
     p.starts_with('/')
@@ -43,7 +62,16 @@ fn apk_paths(pkg: &str) -> Vec<String> {
             }
         }
     }
-    out.sort_by_key(|p| if p.ends_with("/base.apk") { 0 } else { 1 });
+    // base.apk 在前，密度分包（split_config.*dpi.apk）紧随其后
+    out.sort_by_key(|p| {
+        if p.ends_with("/base.apk") {
+            0
+        } else if p.contains("dpi") {
+            1
+        } else {
+            2
+        }
+    });
     out
 }
 
@@ -64,26 +92,31 @@ fn try_list(tool: &[String], apk: &str) -> Option<String> {
 }
 
 fn unzip_list(apk: &str) -> Option<(Vec<String>, String)> {
-    let cached = st().unzip.clone();
-    if !cached.is_empty() {
-        let tool: Vec<String> = cached.split(' ').map(|s| s.to_string()).collect();
+    let (cached, none) = {
+        let g = cache().lock().unwrap_or_else(|e| e.into_inner());
+        (g.unzip.clone(), g.unzip_none)
+    };
+    if let Some(tool) = cached {
         if let Some(l) = try_list(&tool, apk) {
             return Some((tool, l));
         }
-        st().unzip.clear();
-    }
-    if st().unzip_none {
+    } else if none {
         return None;
     }
     for c in UNZIP_CANDS {
         let tool: Vec<String> = c.iter().map(|s| s.to_string()).collect();
         if let Some(l) = try_list(&tool, apk) {
-            st().unzip = tool.join(" ");
+            let mut g = cache().lock().unwrap_or_else(|e| e.into_inner());
+            g.unzip = Some(tool.clone());
+            g.unzip_none = false;
             return Some((tool, l));
         }
     }
-    st().unzip_none = true;
-    logv("icon: 没有可用的 unzip，图标退化为首字母");
+    // 仅在尚未找到任何可用工具时标 unzip_none（避免某张空分包不含 res/ 误判全系统无 unzip）
+    let mut g = cache().lock().unwrap_or_else(|e| e.into_inner());
+    if g.unzip.is_none() {
+        g.unzip_none = true;
+    }
     None
 }
 
@@ -168,7 +201,7 @@ fn le(b: &[u8], o: usize, n: usize) -> i64 {
     b[o..o + n].iter().rev().fold(0i64, |a, &x| (a << 8) | x as i64)
 }
 
-/// 只读文件头得到 (宽, 高)：PNG / WebP / JPEG
+/// 只读文件头得到 (宽, 高)：PNG / WebP / JPEG（正确跳过 0xFF 填充字节）
 fn img_dims(b: &[u8]) -> Option<(i64, i64)> {
     if b.len() > 24 && &b[0..4] == b"\x89PNG" {
         let (w, h) = (be(b, 16, 4), be(b, 20, 4));
@@ -194,21 +227,31 @@ fn img_dims(b: &[u8]) -> Option<(i64, i64)> {
     }
     if b.len() > 16 && b[0] == 0xFF && b[1] == 0xD8 {
         let mut i = 2;
-        while i + 9 < b.len() {
+        while i + 4 < b.len() {
             if b[i] != 0xFF {
                 i += 1;
                 continue;
             }
+            // 跳过合法的连续 0xFF 填充字节
+            while i + 1 < b.len() && b[i + 1] == 0xFF {
+                i += 1;
+            }
+            if i + 1 >= b.len() {
+                break;
+            }
             let m = b[i + 1];
-            if m == 0xD8 || m == 0xD9 || (0xD0..=0xD7).contains(&m) {
+            if m == 0x00 || m == 0x01 || m == 0xD8 || m == 0xD9 || (0xD0..=0xD7).contains(&m) {
                 i += 2;
                 continue;
             }
-            let len = be(b, i + 2, 2) as usize;
-            if len < 2 {
+            if i + 4 > b.len() {
                 break;
             }
-            if matches!(m, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+            let len = be(b, i + 2, 2) as usize;
+            if len < 2 || i + 2 + len > b.len() {
+                break;
+            }
+            if matches!(m, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) && len >= 7 {
                 let (h, w) = (be(b, i + 5, 2), be(b, i + 7, 2));
                 return (w > 0 && h > 0).then_some((w, h));
             }
@@ -230,17 +273,24 @@ pub fn img_ctype(b: &[u8]) -> &'static str {
     }
 }
 
-fn missed(pkg: &str) -> bool {
-    let text = fs::read_to_string(format!("{}/.miss", st().p.icons)).unwrap_or_default();
+fn missed_in(dir: &str, pkg: &str) -> bool {
+    let _g = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let text = fs::read_to_string(format!("{}/.miss", dir)).unwrap_or_default();
     let now = now_s();
     text.lines().any(|l| {
         let mut it = l.split('\t');
-        it.next() == Some(pkg) && it.next().and_then(|s| s.parse::<i64>().ok()).map(|ts| ts > 0 && now >= ts && now - ts < ICON_MISS_TTL).unwrap_or(false)
+        it.next() == Some(pkg)
+            && it
+                .next()
+                .and_then(|s| s.parse::<i64>().ok())
+                .map(|ts| ts > 0 && now >= ts && now - ts < ICON_MISS_TTL)
+                .unwrap_or(false)
     })
 }
 
-fn mark_miss(pkg: &str, add: bool) {
-    let mf = format!("{}/.miss", st().p.icons);
+fn mark_miss_in(dir: &str, pkg: &str, add: bool) {
+    let _g = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mf = format!("{}/.miss", dir);
     let now = now_s();
     let mut out = String::new();
     for l in fs::read_to_string(&mf).unwrap_or_default().lines().take(400) {
@@ -255,43 +305,48 @@ fn mark_miss(pkg: &str, add: bool) {
     if add {
         out.push_str(&format!("{}\t{}\n", pkg, now));
     }
-    let _ = fs::write(&mf, out);
+    let _ = write_atomic(&mf, out.as_bytes(), false);
 }
 
-fn ver_check() {
-    if st().icon_ver_checked {
+fn ver_check_dir(dir: &str) {
+    let mut g = cache().lock().unwrap_or_else(|e| e.into_inner());
+    if g.ver_checked_dir == dir {
         return;
     }
-    st().icon_ver_checked = true;
-    let dir = st().p.icons.clone();
-    mkdir_p(&dir);
+    g.ver_checked_dir = dir.to_string();
+    mkdir_p(dir);
     let vp = format!("{}/.ver", dir);
     if fs::read_to_string(&vp).map(|s| s.trim() == ICON_CACHE_VER).unwrap_or(false) {
         return;
     }
-    if let Ok(rd) = fs::read_dir(&dir) {
+    if let Ok(rd) = fs::read_dir(dir) {
         for e in rd.flatten() {
             let _ = fs::remove_file(e.path());
         }
     }
-    let _ = fs::write(&vp, format!("{}\n", ICON_CACHE_VER));
+    let _ = write_atomic(&vp, format!("{}\n", ICON_CACHE_VER).as_bytes(), false);
 }
 
-/// 成功返回缓存文件路径
-pub fn icon_get(pkg: &str, force: bool) -> Option<String> {
+fn run_bytes(v: &[String]) -> Option<Vec<u8>> {
+    let refs: Vec<&str> = v.iter().map(|s| s.as_str()).collect();
+    run_argv_bytes(&refs, 10000, 4 * 1024 * 1024).and_then(|(b, rc)| (rc == 0).then_some(b))
+}
+
+/// 线程安全的图标提取（供 CLI 同步调用与 HTTP 后台线程共用，零 st() 依赖）
+pub fn icon_get_in(icons_dir: &str, pkg: &str, force: bool) -> Option<String> {
     if !pkg_ok(pkg) {
         return None;
     }
-    ver_check();
-    let out = format!("{}/{}", st().p.icons, pkg);
+    ver_check_dir(icons_dir);
+    let out = format!("{}/{}", icons_dir, pkg);
     if force {
         let _ = fs::remove_file(&out);
-        mark_miss(pkg, false);
+        mark_miss_in(icons_dir, pkg, false);
     } else {
         if fs::metadata(&out).map(|m| m.len() > 0).unwrap_or(false) {
             return Some(out);
         }
-        if missed(pkg) {
+        if missed_in(icons_dir, pkg) {
             return None;
         }
     }
@@ -301,39 +356,41 @@ pub fn icon_get(pkg: &str, force: bool) -> Option<String> {
     for apk in &apks {
         if let Some((t, list)) = unzip_list(apk) {
             tool = t;
-            cands.extend(candidates(&list, apk));
-            if !cands.is_empty() {
+            let found = candidates(&list, apk);
+            let strong = found.first().map(|c| c.score >= 800).unwrap_or(false);
+            cands.extend(found);
+            // 仅命中高置信 launcher 图标才提前终止，兼容 AAB 密度分包（split_config.*dpi.apk）
+            if strong {
                 break;
             }
         }
     }
-    if cands.is_empty() {
-        mark_miss(pkg, true);
+    cands.sort_by(|a, b| b.score.cmp(&a.score).then(b.size.cmp(&a.size)));
+    if cands.is_empty() || tool.is_empty() {
+        mark_miss_in(icons_dir, pkg, true);
         return None;
     }
     let mut best: Option<(i64, Vec<u8>)> = None;
-    for c in cands.iter().take(5) {
-        // 图片是二进制：必须按字节取输出，不能经过 UTF-8 转换
+    for c in cands.iter().take(6) {
         let Some(raw) = run_bytes(&unzip_cmd(&tool, &["-p", &c.apk, &c.name])) else { continue };
         if raw.len() < 64 {
             continue;
         }
-        let dims = img_dims(&raw);
-        let square = dims.map(|(w, h)| w == h && w >= 48).unwrap_or(false);
-        let confident = c.score >= 600;
-        if confident {
-            if dims.map(|(w, h)| w < 16 || h < 16).unwrap_or(false) {
-                continue;
-            }
+        // 强制校验真实图片头与有效宽高，杜绝损坏数据或 unzip 文本写入缓存
+        let Some((w, h)) = img_dims(&raw) else { continue };
+        if w < 16 || h < 16 {
+            continue;
+        }
+        if c.score >= 600 {
             if write_atomic(&out, &raw, false) {
                 return Some(out);
             }
             continue;
         }
-        if !square {
+        if w != h || w < 48 {
             continue;
         }
-        let area = dims.map(|(w, h)| w * h).unwrap_or(0);
+        let area = w * h;
         if best.as_ref().map(|b| area > b.0).unwrap_or(true) {
             best = Some((area, raw));
         }
@@ -343,63 +400,51 @@ pub fn icon_get(pkg: &str, force: bool) -> Option<String> {
             return Some(out);
         }
     }
-    mark_miss(pkg, true);
+    mark_miss_in(icons_dir, pkg, true);
     None
 }
 
-/// 二进制输出版本（图片不能经过 UTF-8 转换）
-fn run_bytes(v: &[String]) -> Option<Vec<u8>> {
-    let refs: Vec<&str> = v.iter().map(|s| s.as_str()).collect();
-    crate::util::run_argv_bytes(&refs, 10000, 4 * 1024 * 1024).and_then(|(b, rc)| (rc == 0).then_some(b))
+pub fn icon_get(pkg: &str, force: bool) -> Option<String> {
+    let dir = crate::state::st().p.icons.clone();
+    icon_get_in(&dir, pkg, force)
 }
 
-// ------------------------------------------------------------ 异步抠图 ----
-// 抠一个图标要跑 pm + 多次 unzip（数百毫秒到数秒）。浏览器模式下应用列表一次
-// 会请求上百个图标，同步执行会把调度循环卡住数分钟（期间触控/切换都无法响应）。
-// HTTP 路径改为 fork 子进程在后台抠图，本次返回 pending，WebUI 先显示首字母。
-static mut KIDS: Vec<i32> = Vec::new();
-const MAX_KIDS: usize = 2;
-
-pub fn cached(pkg: &str) -> Option<Vec<u8>> {
+pub fn cached_in(icons_dir: &str, pkg: &str) -> Option<Vec<u8>> {
     if !pkg_ok(pkg) {
         return None;
     }
-    fs::read(format!("{}/{}", st().p.icons, pkg)).ok().filter(|b| !b.is_empty())
+    ver_check_dir(icons_dir);
+    fs::read(format!("{}/{}", icons_dir, pkg)).ok().filter(|b| !b.is_empty())
 }
 
-/// 返回 true 表示已在后台开始抠图
-#[allow(static_mut_refs)]
-pub fn spawn_extract(pkg: &str, force: bool) -> bool {
-    if !pkg_ok(pkg) || (!force && missed(pkg)) {
+/// 后台有界线程抠图（去重 + 最多 2 并发线程，进程内复用 unzip 探测缓存）
+pub fn spawn_extract_in(icons_dir: &str, pkg: &str, force: bool) -> bool {
+    if !pkg_ok(pkg) || (!force && missed_in(icons_dir, pkg)) {
         return false;
     }
-    reap();
-    if unsafe { KIDS.len() } >= MAX_KIDS {
-        return true; // 已有任务在跑：让前端稍后重试
-    }
-    let pid = unsafe { fork() };
-    if pid < 0 {
-        return false;
-    }
-    if pid == 0 {
-        // 子进程：先关掉继承来的 fd（单实例锁、监听 socket、inotify、输入设备），
-        // 否则守护进程退出后子进程仍持有锁，新守护进程会被误判为「已有实例」
-        for fd in 3..1024 {
-            unsafe { close(fd) };
+    {
+        let mut g = cache().lock().unwrap_or_else(|e| e.into_inner());
+        if g.in_flight.contains(pkg) {
+            return true;
         }
-        icon_get(pkg, force);
-        unsafe { _exit(0) };
+        if g.in_flight.len() >= MAX_EXTRACT_WORKERS {
+            return true;
+        }
+        g.in_flight.insert(pkg.to_string());
     }
-    unsafe { KIDS.push(pid) };
-    true
-}
-
-#[allow(static_mut_refs)]
-pub fn reap() {
-    unsafe {
-        KIDS.retain(|&pid| {
-            let mut status = 0;
-            waitpid(pid, &mut status, 1 /* WNOHANG */) == 0
+    let dir_owned = icons_dir.to_string();
+    let pkg_owned = pkg.to_string();
+    let spawned = std::thread::Builder::new()
+        .name("feather-icon".into())
+        .spawn(move || {
+            let _ = icon_get_in(&dir_owned, &pkg_owned, force);
+            let mut g = cache().lock().unwrap_or_else(|e| e.into_inner());
+            g.in_flight.remove(&pkg_owned);
         });
+    if spawned.is_err() {
+        let mut g = cache().lock().unwrap_or_else(|e| e.into_inner());
+        g.in_flight.remove(pkg);
+        return false;
     }
+    true
 }

@@ -7,8 +7,10 @@
 //  只要处于充电态即自动低开销记录（3s 采样、内存缓冲、30s 合并落盘、
 //  自动保留最近 20 个会话），并支持按需刷盘读取与删除历史会话。
 // ============================================================================
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::charge;
@@ -17,9 +19,10 @@ use crate::util::*;
 
 const CSV_HEADER: &str = "ts,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n";
 const SAMPLE_INTERVAL_MS: u64 = 3000;
-const FLUSH_INTERVAL_S: i64 = 30;
+const FLUSH_INTERVAL_MS: u64 = 30_000;
 const FLUSH_BUF_LIMIT: usize = 10;
-const UNPLUG_GRACE_S: i64 = 15;
+const UNPLUG_GRACE_MS: u64 = 15_000;
+const IDLE_GRACE_MS: u64 = 60_000;
 const MAX_SESSIONS: usize = 20;
 const MAX_SESSION_ROWS: usize = 6000;
 const MAX_READ_POINTS: usize = 180;
@@ -29,11 +32,12 @@ pub struct ChgLogState {
     pub active_file: String,
     pub buf: Vec<String>,
     pub rows_written: usize,
-    pub last_sample_ms: u64,
-    pub last_flush_s: i64,
-    pub unplug_since_s: i64,
+    pub last_sample_mono_ms: u64,
+    pub last_flush_mono_ms: u64,
+    pub unplug_since_mono_ms: u64,
     pub pending_note: String,
     pub last_ts_ms: u64,
+    pub row_cache: HashMap<String, ((i64, i64), u64, usize)>,
 }
 
 fn dir_path() -> PathBuf {
@@ -57,7 +61,8 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// 标记关键控充事件（下一拍或立即写入 note 列）
+/// 标记关键控充事件：终态保护事件（FAILSAFE/HIGH_TEMP_RELEASE/TERMINATE/BUS_DROP）在会话活跃时立即采集并落盘，
+/// 精准留存触发瞬间的电压/温度，绝不因 CHG_DISABLE 断流或停机而丢失
 pub fn note_event(note: &str) {
     if note.is_empty() {
         return;
@@ -67,9 +72,23 @@ pub fn note_event(note: &str) {
         .filter(|c| *c != '\r' && *c != '\n' && *c != ',')
         .take(48)
         .collect();
-    if !clean.is_empty() {
-        st().chglog.pending_note = clean;
+    if clean.is_empty() {
+        return;
     }
+    if st().daemon
+        && !st().chglog.active_file.is_empty()
+        && matches!(clean.as_str(), "FAILSAFE" | "HIGH_TEMP_RELEASE" | "TERMINATE" | "BUS_DROP")
+    {
+        let ps = charge::read_power_state();
+        if ps.vbat_mv > 0 {
+            let mono_ms = now_boottime_ms();
+            append_row(&ps, mono_ms, clean);
+            flush();
+            st().chglog.pending_note.clear();
+            return;
+        }
+    }
+    st().chglog.pending_note = clean;
 }
 
 fn list_files_sorted() -> Vec<(String, PathBuf)> {
@@ -122,8 +141,10 @@ fn start_new_session() -> bool {
     cl.active_file = bn;
     cl.buf.clear();
     cl.rows_written = 0;
-    cl.last_flush_s = now_s();
-    cl.unplug_since_s = 0;
+    cl.last_sample_mono_ms = 0;
+    cl.last_flush_mono_ms = now_boottime_ms();
+    cl.unplug_since_mono_ms = 0;
+    cl.last_ts_ms = 0;
     prune_old_sessions();
     true
 }
@@ -134,23 +155,60 @@ pub fn flush() {
         return;
     }
     let p = dir_path().join(&active);
-    let mut payload = String::with_capacity(st().chglog.buf.len() * 64);
+    let need_header = fs::metadata(&p).map(|m| m.len() == 0).unwrap_or(true);
+    let mut payload = String::with_capacity(st().chglog.buf.len() * 64 + if need_header { CSV_HEADER.len() } else { 0 });
+    if need_header {
+        payload.push_str(CSV_HEADER);
+    }
     for line in st().chglog.buf.iter() {
         payload.push_str(line);
     }
+    let prev_len = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&p) {
         if f.write_all(payload.as_bytes()).is_ok() {
             st().chglog.rows_written += st().chglog.buf.len();
             st().chglog.buf.clear();
-            st().chglog.last_flush_s = now_s();
+            st().chglog.last_flush_mono_ms = now_boottime_ms();
+        } else {
+            // 半写保护（如 ENOSPC）：回滚文件长度避免截断脏行与下次重发拼接
+            let _ = f.set_len(prev_len);
         }
     }
 }
 
 pub fn shutdown() {
     flush();
-    st().chglog.active_file.clear();
-    st().chglog.unplug_since_s = 0;
+    let cl = &mut st().chglog;
+    cl.active_file.clear();
+    cl.unplug_since_mono_ms = 0;
+    cl.last_sample_mono_ms = 0;
+    cl.last_ts_ms = 0;
+}
+
+fn append_row(ps: &charge::PowerState, mono_ms: u64, note: String) {
+    let cur_epoch = now_epoch_ms();
+    let ts_ms = if cur_epoch > st().chglog.last_ts_ms {
+        cur_epoch
+    } else {
+        st().chglog.last_ts_ms + 10
+    };
+    st().chglog.last_ts_ms = ts_ms;
+    st().chglog.last_sample_mono_ms = mono_ms;
+    let target_ma = if st().cv.engaged { st().cv.target_current } else { 0 };
+    let line = format!(
+        "{}.{:03},{},{},{},{},{},{},{},{}\n",
+        ts_ms / 1000,
+        ts_ms % 1000,
+        ps.soc,
+        ps.vbat_mv,
+        ps.ibat_ma,
+        ps.temp01,
+        ps.vbus_mv,
+        ps.chgtype,
+        target_ma,
+        note
+    );
+    st().chglog.buf.push(line);
 }
 
 pub struct LiveTelemetry {
@@ -165,41 +223,39 @@ pub struct LiveTelemetry {
     pub discharging: bool,
 }
 
-/// 周期采样入口（由 main.rs housekeeping 与内核 uevent 事件共同驱动；内部按 3s 节流并缓冲落盘）
-pub fn tick() {
-    if !st().daemon {
+/// 复用本拍 PowerState 采样（消除单拍重复读 sysfs；全节流/超时切用单调 CLOCK_BOOTTIME，免疫 NTP 墙钟回跳）
+pub fn tick_with_ps(ps: &charge::PowerState) {
+    if !st().daemon || ps.vbat_mv <= 0 {
         return;
     }
-    let ps = charge::read_power_state();
-    if ps.vbat_mv <= 0 {
-        return;
-    }
-    // 严格记录门禁：必须物理插线且处于正向充电态（未插电或插线净放电绝不把消耗功率写入充电曲线）
     let active_recording = ps.plugged && ps.charging && !ps.net_dischg && (ps.ibat_ma >= 50 || st().cv.engaged);
-    let cur_s = now_s();
-    let cur_ms = now_epoch_ms();
+    let mono_ms = now_boottime_ms();
 
     if !active_recording {
         if !st().chglog.active_file.is_empty() {
+            // 终态关键保护事件（FAILSAFE / TERMINATE / HIGH_TEMP_RELEASE / BUS_DROP）必须立即落盘，绝不静默丢弃！
+            if !st().chglog.pending_note.is_empty() {
+                let note = std::mem::take(&mut st().chglog.pending_note);
+                append_row(ps, mono_ms, note);
+            }
             flush();
-            // 线已拔出 15s（或插线但持续停充/净放电超过 60s）即结束当前会话，期间绝不写入任何放电样本
-            let grace = if !ps.plugged { UNPLUG_GRACE_S } else { 60 };
-            if st().chglog.unplug_since_s == 0 {
-                st().chglog.unplug_since_s = cur_s;
-            } else if cur_s - st().chglog.unplug_since_s >= grace {
-                st().chglog.active_file.clear();
-                st().chglog.rows_written = 0;
-                st().chglog.unplug_since_s = 0;
-                st().chglog.pending_note.clear();
+            let grace = if !ps.plugged { UNPLUG_GRACE_MS } else { IDLE_GRACE_MS };
+            if st().chglog.unplug_since_mono_ms == 0 {
+                st().chglog.unplug_since_mono_ms = mono_ms;
+            } else if mono_ms.saturating_sub(st().chglog.unplug_since_mono_ms) >= grace {
+                let cl = &mut st().chglog;
+                cl.active_file.clear();
+                cl.rows_written = 0;
+                cl.unplug_since_mono_ms = 0;
+                cl.last_sample_mono_ms = 0;
+                cl.last_ts_ms = 0;
+                cl.pending_note.clear();
             }
         }
         return;
     }
 
-    let (soc, vbat_mv, ibat_ma, temp01, vbus_mv, chgtype) =
-        (ps.soc, ps.vbat_mv, ps.ibat_ma, ps.temp01, ps.vbus_mv, ps.chgtype);
-
-    st().chglog.unplug_since_s = 0;
+    st().chglog.unplug_since_mono_ms = 0;
     if st().chglog.active_file.is_empty() && !start_new_session() {
         return;
     }
@@ -210,21 +266,16 @@ pub fn tick() {
     }
 
     let has_note = !st().chglog.pending_note.is_empty();
-    let due = total_rows == 0 || has_note || cur_ms.saturating_sub(st().chglog.last_sample_ms) >= SAMPLE_INTERVAL_MS;
+    let due = total_rows == 0
+        || has_note
+        || st().chglog.last_sample_mono_ms == 0
+        || mono_ms.saturating_sub(st().chglog.last_sample_mono_ms) >= SAMPLE_INTERVAL_MS;
     if !due {
-        if !st().chglog.buf.is_empty() && cur_s - st().chglog.last_flush_s >= FLUSH_INTERVAL_S {
+        if !st().chglog.buf.is_empty() && mono_ms.saturating_sub(st().chglog.last_flush_mono_ms) >= FLUSH_INTERVAL_MS {
             flush();
         }
         return;
     }
-
-    let ts_ms = if cur_ms > st().chglog.last_ts_ms {
-        cur_ms
-    } else {
-        st().chglog.last_ts_ms + 10
-    };
-    st().chglog.last_ts_ms = ts_ms;
-    st().chglog.last_sample_ms = cur_ms;
 
     let note = if has_note {
         std::mem::take(&mut st().chglog.pending_note)
@@ -237,23 +288,12 @@ pub fn tick() {
     } else {
         String::new()
     };
-    let target_ma = if st().cv.engaged { st().cv.target_current } else { 0 };
-    let line = format!(
-        "{}.{:03},{},{},{},{},{},{},{},{}\n",
-        ts_ms / 1000,
-        ts_ms % 1000,
-        soc,
-        vbat_mv,
-        ibat_ma,
-        temp01,
-        vbus_mv,
-        chgtype,
-        target_ma,
-        note
-    );
-    st().chglog.buf.push(line);
+    append_row(ps, mono_ms, note);
 
-    if st().chglog.buf.len() >= FLUSH_BUF_LIMIT || has_note || cur_s - st().chglog.last_flush_s >= FLUSH_INTERVAL_S {
+    if st().chglog.buf.len() >= FLUSH_BUF_LIMIT
+        || has_note
+        || mono_ms.saturating_sub(st().chglog.last_flush_mono_ms) >= FLUSH_INTERVAL_MS
+    {
         flush();
     }
 }
@@ -263,9 +303,21 @@ pub fn active_status() -> (String, usize) {
     (cl.active_file.clone(), cl.rows_written + cl.buf.len())
 }
 
-fn count_csv_rows(p: &Path) -> usize {
+fn count_csv_rows_cached(bn: &str, p: &Path) -> usize {
+    let Ok(md) = fs::metadata(p) else { return 0 };
+    let key = ((md.mtime(), md.mtime_nsec()), md.len());
+    if let Some(&(k_mt, k_len, rows)) = st().chglog.row_cache.get(bn) {
+        if k_mt == key.0 && k_len == key.1 {
+            return rows;
+        }
+    }
     let Ok(txt) = fs::read_to_string(p) else { return 0 };
-    txt.lines().skip(1).filter(|l| !l.trim().is_empty()).count()
+    let rows = txt.lines().skip(1).filter(|l| !l.trim().is_empty()).count();
+    if st().chglog.row_cache.len() > 64 {
+        st().chglog.row_cache.clear();
+    }
+    st().chglog.row_cache.insert(bn.to_string(), (key.0, key.1, rows));
+    rows
 }
 
 pub fn cmd_list() -> String {
@@ -274,7 +326,7 @@ pub fn cmd_list() -> String {
     let files = list_files_sorted();
     let mut out = String::from("RESULT=ok\n");
     for (bn, p) in files.into_iter().take(MAX_SESSIONS) {
-        let rows = count_csv_rows(&p);
+        let rows = count_csv_rows_cached(&bn, &p);
         let is_act = if bn == active { 1 } else { 0 };
         out.push_str(&format!("CSV={}|{}|{}\n", bn, rows, is_act));
     }

@@ -25,11 +25,16 @@ bash tools/validate_release.sh       # 全量：check、x86 回归、ARM64 构�
 分项：
 
 ~~~sh
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
 cargo build --locked --release
 FEATHER_TEST_BIN=target/release/feather bash tests/run_tests_wsl.sh        # 端到端 61 项
 FEATHER_TEST_BIN=target/release/feather python3 tests/test_policy_regressions.py
+FEATHER_BIN=target/release/feather python3 tests/test_adpf_regressions.py
+FEATHER_BIN=target/release/feather python3 tests/test_cvchg_regressions.py
 FEATHER_TEST_BIN=target/release/feather python3 tests/test_web_bridge.py
 python3 tests/test_packaging.py
+python3 tools/verify_ko.py module/bin/cvchg.ko kmod/op15_6.12.symvers
 node --check module/webroot/app.js
 ~~~
 
