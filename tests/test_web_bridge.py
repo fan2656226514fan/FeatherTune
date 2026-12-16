@@ -150,7 +150,7 @@ class WebBridgeTests(unittest.TestCase):
                  '/games/add?p=com.test.denied', '/games/del?p=com.test.denied',
                  '/app?op=set&p=com.test.denied&m=daily', '/app?op=del&p=com.test.denied',
                  '/apps', '/labels', '/icon?p=com.test.denied',
-                 '/icon?p=com.test.denied&r=force', '/charge?probe=1', '/doctor',
+                 '/icon?p=com.test.denied&r=force', '/charge?probe=1', '/doctor', '/adpf',
                  '/status', '/log', '/rules', '/games')
         for path in paths:
             for headers in ({}, {'X-Feather-Token': '0' * 64}):
@@ -168,7 +168,7 @@ class WebBridgeTests(unittest.TestCase):
         self.assertNotIn('err=', body)
         self.assertRegex((self.data / 'config.ini').read_text(), r'(?m)^intensity=71$')
         for path in ('/mode?m=battery', '/apply', '/games/add?p=com.test.allowed',
-                     '/games/del?p=com.test.allowed', '/apps', '/labels', '/restore', '/doctor'):
+                     '/games/del?p=com.test.allowed', '/apps', '/labels', '/restore', '/doctor', '/adpf'):
             status, _, body = self.request(path, headers)
             self.assertEqual(status, 200, (path, body))
             self.assertNotIn('err=', body, path)
@@ -443,9 +443,12 @@ function make(hash = '', store = new Map()) {
   assert.equal(f.run('state.model'), 'PLK110');
   assert.equal(fExecCalls, 1); // 首屏直接复用 bootstrap 结果，不发第二次 shell！
 
-  // 回归 5：render() 在 gov_perf 为空时绝不拼出 "/—"
-  f.run("state={profile:'daily'}; render();");
+  // 回归 5：render() 在 gov_perf 为空时绝不拼出 "/—"，并正确渲染 ADPF 状态
+  f.run("state={profile:'daily',cfg_adpf_enable:'1',adpf_active:'1',adpf_mode:'daily',adpf_uclamp_min:'320',adpf_worker_max:'480',adpf_jank:'moderate',adpf_headroom:'85',adpf_crit_tids:'4',adpf_work_tids:'3'}; render();");
   assert.equal(f.nodes.get('#govText').textContent, '—');
+  assert.equal(f.nodes.get('#stAdpf').textContent, '轻抖 · daily');
+  assert(f.nodes.get('#stAdpfSub').textContent.includes('uclamp.min 320'));
+  assert.equal(f.run("httpMap('adpf')"), '/adpf');
 
   console.log('PASS WebUI fragment/session token, authenticated fetch, no false success, string callbacks, errors/timeouts/cleanup, shell quoting, KSU io/bootstrap fast-path and DOM XSS safety');
 })().catch(e=>{console.error(e);process.exitCode=1;});

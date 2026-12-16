@@ -104,6 +104,7 @@ pub fn core_status() -> String {
     kv("cfg_game_mode", c.game_mode.clone());
     kv("cfg_log_level", c.log_level.to_string());
     kv("version", APP_VER.to_string());
+    o.push_str(&crate::adpf::status_lines());
     o.push_str(&crate::cvchg::status_lines());
     o
 }
@@ -117,6 +118,15 @@ fn volatile(line: &str) -> bool {
         "uptime=",
         "updated=",
         "interactive=",
+        "adpf_uclamp_min=",
+        "adpf_worker_max=",
+        "adpf_jank=",
+        "adpf_headroom=",
+        "adpf_crit_tids=",
+        "adpf_work_tids=",
+        "adpf_delay_us=",
+        "adpf_busy_pct=",
+        "adpf_syscalls=",
         "cvchg_target_ma=",
         "cvchg_ceiling_ma=",
         "cvchg_th_pred=",
@@ -262,6 +272,7 @@ fn cmd_doctor() -> String {
     o.push_str(&format!("battery={}% {} temp={} cells={}\n", battery_cap(), battery_status(), battery_temp(), battery_cells()));
     charge_init();
     o.push_str(&format!("charge ctrl={} node={} kind={} suspend_node={}\n", st().c.charge_ctrl, if st().chg.cur.valid { st().chg.cur.path.clone() } else { "-".into() }, chg_kind_name(st().chg.cur.kind), if st().chg.suspend.valid { st().chg.suspend.path.clone() } else { "-".into() }));
+    o.push_str(&crate::adpf::doctor_lines());
     o.push_str(&crate::cvchg::doctor_lines());
     let pid = rdnum(&st().p.pid);
     o.push_str(&format!("daemon pid={} alive={}\n", pid.max(0), b(pid_alive(pid))));
@@ -484,6 +495,7 @@ fn apply_now() -> String {
     crate::cvchg::on_config_changed();
     let now = Instant::now();
     policy::evaluate(now, true);
+    crate::adpf::tick(now);
     crate::cvchg::cvchg_tick(now);
     state_write(true);
     format!("applied={} perf={} prime={}\n", st().rt.cur, freq::cap_khz(st().idx_perf), freq::cap_khz(st().idx_prime))
@@ -548,6 +560,7 @@ pub fn run_cmd(line: &str) -> String {
             },
             None => "err=missing_pkg\n".into(),
         },
+        "adpf" => crate::adpf::doctor_lines(),
         "charge" => cmd_charge(),
         "power" => cmd_power(),
         "boost" => cmd_boost(),

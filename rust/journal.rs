@@ -71,16 +71,17 @@ fn parse(text: &str) -> Vec<JournalEntry> {
 
 /// 启动 / 卸载时调用：把上次遗留的修改全部还原，然后清空日志。返回还原条数。
 pub fn replay_leftover() -> usize {
+    let adpf_n = crate::adpf::replay_leftover_journal();
     let p = st().p.journal.clone();
     let text = match std::fs::read_to_string(&p) {
         Ok(t) => t,
-        Err(_) => return 0,
+        Err(_) => return adpf_n,
     };
     let header_boot = text.lines().next().and_then(|l| l.split("boot=").nth(1)).unwrap_or("").trim().to_string();
     if header_boot != boot_id() {
         let _ = std::fs::remove_file(&p);
         logmsg("journal: 丢弃上一次开机遗留的还原日志（重启后节点已是默认值）");
-        return 0;
+        return adpf_n;
     }
     let entries = parse(&text);
     let n = entries.len();
@@ -95,7 +96,7 @@ pub fn replay_leftover() -> usize {
     if n > 0 {
         logmsg(&format!("journal: 回放上次遗留的 {} 项修改（失败 {} 项）", n, failed));
     }
-    n
+    n + adpf_n
 }
 
 pub fn has(path: &str) -> bool {

@@ -10,6 +10,7 @@
 // ============================================================================
 #![allow(static_mut_refs)]
 
+mod adpf;
 mod cfg;
 mod charge;
 mod cmd;
@@ -154,6 +155,7 @@ fn run_daemon() -> i32 {
     refresh_battery();
     let start_now = Instant::now();
     let mut hyst_due = policy::evaluate(start_now, true);
+    adpf::tick(start_now);
     cvchg::cvchg_tick(start_now);
     cmd::state_write(true);
 
@@ -166,7 +168,7 @@ fn run_daemon() -> i32 {
         let timer_due = policy::timers(now);
         // ---- 计算本轮最多睡多久 ----
         let mut wake = next_tick;
-        for d in [hyst_due, fg_due, timer_due, cvchg::next_wake(now), input::next_unmute(now), st().rt.screen_recheck.iter().min().copied()].into_iter().flatten() {
+        for d in [hyst_due, fg_due, timer_due, adpf::next_wake(now), cvchg::next_wake(now), input::next_unmute(now), st().rt.screen_recheck.iter().min().copied()].into_iter().flatten() {
             wake = wake.min(d);
         }
         let dur = wake.saturating_duration_since(now);
@@ -282,6 +284,9 @@ fn run_daemon() -> i32 {
             hyst_due = None;
             eval = true;
         }
+        if adpf::next_wake(now).map(|t| now >= t).unwrap_or(false) {
+            adpf::tick(now);
+        }
         if cvchg::next_wake(now).map(|t| now >= t).unwrap_or(false) {
             cvchg::cvchg_tick(now);
         }
@@ -321,6 +326,9 @@ fn run_daemon() -> i32 {
 }
 
 fn housekeeping(tick: u64, now: Instant, hsock: &mut Option<std::net::TcpListener>) {
+    if adpf::next_wake(now).map(|t| now >= t).unwrap_or(true) {
+        adpf::tick(now);
+    }
     // 若 cvchg 尚未进入精细定时（未插线/空闲/刚开启），在周期 tick 驱动探测；已进入精细定时则按 next_wake 驱动
     if cvchg::next_wake(now).map(|t| now >= t).unwrap_or(true) {
         cvchg::cvchg_tick(now);
@@ -464,7 +472,7 @@ fn do_reset() -> i32 {
 fn cli_main() -> i32 {
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() < 2 {
-        println!("usage: feather <run|start|stop|restart|status|doctor|mode|set|apply|restore|journal-restore|reset|pkg|apps|app|log|charge|power|boost|masks|journal|version>");
+        println!("usage: feather <run|start|stop|restart|status|doctor|adpf|mode|set|apply|restore|journal-restore|reset|pkg|apps|app|log|charge|power|boost|masks|journal|version>");
         return 2;
     }
     match argv[1].as_str() {

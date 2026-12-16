@@ -10,8 +10,8 @@
 use std::fs::File;
 use std::time::Instant;
 
-pub const APP_VER: &str = "v2.1.2";
-pub const APP_VC: i32 = 20102;
+pub const APP_VER: &str = "v3.0.0";
+pub const APP_VC: i32 = 30000;
 pub const MAX_POL: usize = 8;
 pub const MAX_RULES: usize = 64;
 pub const MAX_SEEN: usize = 4096;
@@ -147,6 +147,15 @@ pub struct Cfg {
     pub cvchg_bypass_buck: i32,
     pub cvchg_shell_inject: i32,
     pub cvchg_shell_val: i32,
+    // Google ADPF 范式主调度闭环（per-task sched_setattr uclamp + 非对称 PID + 热裕量）
+    pub adpf_enable: i32,
+    pub adpf_target_fps: i32,
+    pub adpf_uclamp_min_max: i32,
+    pub adpf_worker_max: i32,
+    pub adpf_boost_load_up: i32,
+    pub adpf_boost_launch: i32,
+    pub adpf_sf_enable: i32,
+    pub adpf_thermal_headroom: i32,
 }
 
 impl Default for Cfg {
@@ -201,6 +210,14 @@ impl Default for Cfg {
             cvchg_bypass_buck: 0,
             cvchg_shell_inject: 0,
             cvchg_shell_val: 360,
+            adpf_enable: 1,
+            adpf_target_fps: 0,
+            adpf_uclamp_min_max: 640,
+            adpf_worker_max: 512,
+            adpf_boost_load_up: 320,
+            adpf_boost_launch: 512,
+            adpf_sf_enable: 1,
+            adpf_thermal_headroom: 1,
         }
     }
 }
@@ -395,6 +412,7 @@ pub struct State {
     pub ev: EventState,
     pub chg: ChargeState,
     pub cv: crate::cvchg::CvChgState,
+    pub adpf: crate::adpf::AdpfState,
 
     pub apps: Vec<AppRule>,
     pub labels: Vec<Label>,
@@ -445,6 +463,7 @@ impl State {
             ev: EventState { ino_fd: -1, wd_data: -1, wd_mod: -1, wd_bright: -1, ..Default::default() },
             chg: ChargeState { last_pct: -1, ..Default::default() },
             cv: crate::cvchg::CvChgState { last_written_ma: -1, gauge_last_ibat: -1, ..Default::default() },
+            adpf: crate::adpf::AdpfState::fresh(),
             apps: Vec::new(),
             labels: Vec::new(),
             games: Vec::new(),

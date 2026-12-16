@@ -76,6 +76,10 @@
     <div class="section-title">快捷操作</div>
     <div class="group card">
       <div class="row">
+        <div class="row-main"><span class="row-title">ADPF 主调度闭环</span><span class="row-sub" id="adpfSub">线程级 uclamp 非对称 PID + 热裕量闭环（防踩原生 ADPF）</span></div>
+        <label class="switch"><input type="checkbox" data-key="adpf_enable"><i></i></label>
+      </div>
+      <div class="row">
         <div class="row-main"><span class="row-title">自动识别游戏</span><span class="row-sub">命中名单即切游戏场景</span></div>
         <label class="switch"><input type="checkbox" data-key="auto_game"><i></i></label>
       </div>
@@ -135,6 +139,10 @@
         <span class="val" id="stRunner">—</span>
       </div>
       <div class="row">
+        <div class="row-main"><span class="row-title">ADPF 闭环引擎</span><span class="row-sub" id="stAdpfSub">按线程 uclamp.min / worker 能效压顶 / 热裕量</span></div>
+        <span class="val" id="stAdpf">—</span>
+      </div>
+      <div class="row">
         <div class="row-main"><span class="row-title">风驰协同</span><span class="row-sub">默认保留厂商策略，实验参数需真机对照</span></div>
         <span class="val" id="stHm">—</span>
       </div>
@@ -173,7 +181,7 @@
       </div>
       <input type="range" id="intensity" min="0" max="100" step="5" value="50">
       <div class="slider-legend"><span>更流畅</span><span>更省电</span></div>
-      <p class="hint">强度只作用于日常/省电/熄屏的空闲上限；触控与启动期间和游戏场景不受影响。</p>
+      <p class="hint">强度作用于日常/省电/熄屏的空闲频率护栏，并同步微调日常/省电档 ADPF 非关键 worker 线程的 uclamp.max；触控、启动、满速与游戏不受削弱。</p>
     </div>
 
     <div class="section-title">游戏档策略</div>
@@ -187,13 +195,13 @@
       <div class="segwrap" style="padding:0 16px 14px">
         <div class="seg" id="gameModeSeg">
           <button data-gm="official" class="on">官方</button>
+          <button data-gm="adpf">ADPF</button>
           <button data-gm="light">轻量</button>
           <button data-gm="aggressive">激进</button>
         </div>
       </div>
       <p class="hint" style="padding:0 16px 14px;margin:0">
-        实测：激进模式（抬地板 + 单核绑核）比官方调度差——perf 簇多给 39.5% 频率，
-        1% low 反而掉 15.6%，JANK 涨 8.7 倍，温度 +7℃。默认「官方」。
+        官方：交还系统/风驰（推荐默认）；ADPF：线程级 uclamp 非对称 PID 闭环接管游戏渲染链与 worker 压顶（适合无风驰机型或 A/B 对照）；激进：仅实验用途。
       </p>
     </div>
 
@@ -309,8 +317,8 @@
 
     <div class="section-title">关于</div>
     <div class="card about">
-      <p><b>羽量调校 FeatherTune v2.1.0</b></p>
-      <p class="hint">面向 SM8850 的场景化功耗调校与多协议闭环控充。Rust 守护进程事件驱动（inotify + 触控事件），日常触控时放开、空闲时只裁掉低能效高频段；游戏交还风驰；可选 UFCS/PPS 恒压加速与速度型 PI 温控闭环（协同可逆 cvchg.ko）。所有修改记入还原日志，停用/高温/拔线均原子还原。</p>
+      <p><b>羽量调校 FeatherTune v3.0.0</b></p>
+      <p class="hint">面向 Snapdragon SM8850（一加 15 等）的 Google ADPF 范式主调度与多协议闭环控充。基于 Rust 单线程事件循环与单轴 sched_setattr(uclamp) 非对称 PID 闭环、热裕量外环与原生 ADPF 防踩协同；游戏默认交还风驰（可选 ADPF 接管）；可选 UFCS/PPS 恒压加速与可逆 cvchg.ko。所有改动记入持久化还原日志，崩溃/停用/卸载均完整还原。</p>
       <p class="hint">兼容 Android 15–17 · KernelSU / Magisk / APatch · 元模块环境<br>WebUI 双通道：内核接口 / <code>http://127.0.0.1:7891/</code></p>
     </div>
   </section>

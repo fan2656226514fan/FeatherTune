@@ -154,6 +154,21 @@ fn from_dumpsys() -> Option<String> {
     None
 }
 
+/// 当前前台主进程的 PID（直接来自 top-app 候选表，零 /proc 全表扫描）
+pub fn top_pid() -> i64 {
+    let fg = st().fg.cache.clone();
+    if fg.is_empty() {
+        return 0;
+    }
+    st().fg
+        .cands
+        .iter()
+        .find(|(_, p, a)| *p == fg && *a == 0)
+        .or_else(|| st().fg.cands.iter().find(|(_, p, _)| *p == fg))
+        .map(|(pid, _, _)| *pid)
+        .unwrap_or(0)
+}
+
 /// 当前前台包名；识别不出时保留上次结果，避免状态在空与有之间抖动
 pub fn foreground(allow_dumpsys: bool) -> String {
     load_ime();

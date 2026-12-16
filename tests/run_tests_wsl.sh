@@ -38,7 +38,7 @@ if [ -z "${FEATHER_TEST_BIN:-}" ]; then
   RUSTC=$(command -v rustc || echo "$HOME/.cargo/bin/rustc")
   "$RUSTC" --edition 2021 -O "$PROJ/rust/main.rs" -o "$BIN" 2>"$T/build.log" || { cat "$T/build.log"; exit 1; }
 fi
-check "二进制可执行" '"$BIN" version | grep -q "^v2\."' "$("$BIN" version 2>&1)"
+check "二进制可执行" '"$BIN" version | grep -qE "^v[0-9]+\."' "$("$BIN" version 2>&1)"
 sh "$HERE/mkfake.sh" "$FAKE" >/dev/null || exit 1
 echo 1 > "$FAKE/proc/sys/walt/sched_boost"   # 瞬态节点：模块绝不能碰
 mkdir -p "$DATA" "$MOD/etc" "$T/fakebin"

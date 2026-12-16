@@ -1,5 +1,5 @@
 /* ============================================================================
-   羽量调校 · WebUI 逻辑  (v2.0)
+   羽量调校 · WebUI 逻辑  (v3.0)
    ---------------------------------------------------------------------------
    三条通道，按优先级探测：
      1. exec   —— 管理器的 ksu.exec（KernelSU / Magisk+MMRL / APatch）
@@ -33,7 +33,10 @@ const MOCK_STATE = {
   runner: 'running', model: 'OnePlus 15 (PLK110)', android: '17', sdk: '37',
   cfg_enable: '1', cfg_mode: 'auto', cfg_intensity: '50', cfg_auto_game: '1',
   cfg_thread_opt: '1', cfg_screen_off: '1', cfg_kill_boost: '0', cfg_touch_aware: '1',
-  cfg_io: '0', cfg_launch_boost: '1', games: '148'
+  cfg_io: '0', cfg_launch_boost: '1', cfg_adpf_enable: '1',
+  adpf_active: '1', adpf_mode: 'daily', adpf_uclamp_min: '0', adpf_worker_max: '512',
+  adpf_jank: 'light', adpf_headroom: '100', adpf_crit_tids: '4', adpf_work_tids: '6',
+  games: '148'
 };
 const MOCK_GAMES = ['com.miHoYo.Yuanshen', 'com.miHoYo.hkrpg', 'com.tencent.tmgp.sgame',
   'com.kurogame.mingchao', 'com.hypergryph.arknights', 'com.mojang.minecraftpe'];
@@ -66,8 +69,8 @@ function isValidStatus(txt) {
     && /^(?:runner|profile|mode)=/m.test(txt);
 }
 function isReadOnlyCmd(cmd) {
-  return cmd === 'status' || cmd === 'doctor' || cmd === 'labels'
-    || cmd === 'apps' || cmd === 'pkg list' || cmd === 'version' || cmd.startsWith('log');
+  return cmd === 'status' || cmd === 'doctor' || cmd === 'adpf' || cmd === 'charge'
+    || cmd === 'labels' || cmd === 'apps' || cmd === 'pkg list' || cmd === 'version' || cmd.startsWith('log');
 }
 function shellQuote(value) {
   return "'" + String(value).replace(/'/g, "'\"'\"'") + "'";
@@ -181,6 +184,8 @@ function httpMap(cmd) {
   const q = encodeURIComponent;
   if (cmd === 'status') return '/status';
   if (cmd === 'doctor') return '/doctor';
+  if (cmd === 'adpf')   return '/adpf';
+  if (cmd === 'charge') return '/charge';
   if (cmd === 'apply')  return '/apply';
   if (cmd === 'restore') return '/restore';
   if (cmd === 'pkg list') return '/games';
@@ -548,6 +553,7 @@ function render() {
   }
 
   const map = {
+    adpf_enable: state.cfg_adpf_enable,
     auto_game: state.cfg_auto_game, thread_opt: state.cfg_thread_opt,
     screen_off_saver: state.cfg_screen_off, kill_boost: state.cfg_kill_boost,
     launch_boost: state.cfg_launch_boost, io_tune: state.cfg_io,
@@ -558,6 +564,29 @@ function render() {
     const k = el.dataset.key;
     if (k in map && map[k] !== undefined) el.checked = map[k] === '1';
   });
+
+  // ADPF 主调度闭环实时状态
+  const adpfEl = $('#stAdpf');
+  if (adpfEl) {
+    const en = state.cfg_adpf_enable !== '0';
+    const act = state.adpf_active === '1';
+    const JANK_CN = { light: '流畅', moderate: '轻抖', severe: '重载' };
+    const jk = JANK_CN[state.adpf_jank] || '流畅';
+    const umin = parseInt(state.adpf_uclamp_min || '0', 10);
+    const wmax = parseInt(state.adpf_worker_max || '1024', 10);
+    const hr = parseInt(state.adpf_headroom || '100', 10);
+    const ct = parseInt(state.adpf_crit_tids || '0', 10);
+    const wt = parseInt(state.adpf_work_tids || '0', 10);
+    adpfEl.textContent = !en ? '已关闭' : (act ? `${jk} · ${state.adpf_mode || 'daily'}` : '待命/让渡');
+    adpfEl.classList.toggle('on', en && act);
+    const summary = !en
+      ? '已回退传统全局频率上限模式'
+      : (act
+        ? `uclamp.min ${umin} · worker≤${wmax} · 热裕量 ${hr}% · 线程 ${ct}关/${wt}工`
+        : '当前场景（熄屏/官方游戏）自动让渡，零干预');
+    if ($('#stAdpfSub')) $('#stAdpfSub').textContent = summary;
+    if ($('#adpfSub')) $('#adpfSub').textContent = summary;
+  }
 
   // 多协议恒压与闭环温控状态
   const cvEl = $('#cvState');
@@ -736,7 +765,7 @@ $$('#gameModeSeg button').forEach((b) => {
     b.classList.add('on');
     const gm = b.dataset.gm;
     if (!await mutate(`set game_mode ${gm}`)) { await refresh(); return; }
-    toast(gm === 'official' ? '已交给系统' : gm === 'light' ? '轻量模式' : '激进模式');
+    toast(gm === 'official' ? '已交给系统' : gm === 'adpf' ? 'ADPF 闭环接管' : gm === 'light' ? '轻量模式' : '激进模式');
     setTimeout(refresh, 500);
   });
 });

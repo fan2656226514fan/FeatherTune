@@ -2,22 +2,22 @@
 
 # 羽量调校 · FeatherTune
 
-**面向 Snapdragon SM8850（一加 15 等）的事件驱动场景调度、功耗调校与多协议恒压控充模块**
+**面向 Snapdragon SM8850（一加 15 等）的 Google ADPF 范式主调度与多协议恒压控充模块**
 
-Zero-dependency Rust Daemon · Event-Driven (`poll` + `inotify` + `evdev`) · Multi-Protocol CV & Velocity-PI Thermal Loop · Reversible `cvchg.ko` · Fail-Closed Restore Journal · MIUIX WebUI
+Zero-dependency Rust Daemon · Google ADPF Per-Task UClamp PID & Thermal Headroom · Event-Driven (`poll` + `inotify` + `evdev`) · Multi-Protocol CV & Velocity-PI Charging · Fail-Closed Restore Journal · MIUIX WebUI
 
-[![Version](https://img.shields.io/badge/version-v2.1.2-2563eb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v3.0.0-2563eb.svg)](CHANGELOG.md)
 [![Language](https://img.shields.io/badge/Rust-0_external_crates-dea584.svg)](Cargo.toml)
 [![Target](https://img.shields.io/badge/target-AArch64_static--pie-10b981.svg)](tools/build_arm64.sh)
 [![Android](https://img.shields.io/badge/Android-15--17_(SDK_35--37)-3ddc84.svg)](docs/USAGE.md)
 [![License](https://img.shields.io/badge/license-GPL--3.0_%7C_kmod_GPL--2.0-6366f1.svg)](LICENSE)
 
-[核心理念](#核心理念) · [架构一览](#架构一览) · [调度策略](#调度策略) · [多协议恒压控充](#多协议恒压充电与温控闭环一加-15--13) · [v2.x 演进对比](#v1x--v2x-核心重构对比) · [安全与稳定](#安全与稳定边界) · [安装与使用](#安装与使用) · [构建与验证](#构建与验证) · [文档索引](#文档索引)
+[核心理念](#核心理念) · [架构一览](#架构一览) · [ADPF 主调度](#adpf-主调度闭环) · [调度策略](#调度策略) · [多协议恒压控充](#多协议恒压充电与温控闭环一加-15--13) · [安全与稳定](#安全与稳定边界) · [安装与使用](#安装与使用) · [构建与验证](#构建与验证) · [文档索引](#文档索引)
 
 </div>
 
 > [!NOTE]
-> **当前版本：v2.1.2**。在 v2.0 事件驱动调度重构与 v2.1 多协议恒压控充基础上（移植自 [`op13-cvchg`](https://github.com/aapplle/op13-cvchg)，深度标定一加 15 ColorOS 17 / Linux `6.12.69-android16-6` / 7300mAh 硅碳 2S 电芯，主控默认关闭 `cvchg_enable=0`），`v2.1.2` 对齐官方 KernelSU WebUI 接口优化了首屏加载速度（优先 `ksu.io()` 免 shell / 单次合并启动升级回环 HTTP `内核直连`，消除频繁 `fork` root shell 与单线程 `JavaBridge` 阻塞）并彻底修复退出重进 WebUI 偶发空白卡死与 `/—` 显示问题。已完成全量安全审计、x86_64 与 AArch64 (`qemu-aarch64-static`) 177 项回归以及一加 15 ColorOS 17 真机 `cvchg.ko` 7/7 kprobe 全生命周期与 WebUI 桥接实测（高功率满充与游戏 ABBA 长周期对照尚待实测）。
+> **当前版本：v3.0.0**。主调度正式升级为 **Google ADPF 范式线程级闭环引擎**（`rust/adpf.rs`，默认开启 `adpf_enable=1`）：基于单轴 `sched_setattr(uclamp_min/max)`、多票 TTL 仲裁、无锁 `schedstat` 归一化非对称 PID、三级 Heuristic Boost 与热裕量外环，与系统原生 PowerHAL 防踩协同、熄屏即释、空闲归 1Hz 低唤醒、崩溃经 `.adpf.journal` 自动还原；游戏默认 `official` 交还风驰，新增 `game_mode=adpf` 供非风驰机型或 A/B 对照。已完成独立代码审计（18 项全修复）、x86_64 与 AArch64 (`qemu-aarch64-static`) 202 项自动化回归，以及一加 15 ColorOS 17（`6.12.69-android16-6`）真机 `sched_setattr`/热裕量/`cvchg.ko` 7/7 kprobe 与 WebUI 桥接实测（长周期游戏功耗与高功率满充 ABBA 曲线尚待对照）。
 
 ---
 
@@ -43,23 +43,25 @@ flowchart LR
     end
 
     subgraph Daemon["feather (Rust 静态 ELF · 0 外部依赖 · 钉低容量双核 · 50ms timer slack)"]
-        FG["前台识别<br/>cgroup + oom_score_adj<br/>(游戏内禁用 dumpsys)"]
-        POL["策略引擎<br/>场景判定 + 迟滞状态机<br/>交互窗口 / 启动窗口"]
+        FG["前台识别<br/>cgroup + oom_score_adj<br/>(零全 /proc 扫描)"]
+        ADPF["ADPF 主调度闭环 (adpf.rs)<br/>单轴 uclamp 投票 + 非对称 PID<br/>Heuristic Boost / 热裕量外环"]
+        POL["场景护栏引擎 (policy.rs)<br/>场景判定 + 迟滞状态机<br/>空闲频限护栏 / 风驰让渡"]
         CV["多协议控充引擎 (cvchg.rs)<br/>UFCS/PPS 恒压 PID + 速度型 PI 温控<br/>设备树电芯标定 / 旁路让渡"]
-        JRN["Fail-Closed 还原日志<br/>.restore.journal (boot_id)"]
+        JRN["Fail-Closed 还原日志<br/>.restore.journal + .adpf.journal (boot_id)"]
     end
 
     subgraph Kernel["内核接口（仅安全可控节点）"]
-        K1["cpufreq freq_qos<br/>scaling_max/min_freq<br/>(释放写 cpuinfo_max/min)"]
+        K0["sched_setattr / sched_getattr<br/>per-task uclamp_min / uclamp_max<br/>(-1 重置 / 防踩原生 PowerHAL)"]
+        K1["cpufreq freq_qos (护栏)<br/>scaling_max/min_freq<br/>(释放写 cpuinfo_max/min)"]
         K2["cgroup v1/v2<br/>cpu.uclamp.max<br/>(百分比 / 0..1024 自动适配)"]
-        K3["hmbird_II (默认不动)<br/>仅 light / aggressive 实验项"]
+        K3["hmbird_II (默认交还)<br/>仅 light / aggressive 实验项"]
         K4["oplus-votable / cvchg.ko (可逆)<br/>UFCS/PPS 闭环 · 4 钩子默认全 0<br/>兼容限流 charge_ctrl"]
     end
 
-    E1 --> POL
-    E2 --> FG --> POL
-    E3 --> POL
-    E3 --> CV
+    E1 --> POL & ADPF
+    E2 --> FG --> POL & ADPF
+    E3 --> POL & CV
+    ADPF --> JRN --> K0
     POL --> JRN
     CV --> JRN
     JRN --> K1
@@ -67,6 +69,20 @@ flowchart LR
     JRN --> K3
     JRN --> K4
 ```
+
+---
+
+## ADPF 主调度闭环
+
+v3.0 将 Google ADPF 的核心范式沉淀为主调度引擎（详述与审计记录见 [docs/ADPF_v3.md](docs/ADPF_v3.md)），让**线程级 `uclamp` 闭环**主导流畅度与能效，全局 `scaling_max_freq` 退居空闲/熄屏兜底护栏：
+
+| 机制 | 设计说明 |
+| --- | --- |
+| **角色分层单轴控制** | 关键渲染链（UI 主线程、`RenderThread`、`hwuiTask`、游戏主/渲染线程、`SurfaceFlinger`/`RenderEngine`）仅写 `MIN` 轴按需抬升；纯后台 worker 线程仅写 `MAX` 轴施加 `POWER_EFFICIENCY` 压顶（留在能效簇，不唤醒超大核）；**绝对豁免 RT (`SCHED_FIFO/RR`)、`SCHED_DEADLINE`、音频/视频解码与 Binder 同步 IPC** |
+| **无锁 `schedstat` 非对称 PID** | 读取关键线程 `/proc/<pid>/task/<tid>/schedstat` 增量，过滤 C-state 微唤醒假延迟（需 `d_exec≥2ms` 或 `busy≥8%` 且 `d_delay≥1ms`），以归一化速度式非对称 PID（快升慢降）+ 12 帧 `SessionRecords` 三级抖动分级（`LIGHT`/`MODERATE`/`SEVERE`）实时调节 `uclamp.min` |
+| **多票 TTL 仲裁与热裕量外环** | 聚合触摸 `CPU_LOAD_UP`（260ms）、切换首帧 `CPU_LOAD_RESET`（600ms）、PID 稳态票与 `POWER_EFFICIENCY` 票；结合壳温/CPU 热裕量在撞温控墙前提前平滑收紧 worker 上限与 PID 天花板 |
+| **原生 PowerHAL 零冲突协同** | 写前 `sched_getattr` 核查内核现值，外部更高时零冗余写入；校验 `starttime` 防 TID 复用；释放强制传 `UCLAMP_RESET_NONE (-1)` 清除 `user_defined`；重扫淘汰线程差集即时还原；`.adpf.journal` 保障 `SIGKILL` 崩溃零残留 |
+| **低唤醒与风驰让渡** | 熄屏强制释放；亮屏空闲归 1Hz 兜底（零额外唤醒）；游戏默认 `official` 交还风驰，新增 `game_mode=adpf` 支持 ADPF 全接管游戏做 A/B 对照 |
 
 ---
 
@@ -142,8 +158,8 @@ flowchart LR
 - **硬件拓扑**：运行时自动探测 cpufreq policy、频点表、核心容量与屏幕刷新率，不硬编码机型
 
 ### 安装步骤
-1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v2.1.2.zip`，在 ROOT 管理器中刷入并重启。
-   - 若从 v1.x 或 v2.0 升级，安装器会无损保留用户配置，自动迁移 v1.x 旧项（备份至 `/data/adb/feather/config.ini.v1.bak`）、补全 v2.1 控充配置段（默认关闭 `cvchg_enable=0`）并追加新版游戏名单。
+1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v3.0.0.zip`（已装 `v2.1.2+` 可直接在 ROOT 管理器内在线更新），刷入并重启。
+   - 覆盖升级会无损保留用户配置，自动备份旧配置（`config.ini.v2.bak`）并补全 `v3.0` ADPF 配置段与新版游戏名单。
 2. **打开 WebUI**：
    - **KernelSU / SukiSU / APatch**：直接在模块列表点击「WebUI」。
    - **Magisk（或禁用 `ksu.exec` 的环境）**：点击模块「操作」按钮，自动唤起带鉴权令牌的本地浏览器界面（`http://127.0.0.1:7891/`）。
@@ -153,8 +169,9 @@ flowchart LR
 ```sh
 CTL=/data/adb/modules/feather_tune/bin/ctl.sh
 
-su -c "sh $CTL status"                 # 查看实时场景、上限、前台识别、cvchg.ko 状态与还原日志计数
-su -c "sh $CTL doctor"                 # 全量环境诊断（拓扑、WALT、hmbird、uclamp、cvchg DT/kprobe 状态）
+su -c "sh $CTL status"                 # 查看实时场景、上限、ADPF 闭环、cvchg.ko 状态与还原日志计数
+su -c "sh $CTL adpf"                   # 查看 ADPF 热裕量、uclamp.min/worker_max、syscall 与原生保帧计数
+su -c "sh $CTL doctor"                 # 全量环境诊断（拓扑、ADPF、WALT、hmbird、uclamp、cvchg DT/kprobe）
 su -c "sh $CTL charge"                 # 查看电池功率、设备树标定与 cvchg.ko 7/7 kprobe 健康码
 su -c "sh $CTL mode auto"              # 切换模式：auto | daily | battery | game | perf
 su -c "sh $CTL set intensity 50"       # 调整空闲省电强度（0~100，默认 50）
@@ -171,9 +188,10 @@ su -c "sh $CTL restore"                # 立刻停手、还原全部节点修改
 ### 目录结构
 ```text
 FeatherTune/
-├── rust/                # 18 个模块化 Rust 源码（零外部 crate）
+├── rust/                # 19 个模块化 Rust 源码（零外部 crate）
 │   ├── main.rs          # 单线程 poll 事件循环与 CLI 入口
-│   ├── policy.rs        # 场景状态机、迟滞与交互窗口
+│   ├── adpf.rs          # Google ADPF 范式主调度（单轴 sched_setattr、非对称 PID、热裕量、.adpf.journal）
+│   ├── policy.rs        # 场景状态机、迟滞、交互窗口与空闲护栏
 │   ├── freq.rs          # cpufreq 上限/地板与 freq_qos 语义处理
 │   ├── fg.rs            # top-app cgroup + oom_score_adj 前台识别
 │   ├── events.rs        # inotify 事件监视
@@ -198,7 +216,7 @@ FeatherTune/
 需要 `rustc`（含 `aarch64-unknown-linux-gnu` target）、`aarch64-linux-gnu-gcc`、`qemu-aarch64-static`、`python3`、`node`：
 
 ```bash
-# 全量验证（check + x86 104 项回归 + 编译静态 ARM64 + qemu-aarch64 73 项回归 + cvchg.ko 5 项门禁 + 哈希校验）
+# 全量验证（check + x86 117 项回归 + 编译静态 ARM64 + qemu-aarch64 85 项回归 + cvchg.ko 5 项门禁 + 哈希校验）
 bash tools/validate_release.sh
 
 # 单独校验 cvchg.ko（vermagic / this_module 0x640 / 双 MODVERSIONS CRC / 严格 kCFI / PAC+BTI）
@@ -214,6 +232,7 @@ python3 build.py
 
 | 文档 | 内容 |
 | --- | --- |
+| [docs/ADPF_v3.md](docs/ADPF_v3.md) | v3.0 Google ADPF 范式主调度设计、18 项审计加固与一加 15 真机 syscall 实测 |
 | [docs/CVCHG_OP15.md](docs/CVCHG_OP15.md) | 一加 15 ColorOS 17 多协议恒压与闭环温控移植、`cvchg.ko` 6.12 适配与真机验证 |
 | [docs/REFACTOR_v2.md](docs/REFACTOR_v2.md) | v2.0 重构设计依据：内核源码硬事实、参考项目取舍与刻意不做的边界 |
 | [docs/AUDIT_v2.0.md](docs/AUDIT_v2.0.md) | 两轮代码审计完整报告（1 高危 / 10 中危 / 10 低危修复与保留边界） |

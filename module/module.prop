@@ -1,7 +1,7 @@
 id=feather_tune
 name=羽量调校 · FeatherTune
-version=v2.1.2
-versionCode=20102
+version=v3.0.0
+versionCode=30000
 author=FeatherTune
-description=Android 15–17 arm64 场景调度与多协议恒压控充（v2.1）。日常触控感知上限、熄屏收紧、游戏交还风驰；新增一加 15/13 UFCS/PPS 恒压加速与速度型 PI 温控闭环（可选 cvchg.ko 可逆内核辅助），所有修改可追溯还原。无需 system 挂载，可与元模块共存。
+description=Android 15–17 arm64 Google ADPF 范式主调度与多协议恒压控充（v3.0）。线程级 uclamp 非对称 PID + 热裕量闭环、防踩原生 ADPF、游戏默认交还风驰（可选 ADPF 接管）；内置一加 15/13 UFCS/PPS 恒压加速与可逆 cvchg.ko，全改动可追溯还原。无需 system 挂载，可与元模块共存。
 updateJson=https://raw.githubusercontent.com/mingzun09/FeatherTune/main/update.json

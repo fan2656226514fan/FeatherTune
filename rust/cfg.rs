@@ -28,7 +28,7 @@ const KEYS: &[(&str, Kind)] = &[
     ("boost_ms", Kind::Int(500, 10000)),
     ("kill_boost", Kind::Bool),
     ("thread_opt", Kind::Bool),
-    ("game_mode", Kind::Enum(&["official", "light", "aggressive"])),
+    ("game_mode", Kind::Enum(&["official", "adpf", "light", "aggressive"])),
     ("game_min_pct", Kind::Int(0, 90)),
     ("hmbird_tune", Kind::Bool),
     ("hmbird_coeff", Kind::Csv(2, 8, 4096)),
@@ -66,6 +66,14 @@ const KEYS: &[(&str, Kind)] = &[
     ("cvchg_bypass_buck", Kind::Bool),
     ("cvchg_shell_inject", Kind::Bool),
     ("cvchg_shell_val", Kind::Int(350, 450)),
+    ("adpf_enable", Kind::Bool),
+    ("adpf_target_fps", Kind::Int(0, 240)),
+    ("adpf_uclamp_min_max", Kind::Int(128, 1024)),
+    ("adpf_worker_max", Kind::Int(180, 1024)),
+    ("adpf_boost_load_up", Kind::Int(0, 1024)),
+    ("adpf_boost_launch", Kind::Int(0, 1024)),
+    ("adpf_sf_enable", Kind::Bool),
+    ("adpf_thermal_headroom", Kind::Bool),
 ];
 
 fn int_ok(v: &str, lo: i64, hi: i64) -> bool {
@@ -83,7 +91,13 @@ pub fn validate(key: &str, val: &str) -> Result<(), &'static str> {
     }
     let ok = match kind {
         Kind::Bool => val == "0" || val == "1",
-        Kind::Int(lo, hi) => int_ok(val, *lo, *hi),
+        Kind::Int(lo, hi) => {
+            if key == "adpf_target_fps" {
+                int_ok(val, 0, 0) || int_ok(val, 30, 240)
+            } else {
+                int_ok(val, *lo, *hi)
+            }
+        }
         Kind::Enum(list) => list.contains(&val),
         Kind::Csv(n, lo, hi) => {
             let parts: Vec<&str> = val.split(',').collect();
@@ -143,10 +157,18 @@ fn clamp_cfg(c: &mut Cfg) {
     c.cvchg_bypass_buck = if c.cvchg_bypass_buck != 0 { 1 } else { 0 };
     c.cvchg_shell_inject = if c.cvchg_shell_inject != 0 { 1 } else { 0 };
     c.cvchg_shell_val = c.cvchg_shell_val.clamp(350, 450);
+    c.adpf_enable = if c.adpf_enable != 0 { 1 } else { 0 };
+    c.adpf_target_fps = if c.adpf_target_fps <= 0 { 0 } else { c.adpf_target_fps.clamp(30, 240) };
+    c.adpf_uclamp_min_max = c.adpf_uclamp_min_max.clamp(128, 1024);
+    c.adpf_worker_max = c.adpf_worker_max.clamp(180, 1024);
+    c.adpf_boost_load_up = c.adpf_boost_load_up.clamp(0, 1024);
+    c.adpf_boost_launch = c.adpf_boost_launch.clamp(0, 1024);
+    c.adpf_sf_enable = if c.adpf_sf_enable != 0 { 1 } else { 0 };
+    c.adpf_thermal_headroom = if c.adpf_thermal_headroom != 0 { 1 } else { 0 };
     if !["auto", "daily", "battery", "game", "perf", "sleep"].contains(&c.mode.as_str()) {
         c.mode = "auto".into();
     }
-    if !["official", "light", "aggressive"].contains(&c.game_mode.as_str()) {
+    if !["official", "adpf", "light", "aggressive"].contains(&c.game_mode.as_str()) {
         c.game_mode = "official".into();
     }
 }
@@ -222,6 +244,14 @@ pub fn cfg_load() -> bool {
                 "cvchg_bypass_buck" => c.cvchg_bypass_buck = b(0),
                 "cvchg_shell_inject" => c.cvchg_shell_inject = b(0),
                 "cvchg_shell_val" => c.cvchg_shell_val = b(360),
+                "adpf_enable" => c.adpf_enable = b(1),
+                "adpf_target_fps" => c.adpf_target_fps = b(0),
+                "adpf_uclamp_min_max" => c.adpf_uclamp_min_max = b(640),
+                "adpf_worker_max" => c.adpf_worker_max = b(512),
+                "adpf_boost_load_up" => c.adpf_boost_load_up = b(320),
+                "adpf_boost_launch" => c.adpf_boost_launch = b(512),
+                "adpf_sf_enable" => c.adpf_sf_enable = b(1),
+                "adpf_thermal_headroom" => c.adpf_thermal_headroom = b(1),
                 // v1.x 已移除的功能：温度伪装（安全风险）、游戏 cpuset（风驰下无效）、GPU 空操作
                 "accel_ctrl" | "accel_tbat" | "accel_stop_temp" | "accel_resume_temp" | "accel_gentle"
                 | "accel_gauge" | "game_bg_cpus" | "gpu_tune"

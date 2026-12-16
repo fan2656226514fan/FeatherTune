@@ -147,7 +147,7 @@ pub fn apply_profile(name: &str) {
     }
     let game = name == "game";
     let gm = game_mode();
-    if st().c.kill_boost != 0 && !(game && gm == "official") {
+    if st().c.kill_boost != 0 && !(game && (gm == "official" || gm == "adpf")) {
         if !tune::boost_attempted() {
             tune::boost_off();
         }
@@ -178,6 +178,12 @@ pub fn apply_profile(name: &str) {
     tune::io_tune(st().c.io_tune != 0 && name != "off");
     st().rt.cur = name.to_string();
     st().rt.app_sig = current_app_sig();
+    // ADPF 主调度协同：off / sleep / 非 adpf 游戏档立即释放全部 per-task 投票，避免与风驰冲突
+    if name == "off" || name == "sleep" || (game && gm != "adpf") || st().c.adpf_enable == 0 {
+        crate::adpf::restore_all();
+    } else {
+        crate::adpf::tick(Instant::now());
+    }
     // 强制重算上限（自定义应用之间切换或规则修改时百分比可能不同）
     st().rt.cap_pct = (-1, -1);
     update_caps(Instant::now());
@@ -191,7 +197,7 @@ pub fn update_caps(now: Instant) {
     }
     let sp = spec(&name);
     let boosting = st().rt.burst_until.map(|t| now < t).unwrap_or(false);
-    let lift = (boosting || st().rt.interactive) && name != "custom";
+    let lift = (boosting || st().rt.interactive || crate::adpf::needs_cap_lift()) && name != "custom";
     let (pp, pr) = if lift { (sp.idle.0.max(sp.touch.0), sp.idle.1.max(sp.touch.1)) } else { sp.idle };
     if st().rt.cap_pct == (pp, pr) && st().req_max.iter().any(|&v| v > 0) == (pp < 100 || pr < 100) {
         return;
@@ -206,6 +212,7 @@ pub fn update_caps(now: Instant) {
 
 /// 完整还原（停用、退出、restore 命令）
 pub fn restore_all() {
+    crate::adpf::restore_all();
     tune::uclamp_restore();
     tune::boost_restore();
     hmbird::restore();
@@ -234,6 +241,7 @@ pub fn on_touch(now: Instant, down: Option<bool>) {
         st().rt.interactive = true;
         update_caps(now);
     }
+    crate::adpf::on_touch(now);
 }
 
 pub fn on_power_key(now: Instant) {
@@ -304,13 +312,16 @@ pub fn evaluate(now: Instant, force: bool) -> Option<Instant> {
             st().rt.interactive = false;
             st().rt.touch_down = false;
             st().rt.burst_until = None;
+            crate::adpf::restore_all();
             update_caps(now);
         }
     }
     let (want, fgp) = decide(scr);
+    let mut app_switched = false;
     if scr && !fgp.is_empty() && fgp != st().rt.last_fg {
         logv(&format!("app: {} -> {}", if st().rt.last_fg.is_empty() { "-" } else { st().rt.last_fg.as_str() }, fgp));
         st().rt.last_fg = fgp.clone();
+        app_switched = true;
         if st().c.launch_boost != 0 {
             st().rt.burst_until = Some(now + Duration::from_millis(st().c.boost_ms as u64));
             update_caps(now);
@@ -341,6 +352,10 @@ pub fn evaluate(now: Instant, force: bool) -> Option<Instant> {
     } else if st().rt.cfg_changed || force || (cur == "custom" && current_app_sig() != st().rt.app_sig) {
         // 配置变化，或自定义应用切换/规则被编辑：场景名没变但参数变了
         apply_profile(&cur);
+    }
+    if app_switched {
+        // 在 apply_profile 完成后再触发 ADPF 应用切换首帧票，避免切进官方游戏先污染再还原或解锁漏触发
+        crate::adpf::on_app_switch(now, fg::top_pid(), st().c.launch_boost != 0);
     }
     st().rt.cfg_changed = false;
     if st().rt.cur == "game" && st().c.game_mode == "aggressive" && st().c.thread_opt != 0 {

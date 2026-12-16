@@ -175,7 +175,7 @@ def main():
     project = Path(ROOT).parent
     source_out = Path(OUT_DIR) / f"FeatherTune_{v}_source.zip"
     selected = [project / n for n in ("Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "CHANGELOG.md", "update.json", "build.py")]
-    selected.extend(project / n for n in ("tools/build_info.py", "tools/build_arm64.sh", "tools/build_ko.sh", "tools/verify_ko.py", "tools/validate_release.sh", "tests/run_tests_wsl.sh", "tests/mkfake.sh", "tests/test_policy_regressions.py", "tests/test_cvchg_regressions.py", "tests/test_web_bridge.py", "tests/test_packaging.py"))
+    selected.extend(project / n for n in ("tools/build_info.py", "tools/build_arm64.sh", "tools/build_ko.sh", "tools/verify_ko.py", "tools/validate_release.sh", "tests/run_tests_wsl.sh", "tests/mkfake.sh", "tests/test_policy_regressions.py", "tests/test_adpf_regressions.py", "tests/test_cvchg_regressions.py", "tests/test_web_bridge.py", "tests/test_packaging.py"))
     for directory in ("rust", "kmod", "docs", ".cargo", "module"):
         selected.extend(p for p in (project / directory).rglob("*") if p.is_file())
     with zipfile.ZipFile(source_out, "w", zipfile.ZIP_DEFLATED) as z:

@@ -346,6 +346,7 @@ pub fn http_handle(stream: TcpStream) {
         "/restore" => "restore".into(),
         "/labels" => "labels".into(),
         "/apps" => "apps".into(),
+        "/adpf" => "adpf".into(),
         "/charge" => "charge".into(),
         "/power" => "power".into(),
         "/boost" => "boost".into(),

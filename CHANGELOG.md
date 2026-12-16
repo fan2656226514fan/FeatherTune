@@ -1,6 +1,22 @@
 # 变更说明
 
-版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，设计依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)，审计见 [AUDIT_v2.0.md](docs/AUDIT_v2.0.md)。
+版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，ADPF 主调度设计见 [ADPF_v3.md](docs/ADPF_v3.md)，v2 重构依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)。
+
+## v3.0.0 · 2026-12-16
+
+将 Google ADPF（Android Dynamic Performance Framework）核心范式全面改造为 FeatherTune 主调度引擎（纯静态 Rust 用户态，默认开启 `adpf_enable=1`，零第三方依赖、伪回锁安全），并通过独立安全与性能代码审计（全部 4 P0 + 8 P1 + 6 P2 修复）与一加 15 ColorOS 17 真机系统调用实测。
+
+### Google ADPF 范式主调度闭环（`rust/adpf.rs`）
+- **单轴 `sched_setattr` 线程级主控**：直接调用 Linux 6.12 `sched_setattr` / `sched_getattr`（AArch64 `274/275`、x86_64 `314/315`，`SCHED_FLAG_KEEP_ALL` 不改调度策略与优先级）。关键渲染线程（前台主线程、`RenderThread`、`hwuiTask`、游戏渲染链及 `SurfaceFlinger`/`RenderEngine`）仅写 `MIN` 轴按需保底；后台纯吞吐 worker 线程仅写 `MAX` 轴施加 `POWER_EFFICIENCY` 压顶（钉在能效簇，绝不压音频/视频/Binder 同步 IPC，严禁触碰 `SCHED_FIFO`/`SCHED_RR`/`SCHED_DEADLINE`）；释放强制传 `UCLAMP_RESET_NONE (-1)` 清除内核 `user_defined` 标志位。
+- **多票 TTL 仲裁与归一化非对称 PID**：复刻 Google `UClampVoter` + `SessionRecords` 三级掉帧分级（`LIGHT`/`MODERATE`/`SEVERE`），融合 `evdev` 触摸瞬态票（`CPU_LOAD_UP` 260ms）、应用切换首帧票（`CPU_LOAD_RESET` 600ms，遵循 `launch_boost`）与基于无锁 `/proc/<pid>/task/<tid>/schedstat` `run_delay` 增量的归一化速度式非对称 PID（过滤 C-state 微唤醒假延迟，跨 60–240Hz 增益恒定）；仅在确有保帧需求时自动放开全局 `scaling_max_freq` 空闲护栏。
+- **Thermal Headroom 热裕量外环**：自动发现并监测壳温（`shell_back`/`shell_front`/`shell_frame`）与 CPU 温区，逼近温控墙前提前平滑收紧 worker 上限与 PID 天花板。
+- **原生 ADPF 防踩协同与崩溃恢复**：只追踪我方写入轴，内核当前值更高时零冗余写入（杜绝 TOCTOU 锁高与还原诈尸）；校验 `stat` 第 22 字段 `starttime` 防 TID 复用；重扫淘汰线程差集即时还原；新增 `$DATA/.adpf.journal`（绑定 `boot_id`）并在 `journal-restore` 回放，保证 `SIGKILL` 崩溃零残留；熄屏强制释放，亮屏空闲归 1Hz 低唤醒。
+- **游戏档新增 `game_mode=adpf`**：`official`（默认）继续完整交还一加风驰（`hmbird_II`）；新增 `adpf` 档供无风驰机型或真机 A/B 对照由 ADPF 全面接管游戏线程。
+- **CLI / HTTP / WebUI / 升级迁移**：新增 `ctl.sh adpf` 命令与 `/adpf` 鉴权接口；WebUI 概览页新增「ADPF 主调度闭环」开关、实时状态行（`uclamp.min` / `worker≤max` / 抖动等级 / 热裕量 / 线程数）与游戏档 `ADPF` 选项；`customize.sh` 从 v2.x 升级自动备份 `config.ini.v2.bak` 并无损补全 `adpf_*` 配置段。
+
+### 审计与回归验证
+- 独立代码审计检出的 18 项问题（4 P0 / 8 P1 / 6 P2）全部修复，详见 [docs/ADPF_v3.md](docs/ADPF_v3.md)。
+- 新增 12 项 ADPF 专项回归（`tests/test_adpf_regressions.py`），x86_64（117 项）+ AArch64（85 项）共 202 项全过，`verify_ko.py` 5 关全过；在一加 15 ColorOS 17 真机完成真实 `sched_setattr`/`sched_getattr`、`.adpf.journal` 与 TTL 归零实测。
 
 ## v2.1.2 · 2026-12-15
 
