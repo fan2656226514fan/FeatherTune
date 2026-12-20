@@ -16,7 +16,7 @@
     <div class="topbar-main">
       <div class="title-row">
         <h1>羽量调校</h1>
-        <span class="ver-badge">v3.2</span>
+        <span class="ver-badge">v3.3</span>
       </div>
       <p class="subtitle" id="subtitle">FeatherTune · 正在读取设备…</p>
     </div>
@@ -327,6 +327,13 @@
       </div>
       <div class="list-row">
         <div class="row-copy">
+          <span class="row-title">120W 峰值短时维持</span>
+          <span class="row-sub" id="cvPeakSub">默认关闭；仅 120W UFCS 熄屏、&lt;41.5℃、&lt;60% 电量、&lt;4.39V 且双芯均衡时续接峰值（限 3 次，过热自动收束）</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="cvchg_peak_boost" aria-label="120W 峰值短时维持"><i></i></label>
+      </div>
+      <div class="list-row">
+        <div class="row-copy">
           <span class="row-title">壳温 45℃ 墙保护（shell_back）</span>
           <span class="row-sub" id="cvShellSub">默认关闭；目标 &gt;45℃ 时可选开启，防止机身壳温触发原厂限流（≥50℃/拔线/退出自动归零）</span>
         </div>
@@ -406,6 +413,31 @@
         <button data-gm="aggressive" type="button">激进</button>
       </div>
       <p class="card-hint" id="gameModeDesc">默认「风驰」：进游戏释放全部改动，完整交还一加风驰引擎，避免两套调度互搏。</p>
+    </section>
+
+    <div class="sec-hd"><span>核心分配（Core Allocation）</span></div>
+    <section class="surface list-card">
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">核心分配双引擎</span>
+          <span class="row-sub" id="caSub">默认关闭；支持静态包/线程规则、动态 top1/top2 匿名重线程与单应用 Auto 负载分配（RT 豁免，退出自动还原）</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="core_alloc" aria-label="核心分配双引擎"><i></i></label>
+      </div>
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">隔离 cpuset 双写</span>
+          <span class="row-sub" id="caCpusetSub">使用 /dev/cpuset/feathertune + sched_setaffinity 防止前后台切换覆写（关闭可退纯亲和）</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="core_alloc_cpuset" aria-label="隔离 cpuset 双写" checked><i></i></label>
+      </div>
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">风驰游戏自动让渡</span>
+          <span class="row-sub">游戏 official 档无显式规则时完整交还一加风驰，避免拆解官方绑核</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="core_alloc_game_yield" aria-label="风驰游戏自动让渡" checked><i></i></label>
+      </div>
     </section>
 
     <div class="sec-hd"><span>进阶调度项</span></div>
@@ -488,6 +520,21 @@
 
     <section class="surface list-card app-list" id="appList"></section>
 
+    <div class="sec-hd"><span>核心分配规则（corealloc.conf）</span></div>
+    <section class="surface pad-card">
+      <div class="ca-editor" id="caEditor">
+        <div class="ca-inputs">
+          <input id="caAddPkg" class="ca-input" type="text" placeholder="包名或 *（如 com.tencent.mm）" autocomplete="off" aria-label="规则包名">
+          <input id="caAddThread" class="ca-input" type="text" placeholder="线程模式（可选：RenderThread / top1:Thread- / top2:Thread-）" autocomplete="off" aria-label="线程模式">
+          <div class="ca-target-row">
+            <input id="caAddTarget" class="ca-input" type="text" placeholder="目标核（perf / low / prime / prime1 / auto）" value="perf" autocomplete="off" aria-label="目标核心">
+            <button class="pill-mini primary" id="caAddBtn" type="button">添加规则</button>
+          </div>
+        </div>
+        <div id="caRulesList" class="rules-list">读取中…</div>
+      </div>
+    </section>
+
     <div class="sec-hd"><span>线程归位规则</span></div>
     <section class="surface code-card deferred-block">
       <div id="rulesView" class="rules-list">读取中…</div>
@@ -526,6 +573,14 @@
         </div>
         <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
       </button>
+      <button class="list-row action-row" id="btnCoreAlloc" type="button">
+        <span class="act-ico blue"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9zM9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg></span>
+        <div class="row-copy">
+          <span class="row-title">核心分配遥测</span>
+          <span class="row-sub">活跃租约、隔离 cpuset、停放核过滤与规则命中诊断</span>
+        </div>
+        <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </button>
       <button class="list-row action-row" id="btnDoctor" type="button">
         <span class="act-ico green"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg></span>
         <div class="row-copy">
@@ -550,7 +605,7 @@
     <section class="surface about-card">
       <div class="about-top">
         <b>羽量调校 · FeatherTune</b>
-        <span class="badge on">v3.2.0</span>
+        <span class="badge on">v3.3.0</span>
       </div>
       <p class="hint">面向 Snapdragon SM8850（一加 15 等）的 Google ADPF 范式主调度、多协议恒压控充与全协议充电曲线记录模块。零第三方 Rust 静态守护进程、持久化 fail-closed 还原日志、ColorOS 17 Living Flow 全新交互界面。</p>
       <p class="hint">兼容 Android 15–17 · KernelSU / SukiSU / Magisk / APatch · 元模块环境<br>控制通道：内核直连 / <code>http://127.0.0.1:7891/</code></p>
@@ -618,6 +673,20 @@
       <div class="list-row tight">
         <div class="row-copy"><span class="row-title">套用线程归位规则</span><span class="row-sub">按 rules.conf 为该应用分核</span></div>
         <label class="cos-switch"><input type="checkbox" id="sThreads" aria-label="套用线程归位规则" checked><i></i></label>
+      </div>
+    </div>
+    <div class="sheet-core-block">
+      <div class="sheet-core-head">
+        <span class="row-title">核心分配</span>
+        <span class="row-sub" id="sheetCoreHint">跟随系统</span>
+      </div>
+      <div class="cos-seg compact" id="sheetCoreSeg" data-count="5">
+        <span class="seg-thumb" aria-hidden="true"></span>
+        <button class="on" data-ca="follow" type="button">跟随</button>
+        <button data-ca="perf" type="button">性能核</button>
+        <button data-ca="low" type="button">低功耗</button>
+        <button data-ca="prime" type="button">超大核</button>
+        <button data-ca="auto" type="button">自动</button>
       </div>
     </div>
     <div class="sheet-foot">

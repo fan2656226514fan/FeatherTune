@@ -10,6 +10,7 @@ X86="${CARGO_TARGET_DIR:-$PWD/target}/release/feather"
 FEATHER_TEST_BIN="$X86" bash tests/run_tests_wsl.sh
 FEATHER_TEST_BIN="$X86" python3 tests/test_policy_regressions.py
 FEATHER_BIN="$X86" python3 tests/test_adpf_regressions.py
+FEATHER_BIN="$X86" python3 tests/test_corealloc_regressions.py
 FEATHER_BIN="$X86" python3 tests/test_cvchg_regressions.py
 FEATHER_TEST_BIN="$X86" python3 tests/test_web_bridge.py
 python3 tests/test_packaging.py
@@ -28,6 +29,7 @@ chmod 0755 "$wrapper"
 FEATHER_TEST_BIN="$wrapper" bash tests/run_tests_wsl.sh
 FEATHER_TEST_BIN="$wrapper" python3 tests/test_policy_regressions.py
 FEATHER_BIN="$wrapper" python3 tests/test_adpf_regressions.py
+FEATHER_BIN="$wrapper" python3 tests/test_corealloc_regressions.py
 FEATHER_BIN="$wrapper" python3 tests/test_cvchg_regressions.py
 FEATHER_TEST_BIN="$wrapper" python3 tests/test_web_bridge.py
 if [ -f module/bin/cvchg.ko ]; then

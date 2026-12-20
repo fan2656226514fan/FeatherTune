@@ -117,7 +117,7 @@ pub fn drain() -> Flags {
                 f.screen = true;
             } else if wd == ev.wd_data {
                 match name.as_str() {
-                    "config.ini" | "apps.conf" | "games.conf" | "rules.conf" | "labels.conf" => f.cfg = true,
+                    "config.ini" | "apps.conf" | "games.conf" | "rules.conf" | "corealloc.conf" | "labels.conf" => f.cfg = true,
                     "stop" => f.stop = true,
                     _ => {}
                 }

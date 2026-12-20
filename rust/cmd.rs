@@ -45,6 +45,7 @@ pub fn core_status_with_ps(ps_opt: Option<&PowerState>) -> String {
     let cells = battery_cells();
     let (cl_act, cl_rows) = crate::chglog::active_status();
     let adpf_s = crate::adpf::status_lines();
+    let ca_s = crate::corealloc::status_lines();
     let props_s = crate::props::status_lines();
     let cvchg_s = crate::cvchg::status_lines();
 
@@ -100,6 +101,7 @@ pub fn core_status_with_ps(ps_opt: Option<&PowerState>) -> String {
     kv("chg_mv", ps.vbat_mv.to_string());
     kv("chg_ma", ps.ibat_ma.to_string());
     kv("chg_w", ps.chg_w10.to_string());
+    kv("chg_in_w", ps.in_w10.to_string());
     kv("chg_dischg_w", ps.dischg_w10.to_string());
     kv("chg_net_dischg", b(ps.net_dischg).to_string());
     kv("chg_proto", ps.proto);
@@ -132,6 +134,7 @@ pub fn core_status_with_ps(ps_opt: Option<&PowerState>) -> String {
     kv("cfg_log_level", c.log_level.to_string());
     kv("version", APP_VER.to_string());
     o.push_str(&adpf_s);
+    o.push_str(&ca_s);
     o.push_str(&props_s);
     o.push_str(&cvchg_s);
     o
@@ -146,6 +149,7 @@ fn volatile(line: &str) -> bool {
         "chg_mv=",
         "chg_ma=",
         "chg_w=",
+        "chg_in_w=",
         "chg_dischg_w=",
         "temp=",
         "uptime=",
@@ -160,9 +164,13 @@ fn volatile(line: &str) -> bool {
         "adpf_delay_us=",
         "adpf_busy_pct=",
         "adpf_syscalls=",
+        "core_alloc_leased=",
+        "core_alloc_parked=",
         "cvchg_target_ma=",
         "cvchg_ceiling_ma=",
         "cvchg_th_pred=",
+        "cvchg_vbat_diff_mv=",
+        "cvchg_peak_active=",
         "chglog_rows=",
     ]
     .iter()
@@ -321,6 +329,7 @@ fn cmd_doctor() -> String {
     charge_init();
     o.push_str(&format!("charge ctrl={} node={} kind={} suspend_node={}\n", st().c.charge_ctrl, if st().chg.cur.valid { st().chg.cur.path.clone() } else { "-".into() }, chg_kind_name(st().chg.cur.kind), if st().chg.suspend.valid { st().chg.suspend.path.clone() } else { "-".into() }));
     o.push_str(&crate::adpf::doctor_lines());
+    o.push_str(&crate::corealloc::doctor_lines());
     o.push_str(&crate::props::doctor_lines());
     o.push_str(&crate::cvchg::doctor_lines());
     let pid = rdnum(&st().p.pid);
@@ -567,6 +576,7 @@ fn apply_now() -> String {
     policy::evaluate(now, true);
     crate::props::sync(false);
     crate::adpf::tick(now);
+    crate::corealloc::tick(now);
     crate::cvchg::cvchg_tick(now);
     state_write(true);
     format!("applied={} perf={} prime={}\n", st().rt.cur, freq::cap_khz(st().idx_perf), freq::cap_khz(st().idx_prime))
@@ -582,6 +592,7 @@ pub fn run_cmd_with_pkgs(line: &str, pre_pkgs: Option<&[String]>) -> String {
     cfg_load();
     games_load();
     rules_load();
+    crate::corealloc::load_rules();
     apps_load();
     labels_load();
     match cmd {
@@ -605,7 +616,7 @@ pub fn run_cmd_with_pkgs(line: &str, pre_pkgs: Option<&[String]>) -> String {
         "set" => match (args.get(1), args.get(2)) {
             (Some(k), Some(v)) => match cfg_set(k, v) {
                 Ok(()) => {
-                    if matches!((*k, *v), ("enable", "1") | ("mode", _) | ("adpf_enable", "1")) {
+                    if matches!((*k, *v), ("enable", "1") | ("mode", _) | ("adpf_enable", "1") | ("core_alloc", "1")) {
                         st().rt.sched_paused = false;
                     }
                     apply_now()
@@ -671,6 +682,45 @@ pub fn run_cmd_with_pkgs(line: &str, pre_pkgs: Option<&[String]>) -> String {
             None => "err=missing_pkg\n".into(),
         },
         "adpf" => crate::adpf::doctor_lines(),
+        "corealloc" => match args.get(1).copied().unwrap_or("status") {
+            "status" | "doctor" => crate::corealloc::doctor_lines(),
+            "rules" => crate::corealloc::cmd_rules_raw(),
+            "app" => match args.get(2).copied() {
+                Some(p) => crate::corealloc::cmd_app_info(p),
+                None => "err=usage\n".into(),
+            },
+            "set" => match (args.get(2).copied(), args.get(3).copied()) {
+                (Some(p), Some(s)) => {
+                    let r = crate::corealloc::cmd_set_pkg(p, s);
+                    if st().daemon && r.starts_with("ok=") {
+                        apply_now();
+                    }
+                    r
+                }
+                _ => "err=usage\n".into(),
+            },
+            "add" => match args.get(2).copied() {
+                Some(rule) => {
+                    let r = crate::corealloc::cmd_add_rule(rule);
+                    if st().daemon && r.starts_with("ok=") {
+                        apply_now();
+                    }
+                    r
+                }
+                None => "err=usage\n".into(),
+            },
+            "del" => match args.get(2).copied() {
+                Some(rule) => {
+                    let r = crate::corealloc::cmd_del_rule(rule);
+                    if st().daemon && r.starts_with("ok=") {
+                        apply_now();
+                    }
+                    r
+                }
+                None => "err=usage\n".into(),
+            },
+            _ => "err=usage\n".into(),
+        },
         "charge" => cmd_charge(),
         "chglog" => match args.get(1).copied().unwrap_or("list") {
             "list" => crate::chglog::cmd_list(),

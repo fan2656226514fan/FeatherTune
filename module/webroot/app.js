@@ -1,5 +1,5 @@
 /* ============================================================================
-   羽量调校 · ColorOS 17 Living Flow WebUI 逻辑  (v3.2.0)
+   羽量调校 · ColorOS 17 Living Flow WebUI 逻辑  (v3.3.0)
    ---------------------------------------------------------------------------
    通道策略：
      1. 浏览器托管同源 HTTP（action.sh 带 #token=...）
@@ -32,18 +32,25 @@ const MOCK_STATE = {
   cfg_thread_opt: '1', cfg_screen_off: '1', cfg_kill_boost: '0', cfg_touch_aware: '1',
   cfg_io: '0', cfg_launch_boost: '1', cfg_adpf_enable: '1',
   cfg_cvchg_enable: '1', cfg_cvchg_kmod_enable: '1', cfg_cvchg_thermal_target: '450',
-  cfg_cvchg_timer_reset: '1', cfg_cvchg_shell_inject: '0',
+  cfg_cvchg_timer_reset: '1', cfg_cvchg_peak_boost: '0', cfg_cvchg_shell_inject: '0',
   cvchg_phase: 'engaged', cvchg_engaged: '1', cvchg_proto: 'UFCS',
-  cvchg_target_ma: '6800', cvchg_ceiling_ma: '7200', cvchg_setpoint_mv: '4530',
-  cvchg_tv_derate_mv: '0', cvchg_shell_on: '0', cvchg_tr_count: '0',
+  cvchg_target_ma: '10900', cvchg_ceiling_ma: '10900', cvchg_cap_ma: '10900', cvchg_setpoint_mv: '4530',
+  cvchg_tv_derate_mv: '0', cvchg_vbat_diff_mv: '2', cvchg_shell_on: '0', cvchg_tr_count: '0',
+  cvchg_peak_boost_cnt: '0', cvchg_peak_active: '0',
   cvchg_th_pred: '412', cvchg_kmod: '1', cvchg_nodes_ok: '1', cvchg_hooks: '1011',
-  charging: '1', cells: '2', chg_mv: '4280', chg_ma: '6750', chg_w: '578',
+  charging: '1', cells: '2', chg_mv: '4280', chg_ma: '6750', chg_w: '578', chg_in_w: '612',
   chg_peak: '764', chg_peak_on: '612', chg_peak_off: '764', chg_node: 'hidl',
   chglog_active: 'chg_20261216_170000.csv', chglog_rows: '42',
   adpf_active: '1', adpf_mode: 'daily', adpf_uclamp_min: '0', adpf_worker_max: '512',
   adpf_jank: 'light', adpf_headroom: '96', adpf_crit_tids: '4', adpf_work_tids: '6',
+  cfg_core_alloc: '0', cfg_core_alloc_cpuset: '1', cfg_core_alloc_game_yield: '1',
+  core_alloc_mode: 'off', core_alloc_backend: 'none', core_alloc_pkg: '',
+  core_alloc_leased: '0', core_alloc_rules: '2', core_alloc_parked: '0x0',
   games: '328'
 };
+const MOCK_CA_RULES = `com.ss.android.ugc.aweme=perf
+com.tencent.mm{RenderThread|UIThread}=all
+com.netease.yyslscn{top2:Thread-}=prime1|prime2`;
 const MOCK_RULES = `*  RenderThread|UnityGfx|RHIThread|rhi.thread|VulkanThread  prime2+preempt
 *  GameThread|UnityMain|main  prime1+preempt
 *  AudioTrack|AudioOut_\\d|AAudio|oboe  low
@@ -77,6 +84,7 @@ function isValidStatus(txt) {
 }
 function isReadOnlyCmd(cmd) {
   return cmd === 'status' || cmd === 'doctor' || cmd === 'adpf' || cmd === 'rules'
+    || cmd === 'corealloc' || cmd === 'corealloc status' || cmd === 'corealloc rules' || cmd.startsWith('corealloc app ')
     || cmd === 'labels' || cmd === 'apps' || cmd === 'version' || cmd.startsWith('apprule ')
     || cmd.startsWith('log') || cmd === 'chglog list' || cmd.startsWith('chglog read');
 }
@@ -186,6 +194,15 @@ function httpMap(cmd) {
   if (cmd === 'status') return '/status';
   if (cmd === 'doctor') return '/doctor';
   if (cmd === 'adpf')   return '/adpf';
+  if (cmd === 'corealloc' || cmd === 'corealloc status') return '/corealloc';
+  if (cmd === 'corealloc rules') return '/corealloc/rules';
+  if (cmd.startsWith('corealloc app ')) return '/corealloc/app?p=' + q(cmd.slice(14).trim());
+  if (cmd.startsWith('corealloc set ')) {
+    const parts = cmd.split(/\s+/);
+    return `/corealloc/set?p=${q(parts[2] || '')}&s=${q(parts[3] || '')}`;
+  }
+  if (cmd.startsWith('corealloc add ')) return '/corealloc/add?r=' + q(cmd.slice(14).trim());
+  if (cmd.startsWith('corealloc del ')) return '/corealloc/del?r=' + q(cmd.slice(14).trim());
   if (cmd === 'rules')  return '/rules';
   if (cmd === 'restore') return '/restore';
   if (cmd === 'restore-sched') return '/restore-sched';
@@ -758,9 +775,12 @@ function render() {
     launch_boost: state.cfg_launch_boost, io_tune: state.cfg_io,
     touch_aware: state.cfg_touch_aware, charge_ctrl: state.cfg_charge_ctrl,
     cvchg_enable: state.cfg_cvchg_enable, cvchg_kmod_enable: state.cfg_cvchg_kmod_enable,
-    cvchg_timer_reset: state.cfg_cvchg_timer_reset, cvchg_shell_inject: state.cfg_cvchg_shell_inject,
+    cvchg_timer_reset: state.cfg_cvchg_timer_reset, cvchg_peak_boost: state.cfg_cvchg_peak_boost,
+    cvchg_shell_inject: state.cfg_cvchg_shell_inject,
     prop_sf_adpf: state.cfg_prop_sf_adpf, prop_hwui_hint: state.cfg_prop_hwui_hint,
-    prop_adreno_no_aff: state.cfg_prop_adreno_no_aff
+    prop_adreno_no_aff: state.cfg_prop_adreno_no_aff,
+    core_alloc: state.cfg_core_alloc, core_alloc_cpuset: state.cfg_core_alloc_cpuset,
+    core_alloc_game_yield: state.cfg_core_alloc_game_yield
   };
   $$('.cos-switch input').forEach((el) => {
     const k = el.dataset.key;
@@ -791,6 +811,25 @@ function render() {
       ? 'debug.adreno.disable_backend_affinity=true · 已写入内存，新开应用/游戏生效'
       : 'debug.adreno.disable_backend_affinity · 等待写入')
     : `debug.adreno.disable_backend_affinity · ${adrenoLive ? '当前=' + adrenoLive + '（原厂）' : '未设置（默认关闭，可能略增功耗）'}`);
+
+  // 核心分配双引擎实时状态
+  const caSub = $('#caSub');
+  if (caSub) {
+    const caEn = state.cfg_core_alloc === '1';
+    const caMode = state.core_alloc_mode || (caEn ? 'idle' : 'off');
+    const caPkg = state.core_alloc_pkg || '';
+    const caLeased = parseInt(state.core_alloc_leased || '0', 10);
+    const caRules = parseInt(state.core_alloc_rules || '0', 10);
+    const caBack = state.core_alloc_backend || 'none';
+    const CA_MODE_CN = { static: '静态分配', dynamic: '动态 Top-N', auto: 'Auto 负载分配', yield_hmbird: '风驰让渡' };
+    setText(caSub, !caEn
+      ? '默认关闭；支持静态包/线程规则、动态 top1/top2 匿名重线程与单应用 Auto 负载分配（RT 豁免，退出自动还原）'
+      : caMode === 'yield_hmbird'
+        ? `当前游戏 official 档已自动让渡一加风驰（零冲突 · 规则 ${caRules} 条）`
+        : caLeased > 0
+          ? `${CA_MODE_CN[caMode] || caMode} · ${caPkg || '前台'} · 租约 ${caLeased} 线程 · ${caBack}（规则 ${caRules} 条）`
+          : `已启用待命（已加载 ${caRules} 条规则；请在「应用」页为目标应用分配核心）`);
+  }
 
   // ADPF 主调度闭环
   const adpfEl = $('#stAdpf');
@@ -829,13 +868,16 @@ function render() {
     chgHero.dataset.active = isChg ? '1' : '0';
     chgHero.dataset.mode = !isChg ? 'idle' : (isSlowMode ? 'slow' : 'fast');
   }
+  const inW10 = parseInt(state.chg_in_w || '0', 10);
+  const peakAct = state.cvchg_peak_active === '1';
+  const diffMv = parseInt(state.cvchg_vbat_diff_mv || '0', 10);
   setWidth($('#chgSocRail'), battNum);
-  setText($('#chgHeroEyebrow'), isNetDischg ? '已连接供电 · 慢充净消耗' : '实时充电功率');
+  setText($('#chgHeroEyebrow'), isNetDischg ? '已连接供电 · 慢充净消耗' : '实时充电功率（电池包）');
   setText($('#chgPowerBig'), isChg && !isNetDischg ? wStr : '0.0');
   setText($('#chgModeHint'), isChg
     ? (isNetDischg
-      ? `外接 ${PROTO_MAP[liveProto] || liveProto || 'USB'} 已连 · 当前整机耗电高于输入${dw10 > 0 ? '（净耗 ' + dwStr + 'W）' : ''}，不记入充电功率曲线`
-      : `${PROTO_MAP[liveProto] || liveProto || '标准'} 正在充入 · ${state.uevent === '1' ? '内核 uevent 实时监听' : 'sysfs 实时监听'}`)
+      ? `外接 ${PROTO_MAP[liveProto] || liveProto || 'USB'} 已连 · 当前整机耗电高于输入${dw10 > 0 ? '（净耗 ' + dwStr + 'W）' : ''}${inW10 > 0 ? ' · 端口 ' + (inW10 / 10).toFixed(1) + 'W' : ''}，不记入充电功率曲线`
+      : `${PROTO_MAP[liveProto] || liveProto || '标准'} ${peakAct ? '120W 满载冲刺' : '正在充入'}${inW10 >= w10 && inW10 > 0 ? ' · 端口输入 ' + (inW10 / 10).toFixed(1) + 'W' : ''} · ${state.uevent === '1' ? '内核 uevent 实时监听' : 'sysfs 实时监听'}`)
     : (isPlugged
       ? (state.chg_status === 'Full' ? '已插线 · 电池已充满' : '已插线 · 暂停充电或旁路供电中')
       : '未连接外接电源'));
@@ -893,6 +935,16 @@ function render() {
         ? `仅在 <43.5℃ 且电压安全时针对真掉档/退档至 QC2 重握手${trCnt > 0 ? ' · 本次已触发 ' + trCnt + ' 次' : ''}`
         : '已关闭（全程不主动断开重协商，杜绝任何重握手脉冲）');
     }
+    if ($('#cvPeakSub')) {
+      const pkCfg = state.cfg_cvchg_peak_boost === '1';
+      const trOn = state.cfg_cvchg_timer_reset !== '0';
+      const pkCnt = parseInt(state.cvchg_peak_boost_cnt || '0', 10);
+      setText($('#cvPeakSub'), !pkCfg
+        ? '默认关闭；仅 120W UFCS 熄屏、<41.5℃、<60% 电量、<4.39V 且双芯均衡时续接峰值（限 3 次，过热自动收束）'
+        : !trOn
+          ? '已开启，但需同时打开「UFCS 掉档自动重协商」才可续接峰值'
+          : `已开启 · 120W 熄屏短时维持（<41.5℃ / <60% / <4.39V，本轮 ${pkCnt}/3 次${peakAct ? ' · 满载冲刺中' : ''}）`);
+    }
     if ($('#cvShellSub')) {
       const shCfg = state.cfg_cvchg_shell_inject === '1';
       const shLive = state.cvchg_shell_on === '1';
@@ -910,7 +962,7 @@ function render() {
       setText($('#cvSub'), !en
         ? 'UFCS/PPS 恒压加速 + 速度型 PI 闭环控温（SVOOC 与旁路自动交还原厂，≥50℃ 强退）'
         : (ph === 'engaged' || ph === 'cv_only')
-          ? `${state.cvchg_proto || '快充'} 目标 ${tgtMa}mA · 温限 ${ceilMa}mA · 恒压 ${spMv}mV${tvDer > 0 ? ' (-' + tvDer + 'mV 温压保护)' : ''}${predT > 0 ? ' · 预测 ' + (predT / 10).toFixed(1) + '℃' : ''}`
+          ? `${state.cvchg_proto || '快充'} 目标 ${tgtMa}mA · 温限 ${ceilMa}mA · 恒压 ${spMv}mV${tvDer > 0 ? ' (-' + tvDer + 'mV 温压保护)' : ''}${diffMv >= 15 ? ' · 芯差 ' + diffMv + 'mV' : ''}${predT > 0 ? ' · 预测 ' + (predT / 10).toFixed(1) + '℃' : ''}`
           : ph === 'bypass' ? '当前为原厂 SVOOC / PD 或旁路充电，已自动让渡原厂'
           : ph === 'high_temp' ? '温度 ≥50℃ 已安全交还原厂，降至 ≤48℃ 自动恢复'
           : ph === 'failsafe' ? '电芯电压触红线，已锁存 CHG_DISABLE=1 保护直至拔线/回落'
@@ -1046,6 +1098,7 @@ const NOTE_EVENT_MAP = {
   FAILSAFE:          'FAILSAFE 过压锁存',
   CV_ONLY:           '进入 CV 恒压段',
   TIMER_DONE:        'Timer Reset 完成',
+  PEAK_HOLD:         '120W 峰值续接',
   HIGH_TEMP_RELEASE: '高温交还原厂',
   TERMINATE:         '满充终止',
   'RE-ENGAGE':       '重新接管',
@@ -1698,7 +1751,8 @@ function showTab(name) {
     if (!chgLoaded) loadChgSessions(true);
     else scheduleChartDraw();
   }
-  if (name === 'apps' && !appsLoaded) { loadApps(); loadRules(); }
+  if (name === 'apps' && !appsLoaded) { loadApps(); loadRules(); loadCoreAllocRules(); }
+  else if (name === 'apps') { loadCoreAllocRules(); }
 }
 
 $$('.dock-btn').forEach((b) => b.addEventListener('click', () => showTab(b.dataset.tab)));
@@ -2081,6 +2135,47 @@ async function loadApps() {
   return true;
 }
 
+async function loadCoreAllocRules() {
+  let txt = MOCK_CA_RULES;
+  if (TRANSPORT !== 'demo') {
+    const r = await api('corealloc rules');
+    if (r !== null && !/^err=/m.test(r)) txt = r;
+    else txt = '';
+  }
+  renderCoreAllocRules(txt);
+}
+function renderCoreAllocRules(txt) {
+  const lines = String(txt || '').split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+  const box = $('#caRulesList');
+  if (!box) return;
+  const frag = document.createDocumentFragment();
+  if (!lines.length) {
+    frag.appendChild(dom('div', 'empty', '暂无核心分配规则（可在上方添加或在应用弹层中一键选择）'));
+    replaceDom(box, frag);
+    return;
+  }
+  lines.slice(0, 60).forEach((l) => {
+    const eq = l.indexOf('=');
+    const lhs = eq > 0 ? l.slice(0, eq).trim() : l;
+    const rhs = eq > 0 ? l.slice(eq + 1).trim() : '';
+    const row = dom('div', 'rule-row');
+    row.appendChild(dom('code', '', lhs));
+    const tagCls = rhs.startsWith('auto') ? 'tag t-auto' : (rhs.startsWith('prime') ? 'tag t-game' : 'tag');
+    row.appendChild(dom('span', tagCls, rhs || '—'));
+    const del = dom('button', 'ca-del-btn', '删除');
+    del.type = 'button';
+    del.addEventListener('click', async () => {
+      if (!await mutate('corealloc del ' + l)) return;
+      toast('已删除核心分配规则');
+      loadCoreAllocRules();
+      setTimeout(refresh, 400);
+    });
+    row.appendChild(del);
+    frag.appendChild(row);
+  });
+  replaceDom(box, frag);
+}
+
 async function loadRules() {
   let txt = MOCK_RULES;
   if (TRANSPORT !== 'demo') {
@@ -2208,8 +2303,25 @@ function readSheetSnapshot() {
     perf: +($('#sPerf')?.value || 100),
     prime: +($('#sPrime')?.value || 100),
     floor: +($('#sFloor')?.value || 0),
-    threads: !!($('#sThreads')?.checked)
+    threads: !!($('#sThreads')?.checked),
+    ca: ($('#sheetCoreSeg')?.dataset?.cur) || 'follow'
   };
+}
+const CA_SEG_LABEL = { follow: '跟随系统', perf: '性能核（perf）', low: '低功耗（low）', prime: '超大核（prime）', auto: '自动负载分配（auto）' };
+function setSheetCore(caMode, extraHint) {
+  const norm = (caMode in CA_SEG_LABEL) ? caMode : 'follow';
+  const btns = $$('#sheetCoreSeg button');
+  let idx = 0;
+  btns.forEach((b, i) => {
+    const on = b.dataset.ca === norm;
+    b.classList.toggle('on', on);
+    if (on) idx = i;
+  });
+  if ($('#sheetCoreSeg')) {
+    $('#sheetCoreSeg').dataset.cur = norm;
+    setSegIdx($('#sheetCoreSeg'), idx);
+  }
+  setText($('#sheetCoreHint'), extraHint || CA_SEG_LABEL[norm] || '跟随系统');
 }
 function openSheet(pkg) {
   sheetPkg = pkg;
@@ -2219,7 +2331,8 @@ function openSheet(pkg) {
   const initMode = rec.mode || 'follow';
   setSheetMode(initMode);
   setSheetSliders(100, 100, 0, true);
-  sheetInitial = { mode: initMode, perf: 100, prime: 100, floor: 0, threads: true };
+  setSheetCore('follow', '跟随系统');
+  sheetInitial = { mode: initMode, perf: 100, prime: 100, floor: 0, threads: true, ca: 'follow' };
   $('#appSheet')?.classList.remove('hidden');
 
   if (TRANSPORT !== 'demo' && initMode !== 'follow') {
@@ -2234,7 +2347,22 @@ function openSheet(pkg) {
       const threads = kv.threads !== '0';
       setSheetMode(m);
       setSheetSliders(perf, prime, floor, threads);
-      sheetInitial = { mode: m, perf, prime, floor, threads };
+      sheetInitial = { ...sheetInitial, mode: m, perf, prime, floor, threads };
+    }).catch(() => {});
+  }
+  if (TRANSPORT !== 'demo') {
+    api(`corealloc app ${pkg}`).then((raw) => {
+      if (reqSeq !== sheetReqSeq || sheetPkg !== pkg || !raw || /^err=/m.test(raw)) return;
+      const kv = parseKV(raw);
+      if (kv.found !== '1') return;
+      const caMode = (kv.mode && kv.mode in CA_SEG_LABEL) ? kv.mode : 'follow';
+      const thrN = parseInt(kv.thread_rules || '0', 10) || 0;
+      const spec = kv.spec || '';
+      const hint = kv.mode === 'custom'
+        ? `自定义核池 ${spec}${thrN > 0 ? ' · ' + thrN + ' 条线程规则' : ''}`
+        : `${CA_SEG_LABEL[caMode] || '跟随系统'}${thrN > 0 ? ' · 含 ' + thrN + ' 条线程规则' : ''}`;
+      setSheetCore(caMode, hint);
+      sheetInitial = { ...sheetInitial, ca: caMode };
     }).catch(() => {});
   }
 }
@@ -2281,6 +2409,25 @@ $('#sheetMode')?.addEventListener('click', (e) => {
   const b = e.target.closest('button');
   if (b) setSheetMode(b.dataset.m);
 });
+$('#sheetCoreSeg')?.addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (b && b.dataset.ca) setSheetCore(b.dataset.ca);
+});
+$('#caAddBtn')?.addEventListener('click', async () => {
+  const pkg = ($('#caAddPkg')?.value || '').trim();
+  const thr = ($('#caAddThread')?.value || '').trim();
+  const tgt = ($('#caAddTarget')?.value || '').trim();
+  if (!pkg || !tgt || /\s/.test(pkg) || /\s/.test(thr) || /\s/.test(tgt)) {
+    toast('请填写合法包名（或 *）与目标核，且不可含空格');
+    return;
+  }
+  const rule = thr ? `${pkg}{${thr}}=${tgt}` : `${pkg}=${tgt}`;
+  if (!await mutate('corealloc add ' + rule)) return;
+  if ($('#caAddThread')) $('#caAddThread').value = '';
+  toast('已添加核心分配规则');
+  loadCoreAllocRules();
+  setTimeout(refresh, 400);
+});
 ['sPerf', 'sPrime', 'sFloor'].forEach((id) => {
   const el = document.getElementById(id);
   if (!el) return;
@@ -2296,26 +2443,37 @@ $('#sheetCancel')?.addEventListener('click', () => {
 });
 $('#sheetClose')?.addEventListener('click', async () => {
   const cur = readSheetSnapshot();
-  const same = sheetInitial
+  const appSame = sheetInitial
     && cur.mode === sheetInitial.mode
     && (cur.mode !== 'custom'
       || (cur.perf === sheetInitial.perf
         && cur.prime === sheetInitial.prime
         && cur.floor === sheetInitial.floor
         && cur.threads === sheetInitial.threads));
-  if (same) {
+  const caSame = !sheetInitial || cur.ca === sheetInitial.ca;
+  if (appSame && caSame) {
     $('#appSheet')?.classList.add('hidden');
     return;
   }
-  if (!await saveApp(sheetPkg, cur.mode, cur.perf, cur.prime, cur.floor, cur.threads)) return;
-  const rec = appListCache.find((a) => a.pkg === sheetPkg);
-  if (rec) rec.mode = cur.mode;
+  if (!appSame) {
+    if (!await saveApp(sheetPkg, cur.mode, cur.perf, cur.prime, cur.floor, cur.threads)) return;
+    const rec = appListCache.find((a) => a.pkg === sheetPkg);
+    if (rec) rec.mode = cur.mode;
+  }
+  if (!caSame) {
+    if (!await mutate(`corealloc set ${sheetPkg} ${cur.ca}`)) return;
+    loadCoreAllocRules();
+  }
   $('#appSheet')?.classList.add('hidden');
   renderApps();
-  toast(cur.mode === 'follow' ? '已恢复跟随场景' : '已保存');
+  toast((cur.mode === 'follow' && cur.ca === 'follow') ? '已恢复跟随场景' : '已保存');
 });
 $('#sheetReset')?.addEventListener('click', async () => {
   if (!await saveApp(sheetPkg, 'follow', 100, 100, 0, 1)) return;
+  if (sheetInitial && sheetInitial.ca && sheetInitial.ca !== 'follow') {
+    await mutate(`corealloc set ${sheetPkg} follow`);
+    loadCoreAllocRules();
+  }
   const rec = appListCache.find((a) => a.pkg === sheetPkg);
   if (rec) rec.mode = 'follow';
   $('#appSheet')?.classList.add('hidden');
@@ -2339,6 +2497,11 @@ $('#btnAdpf')?.addEventListener('click', async () => {
   showOutput('读取中…', '…');
   const r = await api('adpf');
   showOutput('ADPF 闭环遥测', r || '（通道不可用）');
+});
+$('#btnCoreAlloc')?.addEventListener('click', async () => {
+  showOutput('读取中…', '…');
+  const r = await api('corealloc');
+  showOutput('核心分配遥测', r || '（通道不可用）');
 });
 $('#btnDoctor')?.addEventListener('click', async () => {
   showOutput('读取中…', '…');

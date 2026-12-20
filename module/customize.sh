@@ -9,7 +9,7 @@ if ! command -v abort >/dev/null 2>&1; then
   return 1 2>/dev/null || exit 1
 fi
 [ -n "${MODPATH:-}" ] || abort "MODPATH 为空，安装环境异常"
-ui_print "- 羽量调校 FeatherTune v3.2.0"
+ui_print "- 羽量调校 FeatherTune v3.3.0"
 ABI=$(getprop ro.product.cpu.abi 2>/dev/null)
 SDK=$(getprop ro.build.version.sdk 2>/dev/null)
 [ "$ABI" = "arm64-v8a" ] || abort "仅支持 arm64-v8a；当前 ABI: ${ABI:-unknown}"
@@ -37,13 +37,13 @@ RC=$?
 rm -rf "$MODPATH/.version-check" 2>/dev/null
 [ "$RC" = "0" ] && [ -n "$V" ] || abort "守护进程自检失败，不安装"
 ui_print "- 守护进程可执行: $V"
-for f in config.ini games.conf rules.conf apps.conf labels.conf; do
+for f in config.ini games.conf rules.conf corealloc.conf apps.conf labels.conf; do
   [ -f "$MODPATH/etc/$f" ] || abort "安装包缺少默认配置: $f"
 done
 
 mkdir -p "$DATA" 2>/dev/null || abort "无法创建用户数据目录"
 sh "$MODPATH/service.sh" stop || abort "旧进程未停止，保留现有配置并中止升级"
-for f in config.ini games.conf rules.conf apps.conf labels.conf; do
+for f in config.ini games.conf rules.conf corealloc.conf apps.conf labels.conf; do
   if [ ! -e "$DATA/$f" ]; then
     cp "$MODPATH/etc/$f" "$DATA/$f" || abort "无法初始化配置: $f"
     ui_print "- 初始化配置: $f"
@@ -82,7 +82,7 @@ if [ -f "$CONF" ]; then
     cvchg_enable=0 cvchg_thermal_target=450 cvchg_max_temp=500 cvchg_resume_temp=480 \
     cvchg_setpoint=0 cvchg_pps_setpoint=0 cvchg_cap_max=0 cvchg_pps_cap_max=5000 \
     cvchg_derate_floor=910 cvchg_kmod_enable=1 cvchg_ladder_hook=1 cvchg_full_hook=0 \
-    cvchg_warm_hook=1 cvchg_pdo_hook=1 cvchg_timer_reset=1 cvchg_ufcs_enable=1 \
+    cvchg_warm_hook=1 cvchg_pdo_hook=1 cvchg_timer_reset=1 cvchg_peak_boost=0 cvchg_ufcs_enable=1 \
     cvchg_vooc_enable=1 cvchg_pps_enable=1 cvchg_bypass_buck=0 \
     cvchg_shell_inject=0 cvchg_shell_val=360
   do
@@ -131,6 +131,23 @@ if [ -f "$CONF" ]; then
       printf '%s' "$prop_missing"
     } >> "$CONF"
     ui_print "- 已补全纯内存一次性属性配置段（默认全关）"
+  fi
+fi
+# v3.2 → v3.3 无损补全核心分配双引擎配置键（默认关闭，保留用户已有键值）
+if [ -f "$CONF" ]; then
+  ca_missing=""
+  for kv in core_alloc=0 core_alloc_cpuset=1 core_alloc_game_yield=1; do
+    k=${kv%%=*}
+    has_key "$k" || ca_missing="${ca_missing}${kv}
+"
+  done
+  if [ -n "$ca_missing" ]; then
+    {
+      echo ""
+      echo "# --- v3.3 新增：核心分配双引擎（默认关闭，规则见 corealloc.conf）---"
+      printf '%s' "$ca_missing"
+    } >> "$CONF"
+    ui_print "- 已补全 v3.3 核心分配配置项（默认关闭）"
   fi
 fi
 # 合并新版游戏名单（只追加缺失的包名，去 CR 且确保尾部换行，不删除用户条目）

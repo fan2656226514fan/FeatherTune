@@ -59,6 +59,8 @@ const TIMER_RESET_SOC: i64 = 80;
 const TIMER_RESET_MAX: i32 = 8;
 const TIMER_RESET_PULSE_MS: u64 = 2000;
 const TIMER_RESET_VBAT_MARGIN: i64 = 50;
+const PEAK_BOOST_MAX: i32 = 3;
+const CELL_DIFF_SAFE_MV: i64 = 60;
 
 // ------------------------------------------------------------ 运行期状态 ----
 #[derive(Clone, Debug, Default)]
@@ -85,7 +87,9 @@ pub enum TimerResetPhase {
 #[derive(Clone, Debug, Default)]
 pub struct Sample {
     pub vbat_mv: i64,
+    pub vbat_diff_mv: i64,
     pub ibat_ma: i64,   // 充电为正，静默/放电为 0
+    pub ibus_ma: i64,   // USB 输入电流 mA（充电为正）
     pub dischg_ma: i64, // 净放电电流 mA（充电/静默为 0）
     pub discharging: bool,
     pub soc: i64,
@@ -193,6 +197,9 @@ pub struct CvChgState {
     pub tr_until_ms: u64,
     pub last_timer_reset_ms: u64,
     pub timer_reset_count: i32,
+    pub peak_boost_count: i32,
+    pub tr_is_peak_boost: bool,
+    pub tr_eval_is_peak_boost: bool,
     pub adapter_peak_ibat: i64,
     pub tr_peak_ready_ms: u64,
     pub tr_pre_ibat: i64,
@@ -837,7 +844,9 @@ fn fetch_sample_core(read_power: bool) -> Option<Sample> {
     };
 
     let vbat_mv = get("vbat_mv")?;
+    let vbat_min_mv = get("vbat_min_mv").unwrap_or(0);
     let ibat_raw = get("ibat_ma")?;
+    let ibus_ma = get("wired_ibus_ma").unwrap_or(0).max(0);
     let soc = get("ui_soc")?;
     let temp01 = get("batt_temp")?;
     let online_n = get("wired_online")?;
@@ -847,6 +856,11 @@ fn fetch_sample_core(read_power: bool) -> Option<Sample> {
     if vbat_mv <= 0 || !(-200..=800).contains(&temp01) || !(0..=100).contains(&soc) || (online_n != 0 && online_n != 1) {
         return None;
     }
+    let vbat_diff_mv = if vbat_min_mv > 2000 && vbat_mv >= vbat_min_mv {
+        vbat_mv - vbat_min_mv
+    } else {
+        0
+    };
     let (ibat_ma, dischg_ma, discharging) = if ibat_raw < 0 {
         (-ibat_raw, 0, false)
     } else if ibat_raw > 50 {
@@ -866,7 +880,9 @@ fn fetch_sample_core(read_power: bool) -> Option<Sample> {
 
     Some(Sample {
         vbat_mv,
+        vbat_diff_mv,
         ibat_ma,
+        ibus_ma,
         dischg_ma,
         discharging,
         soc,
@@ -1449,6 +1465,8 @@ fn release_session(mode: ReleaseMode) {
     cv.tr_peak_ready_ms = 0;
     cv.tr_pre_ibat = 0;
     cv.tr_eval_due_ms = 0;
+    cv.tr_is_peak_boost = false;
+    cv.tr_eval_is_peak_boost = false;
     cv.throttle_hits = 0;
     cv.renegotiate_until_ms = 0;
     cv.tr_phase = TimerResetPhase::Idle;
@@ -1483,6 +1501,9 @@ fn reset_plug_session() {
     cv.drop_count = 0;
     cv.drop_limit_logged = false;
     cv.timer_reset_count = 0;
+    cv.peak_boost_count = 0;
+    cv.tr_is_peak_boost = false;
+    cv.tr_eval_is_peak_boost = false;
     cv.tr_ineffective_streak = 0;
     cv.session_fast_proto = 0;
     cv.session_peak_cap_ma = 0;
@@ -1510,6 +1531,7 @@ fn has_any_active_artifact() -> bool {
         || cv.drop_count > 0
         || cv.session_fast_proto != 0
         || cv.timer_reset_count > 0
+        || cv.peak_boost_count > 0
         || cv.fallback_recover_tried > 0
         || cv.tr_phase != TimerResetPhase::Idle
         || cv.mmi_stuck_zero
@@ -1840,31 +1862,70 @@ fn update_cv_only(s: &Sample, eff: &EffThresholds) {
     }
 }
 
-fn set_initial_target(s: &Sample, eff: &EffThresholds, now: u64) {
-    let floor = st().c.cvchg_derate_floor as i64;
-    let target = st().c.cvchg_thermal_target as i64;
-    let (ceil_init, _) = thermal_step(s, eff, st().cv.cap_current, floor, target, now);
-    st().cv.ceiling = ceil_init;
+/// 计算 UFCS 接管初始目标电流（按电压/温度/双芯压差裕量分层：低电压宽裕量直接贴合 120W 30s 峰值窗口，
+/// 物理斜率由内核 oplus_ufcs_current_work +200mA/200ms 平滑约束；近恒压或双芯压差偏大则保守起步）。
+fn calc_ufcs_init_target(
+    s: &Sample,
+    eff: &EffThresholds,
+    cap: i64,
+    ceil: i64,
+    th_target: i64,
+    cv_only: bool,
+) -> i64 {
     let mut tc = if s.vbus_mv >= high_v_mv(s.chgtype) && !s.discharging && s.ibat_ma > 0 {
         s.ibat_ma
     } else {
         0
     };
-    if !st().cv.cv_only {
-        if s.chgtype == 8 {
-            if s.vbat_mv >= 4300 || s.soc >= 75 {
-                let pps_init = (s.ibat_ma + 500).clamp(1200, 2000);
-                tc = tc.max(pps_init);
+    if !cv_only {
+        if s.chgtype == 15 && cap > 0 && s.vbat_diff_mv < CELL_DIFF_SAFE_MV {
+            let margin = eff.setpoint - s.vbat_mv;
+            let init_pct = if margin >= 350 && s.soc < 70 && s.temp01 <= (th_target - 20).min(435) {
+                80
+            } else if margin >= 220 && s.soc < 75 && s.temp01 <= (th_target - 15).min(440) {
+                60
+            } else if margin >= 120 && s.soc < 80 && s.temp01 <= (th_target - 10).min(445) {
+                40
             } else {
-                tc = tc.max(1500);
-            }
+                0
+            };
+            let ufcs_init = if init_pct > 0 { (cap * init_pct / 100).max(2000) } else { 2000 };
+            tc = tc.max(ufcs_init);
         } else {
             tc = tc.max(2000);
         }
     } else if tc < 300 && s.vbat_mv < eff.setpoint {
         tc = 300;
     }
-    st().cv.target_current = tc.min(st().cv.cap_current).min(ceil_init).max(0);
+    tc.min(cap).min(ceil).max(0)
+}
+
+fn set_initial_target(s: &Sample, eff: &EffThresholds, now: u64) {
+    let floor = st().c.cvchg_derate_floor as i64;
+    let target = st().c.cvchg_thermal_target as i64;
+    let (ceil_init, _) = thermal_step(s, eff, st().cv.cap_current, floor, target, now);
+    st().cv.ceiling = ceil_init;
+    if s.chgtype == 8 {
+        let mut tc = if s.vbus_mv >= high_v_mv(s.chgtype) && !s.discharging && s.ibat_ma > 0 {
+            s.ibat_ma
+        } else {
+            0
+        };
+        if !st().cv.cv_only {
+            if s.vbat_mv >= 4300 || s.soc >= 75 {
+                let pps_init = (s.ibat_ma + 500).clamp(1200, 2000);
+                tc = tc.max(pps_init);
+            } else {
+                tc = tc.max(1500);
+            }
+        } else if tc < 300 && s.vbat_mv < eff.setpoint {
+            tc = 300;
+        }
+        st().cv.target_current = tc.min(st().cv.cap_current).min(ceil_init).max(0);
+    } else {
+        st().cv.target_current =
+            calc_ufcs_init_target(s, eff, st().cv.cap_current, ceil_init, target, st().cv.cv_only);
+    }
 }
 
 // ------------------------------------------------------------ 电压 PID 与 PPS 包络 ----
@@ -1900,8 +1961,19 @@ fn pid_step(s: &Sample, eff: &EffThresholds, dt_ms_in: u64, pps_env: i64) -> boo
     if cv.gauge_fresh && (cv.gauge_dt_ms as i64) > deriv_dt {
         deriv_dt = (cv.gauge_dt_ms as i64).min(10_000);
     }
-    let deriv = (error - cv.pid_last_error) * 10_000 / deriv_dt;
+    let raw_deriv = (error - cv.pid_last_error) * 10_000 / deriv_dt;
     cv.pid_last_error = error;
+    // 深度恒流区（UFCS 且 vbat < eff.warn 且前瞻电压 vbat+dv < eff.stop）：
+    // 屏蔽 500ms 快速爬坡期间正常 IR 压升触发的负向微分踢腿；逼近 warn 或大压升冲向 stop 时完整保留微分制动。
+    let deriv = if s.chgtype == 15
+        && s.vbat_mv < eff.warn
+        && s.vbat_mv + cv.gauge_dv_mv.max(0) < eff.stop
+        && raw_deriv < 0
+    {
+        0
+    } else {
+        raw_deriv
+    };
     let p = KP * error + KI * cv.pid_integral + KD * deriv;
 
     let mut adjust: i64 = if p > 0 { 1 } else if p < 0 { -1 } else { 0 };
@@ -1955,34 +2027,56 @@ fn pid_step(s: &Sample, eff: &EffThresholds, dt_ms_in: u64, pps_env: i64) -> boo
     if adjust != 0 {
         let mut coarse_step = RAMP_COARSE_MA;
         let mut coarse_ok = false;
-        if adjust > 0
-            && coarse_step > 0
-            && cv.gauge_seen_fresh
-            && !cv.gauge_stale
-            && cv.cap_current > 0
-            && cv.target_current < cv.cap_current * RAMP_COARSE_BELOW_PCT / 100
-        {
+        if adjust > 0 && !cv.gauge_stale && cv.cap_current > 0 {
             if s.chgtype == 8 {
-                if cv.gauge_slow_mode {
-                    if cv.gauge_fresh && s.vbat_mv < eff.warn {
-                        coarse_step = coarse_step.min(150);
+                if coarse_step > 0
+                    && cv.gauge_seen_fresh
+                    && cv.target_current < cv.cap_current * RAMP_COARSE_BELOW_PCT / 100
+                {
+                    if cv.gauge_slow_mode {
+                        if cv.gauge_fresh && s.vbat_mv < eff.warn {
+                            coarse_step = coarse_step.min(150);
+                            coarse_ok = true;
+                        }
+                    } else if s.vbat_mv < eff.setpoint - 220 && s.soc < 75 {
+                        coarse_step = coarse_step.min(300);
+                        coarse_ok = true;
+                    } else if s.vbat_mv < eff.warn {
+                        coarse_step = coarse_step.min(200);
+                        coarse_ok = true;
+                    } else if cool_recovery_raise {
+                        coarse_step = coarse_step.min(100);
                         coarse_ok = true;
                     }
-                } else if s.vbat_mv < eff.setpoint - 220 && s.soc < 75 {
-                    coarse_step = coarse_step.min(300);
-                    coarse_ok = true;
-                } else if s.vbat_mv < eff.warn {
-                    coarse_step = coarse_step.min(200);
-                    coarse_ok = true;
-                } else if cool_recovery_raise {
-                    coarse_step = coarse_step.min(100);
-                    coarse_ok = true;
                 }
-            } else if s.vbat_mv < eff.setpoint - 120 {
-                coarse_ok = true;
-            } else if cool_recovery_raise {
-                coarse_step = coarse_step.min(150);
-                coarse_ok = true;
+            } else {
+                // UFCS：移除 85% 断崖，低电压宽裕量下全程以电压分层步进快速爬满 100% cap（物理斜率由内核 +200mA/200ms 护航）；
+                // 宽裕量冷启动期允许先于首帧 gauge_seen_fresh 爬坡（gauge_stale 仍 2.5s 强熔断）；近 warn 自动退回精细 +1%/半频。
+                let ufcs_margin = eff.setpoint - s.vbat_mv;
+                let ufcs_balanced = s.vbat_diff_mv < CELL_DIFF_SAFE_MV;
+                let ufcs_cold_ok = ufcs_balanced && ufcs_margin >= 220 && s.soc < 75 && s.temp01 <= 435;
+                if cv.gauge_seen_fresh || ufcs_cold_ok {
+                    if ufcs_balanced && s.vbat_mv < eff.warn {
+                        if ufcs_margin >= 220 && s.temp01 <= 440 {
+                            coarse_step = 1000;
+                        } else if ufcs_margin >= 120 {
+                            coarse_step = 500;
+                        } else {
+                            coarse_step = 250;
+                        }
+                        coarse_ok = true;
+                    } else if !ufcs_balanced
+                        && cv.gauge_seen_fresh
+                        && s.vbat_mv < eff.warn
+                        && cv.target_current < cv.cap_current * RAMP_COARSE_BELOW_PCT / 100
+                    {
+                        coarse_step = 200;
+                        coarse_ok = true;
+                    } else if cool_recovery_raise && cv.gauge_seen_fresh {
+                        coarse_step = 150;
+                        coarse_ok = true;
+                    }
+                }
             }
         }
         let mut next = if coarse_ok {
@@ -2058,7 +2152,44 @@ fn compute_pps_envelope(s: &Sample, eff: &EffThresholds) -> i64 {
 }
 
 // ------------------------------------------------------------ 非阻塞 Timer Reset ----
+/// 计算 TIMER_RESET 重协商完成瞬间的安全重入电流，杜绝盲目写回 10900mA 导致高电量撞 4548mV HARD_RED。
+#[allow(clippy::too_many_arguments)]
+fn calc_tr_reentry_target(
+    s: &Sample,
+    eff: &EffThresholds,
+    cap: i64,
+    ceil: i64,
+    pre_ibat: i64,
+    cv_only: bool,
+    is_peak_boost: bool,
+    cur_target: i64,
+) -> i64 {
+    if cap <= 0 {
+        return 0;
+    }
+    let lim = if ceil > 0 { ceil.min(cap) } else { cap };
+    if s.chgtype != 15 || cv_only {
+        return cur_target.min(lim).max(300).min(lim);
+    }
+    let margin = eff.setpoint - s.vbat_mv;
+    let balanced = s.vbat_diff_mv < CELL_DIFF_SAFE_MV;
+    let base = pre_ibat.max(s.ibat_ma).max(1500);
+    let safe = if s.vbat_mv >= eff.stop {
+        base.min(cap * 50 / 100)
+    } else if is_peak_boost && balanced && s.soc < 60 && margin >= 140 && s.temp01 <= 420 {
+        (cap * 85 / 100).max(base)
+    } else if balanced && s.soc < 65 && margin >= 240 && s.temp01 <= 435 {
+        (cap * 80 / 100).max(base)
+    } else if balanced && s.soc < 72 && margin >= 160 {
+        (base + 1500).min(cap * 75 / 100)
+    } else {
+        (base + 800).min(cap * 60 / 100)
+    };
+    safe.min(lim).max(500).min(lim)
+}
+
 fn start_timer_reset(reason: &str, s: &Sample, now_inst: Instant, now: u64) {
+    let is_peak = reason == "peak_burst_hold";
     logmsg(&format!(
         "cvchg: TIMER_RESET #{} ({}) soc={} temp={:.1}℃ vbat={}mV ibat={}mA peak={}mA",
         st().cv.timer_reset_count + 1,
@@ -2084,18 +2215,21 @@ fn start_timer_reset(reason: &str, s: &Sample, now_inst: Instant, now: u64) {
         let _ = mmi_restore();
         release_tr_wakelock();
         restore_vooc_temp_disable();
+        st().cv.tr_is_peak_boost = false;
         st().cv.last_timer_reset_ms = now;
         thermal_reset_window(s.temp01, now);
         return;
     }
+    st().cv.tr_is_peak_boost = is_peak;
     st().cv.tr_pre_ibat = if !s.discharging { s.ibat_ma } else { 0 };
     st().cv.tr_eval_due_ms = 0;
+    st().cv.tr_eval_is_peak_boost = false;
     st().cv.tr_phase = TimerResetPhase::PulseOff;
     st().cv.tr_until_ms = now + TIMER_RESET_PULSE_MS;
     st().cv.next_due = Some(now_inst + Duration::from_millis(TIMER_RESET_PULSE_MS));
 }
 
-fn step_timer_reset(s: &Sample, now_inst: Instant, now: u64) -> bool {
+fn step_timer_reset(s: &Sample, eff: &EffThresholds, now_inst: Instant, now: u64) -> bool {
     match st().cv.tr_phase {
         TimerResetPhase::Idle => false,
         TimerResetPhase::PulseOff => {
@@ -2108,6 +2242,7 @@ fn step_timer_reset(s: &Sample, now_inst: Instant, now: u64) -> bool {
                 logmsg("cvchg: TIMER_RESET 恢复 mmi=1 失败 -> 保持唤醒并持续重试");
                 st().cv.mmi_stuck_zero = true;
                 restore_vooc_temp_disable();
+                st().cv.tr_is_peak_boost = false;
                 st().cv.tr_phase = TimerResetPhase::Idle;
                 st().cv.write_fail = true;
                 st().cv.next_due = Some(now_inst + Duration::from_millis(500));
@@ -2137,12 +2272,22 @@ fn step_timer_reset(s: &Sample, now_inst: Instant, now: u64) -> bool {
                 return true;
             }
             restore_vooc_temp_disable();
+            let is_peak = st().cv.tr_is_peak_boost;
+            st().cv.tr_is_peak_boost = false;
             st().cv.tr_phase = TimerResetPhase::Idle;
             st().cv.tr_until_ms = 0;
             st().cv.last_timer_reset_ms = now;
             st().cv.adapter_peak_ibat = 0;
             st().cv.tr_peak_ready_ms = now + 45_000;
-            st().cv.tr_eval_due_ms = if renego_ok && st().cv.tr_pre_ibat > 0 { now + 45_000 } else { 0 };
+            if is_peak && renego_ok {
+                st().cv.peak_boost_count += 1;
+                st().cv.tr_eval_is_peak_boost = true;
+                // 120W 峰值窗口约 30s，在重协商后 18s 核验是否恢复满载，避免适配器过热时反复无效重协商
+                st().cv.tr_eval_due_ms = now + 18_000;
+            } else {
+                st().cv.tr_eval_is_peak_boost = false;
+                st().cv.tr_eval_due_ms = if renego_ok && st().cv.tr_pre_ibat > 0 { now + 45_000 } else { 0 };
+            }
             st().cv.throttle_hits = 0;
             st().cv.renegotiate_until_ms = if !renego_ok && s.online && s.chgtype != 14 {
                 now + 8000
@@ -2151,8 +2296,31 @@ fn step_timer_reset(s: &Sample, now_inst: Instant, now: u64) -> bool {
             };
             thermal_reset_window(s.temp01, now);
             st().cv.pid_last_ms = now;
-            crate::chglog::note_event("TIMER_DONE");
-            logmsg(&format!("cvchg: TIMER_RESET 完成 renego={} vbus={}mV type={}", renego_ok as i32, s.vbus_mv, s.chgtype));
+            // 重协商成功且仍处接管态时立即按电压/SOC 安全重入，消除等待 rearm_active_forces 的 5s 空窗与 10900mA 盲写过冲
+            if renego_ok && st().cv.engaged && (s.chgtype == 8 || s.chgtype == 15) && st().cv.cap_current > 0 {
+                let safe_tgt = calc_tr_reentry_target(
+                    s,
+                    eff,
+                    st().cv.cap_current,
+                    st().cv.ceiling,
+                    st().cv.tr_pre_ibat,
+                    st().cv.cv_only,
+                    is_peak,
+                    st().cv.target_current,
+                );
+                st().cv.target_current = safe_tgt;
+                st().cv.pid_integral = 0;
+                st().cv.pid_last_error = eff.setpoint - s.vbat_mv;
+                st().cv.last_written_ma = -1;
+                let _ = apply_forces(eff);
+                let _ = write_current(safe_tgt, s.chgtype, true);
+                st().cv.force_check_ms = now;
+            }
+            crate::chglog::note_event(if is_peak && renego_ok { "PEAK_HOLD" } else { "TIMER_DONE" });
+            logmsg(&format!(
+                "cvchg: TIMER_RESET 完成 renego={} peak={} vbus={}mV type={} reentry={}mA",
+                renego_ok as i32, is_peak as i32, s.vbus_mv, s.chgtype, st().cv.target_current
+            ));
             false
         }
     }
@@ -2166,6 +2334,7 @@ pub fn sample_for_log() -> Option<crate::chglog::LiveTelemetry> {
         soc: s.soc,
         vbat_mv: s.vbat_mv,
         ibat_ma: s.ibat_ma,
+        ibus_ma: s.ibus_ma,
         dischg_ma: s.dischg_ma,
         temp01: s.temp01,
         vbus_mv: s.vbus_mv,
@@ -2502,7 +2671,7 @@ pub fn cvchg_tick(now_inst: Instant) {
         } else {
             sync_kernel_hooks(&s, &eff);
         }
-        if step_timer_reset(&s, now_inst, now) {
+        if step_timer_reset(&s, &eff, now_inst, now) {
             update_phase_label();
             return;
         }
@@ -2695,7 +2864,7 @@ pub fn cvchg_tick(now_inst: Instant) {
     }
 
     // 4. 非阻塞 Timer Reset 状态推进
-    if step_timer_reset(&s, now_inst, now) {
+    if step_timer_reset(&s, &eff, now_inst, now) {
         sync_kernel_hooks(&s, &eff);
         update_phase_label();
         return;
@@ -2966,11 +3135,27 @@ pub fn cvchg_tick(now_inst: Instant) {
         st().cv.adapter_peak_ibat = s.ibat_ma;
     }
 
-    // 重协商后 45s 评估稳态收益：连续 2 次无显著增益（< +600mA）自动熔断，杜绝无效循环断充
+    // 重协商后评估收益：
+    // - 120W 峰值续接（18s 窗口）：若适配器过热未能回到 >=9800mA，1 次即收束本轮峰值续接（不影响常规降档自愈）；
+    // - 常规降档自愈（45s 窗口）：连续 2 次稳态无显著增益（< +600mA）自动熔断。
     if st().cv.tr_eval_due_ms != 0 && now >= st().cv.tr_eval_due_ms {
         st().cv.tr_eval_due_ms = 0;
         let pre = st().cv.tr_pre_ibat;
-        if pre > 0 && !s.discharging && s.ibat_ma < pre + 600 {
+        if st().cv.tr_eval_is_peak_boost {
+            st().cv.tr_eval_is_peak_boost = false;
+            if s.discharging || s.ibat_ma < 9800 {
+                st().cv.peak_boost_count = PEAK_BOOST_MAX;
+                logmsg(&format!(
+                    "cvchg: 120W 峰值续接未达满载 ({}mA < 9800mA)，本轮自动收束至稳态档",
+                    s.ibat_ma
+                ));
+            } else {
+                logmsg(&format!(
+                    "cvchg: 120W 峰值续接生效 ({}mA, 第 {}/{} 轮)",
+                    s.ibat_ma, st().cv.peak_boost_count, PEAK_BOOST_MAX
+                ));
+            }
+        } else if pre > 0 && !s.discharging && s.ibat_ma < pre + 600 {
             st().cv.tr_ineffective_streak += 1;
             logmsg(&format!(
                 "cvchg: TIMER_RESET 稳态无显著增益 pre={}mA -> now={}mA (streak={}/2)",
@@ -2997,6 +3182,7 @@ pub fn cvchg_tick(now_inst: Instant) {
             th_target: th_target_now,
             soc: s.soc,
             vbat_mv: s.vbat_mv,
+            vbat_diff_mv: s.vbat_diff_mv,
             eff_setpoint: eff.setpoint,
             eff_stop: eff.stop,
             ibat_ma: s.ibat_ma,
@@ -3008,6 +3194,8 @@ pub fn cvchg_tick(now_inst: Instant) {
             thermal_drop_ms: st().cv.thermal_drop_ms,
             timer_reset_count: st().cv.timer_reset_count,
             tr_ineffective_streak: st().cv.tr_ineffective_streak,
+            peak_boost_en: st().c.cvchg_peak_boost != 0,
+            peak_boost_count: st().cv.peak_boost_count,
             screen_on: st().rt.screen,
             screen_settled: screen_settled(now_inst),
         };
@@ -3181,9 +3369,14 @@ pub fn cvchg_tick(now_inst: Instant) {
     }
 
     update_phase_label();
+    let ufcs_ramping = s.chgtype == 15
+        && !st().cv.cv_only
+        && !st().cv.freeze_raise
+        && st().cv.cap_current > 0
+        && st().cv.target_current < st().cv.ceiling.min(st().cv.cap_current);
     let delay_ms = if s.vbat_mv >= eff.stop {
         200
-    } else if s.vbat_mv >= eff.warn {
+    } else if s.vbat_mv >= eff.warn || ufcs_ramping {
         500
     } else {
         1000
@@ -3201,6 +3394,7 @@ struct TrEvalInput {
     th_target: i64,
     soc: i64,
     vbat_mv: i64,
+    vbat_diff_mv: i64,
     eff_setpoint: i64,
     eff_stop: i64,
     ibat_ma: i64,
@@ -3212,6 +3406,8 @@ struct TrEvalInput {
     thermal_drop_ms: u64,
     timer_reset_count: i32,
     tr_ineffective_streak: i32,
+    peak_boost_en: bool,
+    peak_boost_count: i32,
     screen_on: bool,
     screen_settled: bool,
 }
@@ -3254,6 +3450,27 @@ fn eval_timer_reset_need(inp: &TrEvalInput) -> Option<(&'static str, i32)> {
     if cooled_safe && inp.elapsed >= 60_000 && (cap_downgraded || curr_stuck_low) {
         let why = if cap_downgraded { "cap_collapse_recover" } else { "post_thermal_recover" };
         return Some((why, 5));
+    }
+
+    // 可选「120W 峰值短时维持」（默认关闭，显式开启且严格 13 道安全门禁全通过才生效）：
+    // 仅限 120W 级 UFCS、熄屏静默 >=15s、电池 <=41.5℃ 且低于目标温 >=3℃、SOC <60%、电压 <setpoint-140mV (<4.39V)、
+    // 双芯压差 <60mV、未曾温控降流、每轮插线限 3 次；用于续接 120W 适配器 30s 峰值窗口，过热单次熔断。
+    if inp.peak_boost_en
+        && !inp.screen_on
+        && inp.cap_current >= 10_000
+        && inp.target_current >= 10_500
+        && inp.ceiling >= 10_500
+        && inp.thermal_drop_ms == 0
+        && inp.temp01 <= (inp.th_target - 30).min(415)
+        && inp.soc < 60
+        && inp.vbat_mv < inp.eff_setpoint - 140
+        && inp.vbat_diff_mv < CELL_DIFF_SAFE_MV
+        && inp.peak_boost_count < PEAK_BOOST_MAX
+        && inp.elapsed >= 45_000
+        && inp.ibat_ma >= 4000
+        && inp.ibat_ma <= 9300
+    {
+        return Some(("peak_burst_hold", 5));
     }
 
     // 高功率段适配器真实严重降档（绝不把 8800~9170mA / 80%+ 正常稳态误判为降档）
@@ -3304,12 +3521,17 @@ pub fn status_lines() -> String {
     };
     let kmod = kmod_available();
     let nodes_ok = if cv.nodes_checked { cv.nodes_ok as i32 } else { -1 };
+    let peak_active = cv.engaged
+        && !cv.last_sample.discharging
+        && cv.cap_current >= 10_000
+        && cv.last_sample.ibat_ma >= cv.cap_current * 92 / 100;
     format!(
-        "cfg_cvchg_enable={}\ncfg_cvchg_thermal_target={}\ncfg_cvchg_kmod_enable={}\ncfg_cvchg_timer_reset={}\ncfg_cvchg_shell_inject={}\ncvchg_phase={}\ncvchg_engaged={}\ncvchg_proto={}\ncvchg_target_ma={}\ncvchg_ceiling_ma={}\ncvchg_cap_ma={}\ncvchg_setpoint_mv={}\ncvchg_failsafe_mv={}\ncvchg_tv_derate_mv={}\ncvchg_th_pred={}\ncvchg_kmod={}\ncvchg_nodes_ok={}\ncvchg_kmod_err={}\ncvchg_hooks={}{}{}{}\ncvchg_shell_on={}\ncvchg_tr_count={}\ncvchg_plc={}\ncvchg_drops={}\n",
+        "cfg_cvchg_enable={}\ncfg_cvchg_thermal_target={}\ncfg_cvchg_kmod_enable={}\ncfg_cvchg_timer_reset={}\ncfg_cvchg_peak_boost={}\ncfg_cvchg_shell_inject={}\ncvchg_phase={}\ncvchg_engaged={}\ncvchg_proto={}\ncvchg_target_ma={}\ncvchg_ceiling_ma={}\ncvchg_cap_ma={}\ncvchg_setpoint_mv={}\ncvchg_failsafe_mv={}\ncvchg_tv_derate_mv={}\ncvchg_vbat_diff_mv={}\ncvchg_th_pred={}\ncvchg_kmod={}\ncvchg_nodes_ok={}\ncvchg_kmod_err={}\ncvchg_hooks={}{}{}{}\ncvchg_shell_on={}\ncvchg_tr_count={}\ncvchg_peak_boost_cnt={}\ncvchg_peak_active={}\ncvchg_plc={}\ncvchg_drops={}\n",
         c.cvchg_enable,
         c.cvchg_thermal_target,
         c.cvchg_kmod_enable,
         c.cvchg_timer_reset,
+        c.cvchg_peak_boost,
         c.cvchg_shell_inject,
         phase,
         cv.engaged as i32,
@@ -3320,6 +3542,7 @@ pub fn status_lines() -> String {
         if cv.last_eff.setpoint > 0 { cv.last_eff.setpoint } else { cv.dt.auto_setpoint },
         if cv.last_eff.failsafe > 0 { cv.last_eff.failsafe } else { cv.dt.hw_failsafe_cap },
         cv.tv_derate_mv,
+        cv.last_sample.vbat_diff_mv,
         cv.th_pred,
         kmod as i32,
         nodes_ok,
@@ -3330,6 +3553,8 @@ pub fn status_lines() -> String {
         cv.pdo_hook_on as i32,
         cv.shell_inject_on as i32,
         cv.timer_reset_count,
+        cv.peak_boost_count,
+        peak_active as i32,
         if cv.plc_hold { "1" } else { "0" },
         cv.drop_count,
     )
@@ -3345,7 +3570,7 @@ pub fn doctor_lines() -> String {
     let (plc_on, plc_code) = plc_bypass_active();
     let mut o = String::new();
     o.push_str(&format!(
-        "cvchg enable={} nodes_ok={} kmod_en={} kmod_loaded={} ko_exists={} phase={} tv_derate={}mV tr_cnt={} shell={}\n",
+        "cvchg enable={} nodes_ok={} kmod_en={} kmod_loaded={} ko_exists={} phase={} tv_derate={}mV tr_cnt={} peak_boost={}(cnt={}) shell={}\n",
         st().c.cvchg_enable,
         ok as i32,
         st().c.cvchg_kmod_enable,
@@ -3354,6 +3579,8 @@ pub fn doctor_lines() -> String {
         if st().cv.phase.is_empty() { "idle" } else { st().cv.phase.as_str() },
         st().cv.tv_derate_mv,
         st().cv.timer_reset_count,
+        st().c.cvchg_peak_boost,
+        st().cv.peak_boost_count,
         st().cv.shell_inject_on as i32
     ));
     if !st().cv.kmod_last_err.is_empty() {
@@ -3394,6 +3621,7 @@ mod tests {
             th_target: 480,
             soc: 30,
             vbat_mv: 4240,
+            vbat_diff_mv: 2,
             eff_setpoint: 4530,
             eff_stop: 4500,
             ibat_ma: 8812,
@@ -3405,6 +3633,8 @@ mod tests {
             thermal_drop_ms: 0,
             timer_reset_count: 0,
             tr_ineffective_streak: 0,
+            peak_boost_en: false,
+            peak_boost_count: 0,
             screen_on: false,
             screen_settled: true,
         }
@@ -3477,5 +3707,148 @@ mod tests {
         // 若此时电芯已达 4.50V，则尊重电芯电压不再强行重协商
         inp.vbat_mv = 4505;
         assert_eq!(eval_timer_reset_need(&inp), None);
+    }
+
+    #[test]
+    fn ufcs_fast_start_respects_voltage_temp_and_cell_balance() {
+        let eff = EffThresholds {
+            setpoint: 4530,
+            warn: 4470,
+            stop: 4500,
+            volt_max: 4535,
+            hard_red: 4540,
+            failsafe: 4550,
+            instant_fs: 4575,
+            fv_target: 4535,
+            ladder_mv: 4545,
+        };
+        let mut s = Sample {
+            vbat_mv: 3950,
+            vbat_diff_mv: 2,
+            ibat_ma: 2800,
+            ibus_ma: 2800,
+            dischg_ma: 0,
+            discharging: false,
+            soc: 25,
+            temp01: 330,
+            online: true,
+            chgtype: 15,
+            vbus_mv: 9000,
+            adapter_power_mw: 120_000,
+            cpa_power_mw: 120_000,
+        };
+        // 低电压宽裕量（margin=580 >= 350）直接 80% 起步贴合 120W 30s 窗口
+        assert_eq!(calc_ufcs_init_target(&s, &eff, 10900, 10900, 480, false), 8720);
+
+        // 温度略高（44.0℃ > 43.5℃）自动降档至 60%
+        s.temp01 = 440;
+        assert_eq!(calc_ufcs_init_target(&s, &eff, 10900, 10900, 480, false), 6540);
+
+        // 中电压裕量（margin=280 >= 220）60% 起步；较小裕量（margin=150 >= 120）40% 起步
+        s.temp01 = 360;
+        s.vbat_mv = 4250;
+        assert_eq!(calc_ufcs_init_target(&s, &eff, 10900, 10900, 480, false), 6540);
+        s.vbat_mv = 4380;
+        assert_eq!(calc_ufcs_init_target(&s, &eff, 10900, 10900, 480, false), 4360);
+
+        // 逼近恒压（margin=80 < 120）保守按实测电流起步
+        s.vbat_mv = 4450;
+        assert_eq!(calc_ufcs_init_target(&s, &eff, 10900, 10900, 480, false), 2800);
+
+        // 双芯压差 >=60mV 强制回退保守起步，绝不激进冲流
+        s.vbat_mv = 3950;
+        s.vbat_diff_mv = 65;
+        assert_eq!(calc_ufcs_init_target(&s, &eff, 10900, 10900, 480, false), 2800);
+    }
+
+    #[test]
+    fn tr_reentry_prevents_high_soc_hard_red_overshoot_and_supports_low_soc_peak() {
+        let eff = EffThresholds {
+            setpoint: 4530,
+            warn: 4470,
+            stop: 4500,
+            volt_max: 4535,
+            hard_red: 4540,
+            failsafe: 4550,
+            instant_fs: 4575,
+            fv_target: 4535,
+            ladder_mv: 4545,
+        };
+        // 复现 12-18/19/20 真机日志：72% SOC、vbat=4380mV、重协商前 ibat=5600mA，绝不再盲目写回 10900mA！
+        let hi_soc = Sample {
+            vbat_mv: 4380,
+            vbat_diff_mv: 2,
+            ibat_ma: 2200,
+            soc: 72,
+            temp01: 390,
+            online: true,
+            chgtype: 15,
+            vbus_mv: 9200,
+            ..Default::default()
+        };
+        assert_eq!(
+            calc_tr_reentry_target(&hi_soc, &eff, 10900, 10900, 5600, false, false, 10900),
+            6400
+        );
+
+        // 电芯已到 eff.stop (4500mV) 时进一步封顶在 50% cap (5450mA)
+        let near_stop = Sample { vbat_mv: 4505, ..hi_soc.clone() };
+        assert_eq!(
+            calc_tr_reentry_target(&near_stop, &eff, 10900, 10900, 6200, false, false, 10900),
+            5450
+        );
+
+        // 低 SOC + 低温 + 宽电压裕量 120W 峰值续接：85% cap (9265mA) 极速接回峰值窗口
+        let lo_peak = Sample {
+            vbat_mv: 4180,
+            vbat_diff_mv: 2,
+            ibat_ma: 2500,
+            soc: 35,
+            temp01: 380,
+            online: true,
+            chgtype: 15,
+            vbus_mv: 9200,
+            ..Default::default()
+        };
+        assert_eq!(
+            calc_tr_reentry_target(&lo_peak, &eff, 10900, 10900, 8800, false, true, 10900),
+            9265
+        );
+    }
+
+    #[test]
+    fn peak_burst_hold_enforces_all_safety_gates() {
+        let mut ok = base_tr_input();
+        ok.peak_boost_en = true;
+        ok.elapsed = 50_000;
+        ok.temp01 = 410;
+        ok.th_target = 460;
+        ok.soc = 40;
+        ok.vbat_mv = 4320;
+        ok.vbat_diff_mv = 10;
+        ok.ibat_ma = 8900;
+        ok.target_current = 10900;
+        ok.ceiling = 10900;
+        ok.cap_current = 10900;
+        ok.screen_on = false;
+        ok.screen_settled = true;
+        assert_eq!(eval_timer_reset_need(&ok), Some(("peak_burst_hold", 5)));
+
+        // 逐一验证全部刚性门禁：任一项越界均立刻拒绝
+        assert_eq!(eval_timer_reset_need(&TrEvalInput { peak_boost_en: false, ..ok }), None);
+        assert_eq!(eval_timer_reset_need(&TrEvalInput { screen_on: true, ..ok }), None);
+        assert_eq!(eval_timer_reset_need(&TrEvalInput { screen_settled: false, ..ok }), None);
+        assert_eq!(eval_timer_reset_need(&TrEvalInput { cap_current: 9100, target_current: 9100, ceiling: 9100, ..ok }), None);
+        assert_eq!(eval_timer_reset_need(&TrEvalInput { ceiling: 9500, ..ok }), None);
+        assert_eq!(eval_timer_reset_need(&TrEvalInput { thermal_drop_ms: 100_000, ..ok }), None);
+        assert_eq!(eval_timer_reset_need(&TrEvalInput { temp01: 416, ..ok }), None);
+        assert_eq!(eval_timer_reset_need(&TrEvalInput { th_target: 430, temp01: 405, ..ok }), None);
+        assert_eq!(eval_timer_reset_need(&TrEvalInput { soc: 60, ..ok }), None);
+        assert_eq!(eval_timer_reset_need(&TrEvalInput { vbat_mv: 4390, ..ok }), None);
+        assert_eq!(eval_timer_reset_need(&TrEvalInput { vbat_diff_mv: 60, ..ok }), None);
+        assert_eq!(eval_timer_reset_need(&TrEvalInput { peak_boost_count: PEAK_BOOST_MAX, ..ok }), None);
+        assert_eq!(eval_timer_reset_need(&TrEvalInput { elapsed: 44_000, ..ok }), None);
+        assert_eq!(eval_timer_reset_need(&TrEvalInput { ibat_ma: 9500, ..ok }), None);
+        assert_eq!(eval_timer_reset_need(&TrEvalInput { ibat_ma: 3900, ..ok }), None);
     }
 }

@@ -22,6 +22,8 @@ extern "C" {
     pub fn kill(pid: CInt, sig: CInt) -> CInt;
     pub fn getpid() -> CInt;
     pub fn sched_setaffinity(pid: CInt, len: usize, mask: *const u8) -> CInt;
+    pub fn sched_getaffinity(pid: CInt, len: usize, mask: *mut u8) -> CInt;
+    pub fn sysconf(name: CInt) -> isize;
     pub fn fork() -> CInt;
     pub fn setsid() -> CInt;
     pub fn setpgid(pid: CInt, pgid: CInt) -> CInt;
@@ -323,6 +325,21 @@ pub fn pid_alive(pid: i64) -> bool {
     }
 }
 
+/// 读线程亲和：返回低 64 核位掩码
+pub fn get_affinity(tid: i64) -> Option<u64> {
+    let mut set = [0u8; 128];
+    if unsafe { sched_getaffinity(tid as CInt, set.len(), set.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let mut mask = 0u64;
+    for i in 0..64u32 {
+        if set[(i / 8) as usize] & (1 << (i % 8)) != 0 {
+            mask |= 1u64 << i;
+        }
+    }
+    Some(mask)
+}
+
 /// 设线程亲和：掩码按位 0..63
 pub fn set_affinity(tid: i64, mask: u64) -> bool {
     if mask == 0 {
@@ -335,6 +352,32 @@ pub fn set_affinity(tid: i64, mask: u64) -> bool {
         }
     }
     unsafe { sched_setaffinity(tid as CInt, set.len(), set.as_ptr()) == 0 }
+}
+
+/// 位掩码 → 紧凑 Linux CPU 范围字符串（如 0x3f -> "0-5"，0xc3 -> "0-1,6-7"）
+pub fn mask_to_cpulist(mask: u64) -> String {
+    let mut out = String::new();
+    let mut i = 0u32;
+    while i < 64 {
+        if mask & (1u64 << i) == 0 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i + 1 < 64 && mask & (1u64 << (i + 1)) != 0 {
+            i += 1;
+        }
+        if !out.is_empty() {
+            out.push(',');
+        }
+        if start == i {
+            out.push_str(&start.to_string());
+        } else {
+            out.push_str(&format!("{}-{}", start, i));
+        }
+        i += 1;
+    }
+    out
 }
 
 /// 统一读取内核本次启动唯一 ID（优先兼容 FEATHER_PROC_ROOT 测试路径）

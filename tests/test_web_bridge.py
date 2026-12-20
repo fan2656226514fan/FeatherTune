@@ -151,6 +151,9 @@ class WebBridgeTests(unittest.TestCase):
                  '/app?op=set&p=com.test.denied&m=daily', '/app?op=del&p=com.test.denied',
                  '/apps', '/labels', '/icon?p=com.test.denied',
                  '/icon?p=com.test.denied&r=force', '/charge?probe=1', '/doctor', '/adpf',
+                 '/corealloc', '/corealloc/rules', '/corealloc/app?p=com.test.denied',
+                 '/corealloc/set?p=com.test.denied&s=perf', '/corealloc/add?r=com.test.denied%3Dperf',
+                 '/corealloc/del?r=com.test.denied%3Dperf',
                  '/status', '/log', '/rules', '/games')
         for path in paths:
             for headers in ({}, {'X-Feather-Token': '0' * 64}):
@@ -600,9 +603,36 @@ function make(hash = '', store = new Map()) {
   assert.equal(h.nodes.get('#sPrime').value, '63');
   assert.equal(h.nodes.get('#sFloor').value, '22');
   assert.equal(h.nodes.get('#sThreads').checked, false);
-  // 未修改直接点保存绝不发出冗余 app set 覆盖
+  // 未修改直接点保存绝不发出冗余 app set 或 corealloc set 覆盖
   await h.nodes.get('#sheetClose').listeners.click();
-  assert(!execLog.some(c => c.includes("'app'")));
+  assert(!execLog.some(c => c.includes("'set'") || c.includes("'del'")));
+
+  // 回归 10：v3.2.1 120W 峰值短时维持开关、端口输入功率与双芯压差 UI 渲染
+  g.run("state={profile:'daily',runner:'running',cfg_enable:'1',plugged:'1',charging:'1',chg_net_dischg:'0',chg_proto:'UFCS',chg_w:'934',chg_in_w:'1046',chg_mv:'4285',chg_ma:'10900',battery:'32',cfg_cvchg_enable:'1',cfg_cvchg_timer_reset:'1',cfg_cvchg_peak_boost:'1',cvchg_phase:'engaged',cvchg_engaged:'1',cvchg_proto:'UFCS',cvchg_target_ma:'10900',cvchg_ceiling_ma:'10900',cvchg_setpoint_mv:'4530',cvchg_peak_boost_cnt:'1',cvchg_peak_active:'1',cvchg_vbat_diff_mv:'22'}; render();");
+  assert(g.nodes.get('#chgModeHint').textContent.includes('120W 满载冲刺'));
+  assert(g.nodes.get('#chgModeHint').textContent.includes('端口输入 104.6W'));
+  assert(g.nodes.get('#cvPeakSub').textContent.includes('1/3 次'));
+  assert(g.nodes.get('#cvSub').textContent.includes('芯差 22mV'));
+  assert.equal(g.run("NOTE_EVENT_MAP.PEAK_HOLD"), '120W 峰值续接');
+  g.run("state.cfg_cvchg_timer_reset='0'; render();");
+  assert(g.nodes.get('#cvPeakSub').textContent.includes('UFCS 掉档自动重协商'));
+
+  // 回归 11：v3.3.0 核心分配双引擎路由、实时状态、规则增删 XSS 防护与单应用弹层核心池同步
+  assert.equal(g.run("httpMap('corealloc')"), '/corealloc');
+  assert.equal(g.run("httpMap('corealloc rules')"), '/corealloc/rules');
+  assert.equal(g.run("httpMap('corealloc app com.tencent.mm')"), '/corealloc/app?p=com.tencent.mm');
+  assert.equal(g.run("httpMap('corealloc set com.tencent.mm perf')"), '/corealloc/set?p=com.tencent.mm&s=perf');
+  assert.equal(g.run("httpMap('corealloc add com.tencent.mm{RenderThread}=prime')"), '/corealloc/add?r=com.tencent.mm%7BRenderThread%7D%3Dprime');
+  assert.equal(g.run("httpMap('corealloc del com.tencent.mm=perf')"), '/corealloc/del?r=com.tencent.mm%3Dperf');
+  g.run("state.cfg_core_alloc='1'; state.core_alloc_mode='yield_hmbird'; state.core_alloc_rules='3'; render();");
+  assert(g.nodes.get('#caSub').textContent.includes('自动让渡一加风驰'));
+  g.run("state.core_alloc_mode='auto'; state.core_alloc_pkg='com.tencent.mm'; state.core_alloc_leased='7'; state.core_alloc_backend='cpuset+affinity'; render();");
+  assert(g.nodes.get('#caSub').textContent.includes('Auto 负载分配'));
+  assert(g.nodes.get('#caSub').textContent.includes('租约 7 线程'));
+  g.run("renderCoreAllocRules('com.evil{<script>alert(1)</script>}=prime1\\ncom.tencent.mm=auto');");
+  assert.equal(g.nodes.get('#caRulesList').children.length, 2);
+  assert.equal(g.nodes.get('#caRulesList').children[0].children[0].textContent, 'com.evil{<script>alert(1)</script>}');
+  assert.equal(g.nodes.get('#caRulesList').children[1].children[1].className, 'tag t-auto');
 
   console.log('PASS WebUI fragment/session token, authenticated fetch, no false success, string callbacks, errors/timeouts/cleanup, shell quoting, KSU io/bootstrap fast-path, ColorOS 17 restore guard, chglog curve and DOM XSS safety');
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -92,6 +92,7 @@ fn replay_entries(entries: &[JournalEntry], tag: &str) -> Vec<JournalEntry> {
 /// 启动 / 卸载时调用：把上次遗留的修改全部还原，仅在全部成功时清空日志；失败项写回磁盘待下次重试。
 pub fn replay_leftover() -> usize {
     let adpf_n = crate::adpf::replay_leftover_journal();
+    let ca_n = crate::corealloc::replay_leftover_journal();
     // 守护进程启动时已由 adopt_boot_journal() 接管同次开机的 post-fs-data 内存属性，
     // 仅在离线回放（journal-restore / 卸载 / 停用恢复）时回放 .prop.journal
     let prop_n = if !st().daemon {
@@ -102,14 +103,14 @@ pub fn replay_leftover() -> usize {
     let p = st().p.journal.clone();
     let text = match std::fs::read_to_string(&p) {
         Ok(t) => t,
-        Err(_) => return adpf_n + prop_n,
+        Err(_) => return adpf_n + ca_n + prop_n,
     };
     let cur_boot = boot_id();
     let header_boot = text.lines().next().and_then(|l| l.split("boot=").nth(1)).unwrap_or("").trim().to_string();
     if cur_boot.is_empty() || header_boot != cur_boot {
         let _ = std::fs::remove_file(&p);
         logmsg("journal: 丢弃上一次开机遗留的还原日志（重启后节点已是默认值）");
-        return adpf_n + prop_n;
+        return adpf_n + ca_n + prop_n;
     }
     let entries = parse(&text);
     let n = entries.len();
@@ -127,7 +128,7 @@ pub fn replay_leftover() -> usize {
     if n > 0 {
         logmsg(&format!("journal: 回放上次遗留的 {} 项修改（成功 {} / 失败 {}）", n, n - failed, failed));
     }
-    (n - failed) + adpf_n + prop_n
+    (n - failed) + adpf_n + ca_n + prop_n
 }
 
 pub fn has(path: &str) -> bool {

@@ -17,6 +17,7 @@ mod cfg;
 mod charge;
 mod chglog;
 mod cmd;
+mod corealloc;
 mod cvchg;
 mod events;
 mod fg;
@@ -79,6 +80,7 @@ fn init_common() {
     hmbird::detect();
     cfg::games_load();
     cfg::rules_load();
+    corealloc::load_rules();
     cfg::apps_load();
     cfg::labels_load();
 }
@@ -101,9 +103,10 @@ fn reload_cfg() -> bool {
     let c = cfg::cfg_load();
     let g = cfg::games_load();
     let r = cfg::rules_load();
+    let ca = corealloc::load_rules();
     let a = cfg::apps_load();
     cfg::labels_load();
-    c || g || r || a
+    c || g || r || ca || a
 }
 
 // ----------------------------------------------------------------- daemon ----
@@ -193,6 +196,7 @@ fn run_daemon() -> i32 {
     let mut hyst_due = policy::evaluate(start_now, true);
     props::sync(false);
     adpf::tick(start_now);
+    corealloc::tick(start_now);
     cvchg::cvchg_tick(start_now);
     let mut last_plugged = charge::read_power_state().plugged;
     cmd::state_write(true);
@@ -206,7 +210,7 @@ fn run_daemon() -> i32 {
         let timer_due = policy::timers(now);
         // ---- 计算本轮最多睡多久 ----
         let mut wake = next_tick;
-        for d in [hyst_due, fg_due, timer_due, adpf::next_wake(now), cvchg::next_wake(now), input::next_unmute(now), st().rt.screen_recheck.iter().min().copied()].into_iter().flatten() {
+        for d in [hyst_due, fg_due, timer_due, adpf::next_wake(now), corealloc::next_wake(now), cvchg::next_wake(now), input::next_unmute(now), st().rt.screen_recheck.iter().min().copied()].into_iter().flatten() {
             wake = wake.min(d);
         }
         let dur = wake.saturating_duration_since(now);
@@ -347,6 +351,9 @@ fn run_daemon() -> i32 {
         if adpf::next_wake(now).map(|t| now >= t).unwrap_or(false) {
             adpf::tick(now);
         }
+        if corealloc::next_wake(now).map(|t| now >= t).unwrap_or(false) {
+            corealloc::tick(now);
+        }
         if cvchg::next_wake(now).map(|t| now >= t).unwrap_or(false) {
             cvchg::cvchg_tick(now);
         }
@@ -397,6 +404,9 @@ fn run_daemon() -> i32 {
 fn housekeeping(tick: u64, now: Instant) -> bool {
     if adpf::next_wake(now).map(|t| now >= t).unwrap_or(true) {
         adpf::tick(now);
+    }
+    if corealloc::next_wake(now).map(|t| now >= t).unwrap_or(true) {
+        corealloc::tick(now);
     }
     if cvchg::next_wake(now).map(|t| now >= t).unwrap_or(true) {
         cvchg::cvchg_tick(now);
@@ -530,7 +540,7 @@ fn do_stop() {
 fn do_reset() -> i32 {
     let moddir = st().p.moddir.clone();
     let mut ok_all = true;
-    for f in ["config.ini", "games.conf", "rules.conf", "apps.conf"] {
+    for f in ["config.ini", "games.conf", "rules.conf", "corealloc.conf", "apps.conf"] {
         if let Ok(b) = fs::read(format!("{}/etc/{}", moddir, f)) {
             if !write_atomic(&format!("{}/{}", st().p.data, f), &b, true) {
                 ok_all = false;
@@ -667,7 +677,7 @@ fn do_pid_is(args: &[String]) -> i32 {
 fn cli_main() -> i32 {
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() < 2 {
-        println!("usage: feather <run|start|stop|restart|status|doctor|adpf|mode|set|apply|restore|restore-sched|journal-restore|reset|pkg|apps|app|log|charge|chglog|power|boost|masks|journal|version>");
+        println!("usage: feather <run|start|stop|restart|status|doctor|adpf|corealloc|mode|set|apply|restore|restore-sched|journal-restore|reset|pkg|apps|app|log|charge|chglog|power|boost|masks|journal|version>");
         return 2;
     }
     match argv[1].as_str() {

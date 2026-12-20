@@ -205,6 +205,7 @@ pub struct PowerState {
     pub vbat_mv: i64,
     pub ibat_ma: i64,
     pub chg_w10: i64,
+    pub in_w10: i64,
     pub dischg_w10: i64,
     pub vbus_mv: i64,
     pub chgtype: i64,
@@ -277,6 +278,7 @@ pub fn read_power_state() -> PowerState {
             vbat_mv: base_vbat,
             ibat_ma: 0,
             chg_w10: 0,
+            in_w10: 0,
             dischg_w10: 0,
             vbus_mv: 0,
             chgtype: 0,
@@ -300,7 +302,7 @@ pub fn read_power_state() -> PowerState {
     };
     let sup_type = normalize_supply_type(&supply_type_name());
 
-    let (vbat_mv, soc, temp01, vbus_mv, chgtype, ibat_ma, dischg_ma, net_dischg) = if let Some(t) = oplus_fresh {
+    let (vbat_mv, soc, temp01, vbus_mv, ibus_ma, chgtype, ibat_ma, dischg_ma, net_dischg) = if let Some(t) = oplus_fresh {
         let net_d = t.discharging || (status_discharging && t.ibat_ma == 0);
         let d_ma = if net_d {
             if t.dischg_ma > 0 { t.dischg_ma } else { current_ma(raw_i).max(0) }
@@ -312,11 +314,17 @@ pub fn read_power_state() -> PowerState {
         } else {
             t.ibat_ma
         };
+        let in_ma = if t.ibus_ma > 0 {
+            t.ibus_ma
+        } else {
+            current_ma(rdnum(&ps("usb/current_now"))).max(0)
+        };
         (
             if t.vbat_mv > 0 { t.vbat_mv } else { base_vbat },
             t.soc,
             t.temp01,
             if t.vbus_mv > 0 { t.vbus_mv } else { sys_vbus },
+            in_ma,
             t.chgtype,
             c_ma,
             d_ma,
@@ -338,7 +346,8 @@ pub fn read_power_state() -> PowerState {
         } else {
             (0, 0, false)
         };
-        (base_vbat, base_soc, base_temp01, sys_vbus, 0, c_ma, d_ma, net_d)
+        let in_ma = current_ma(rdnum(&ps("usb/current_now"))).max(0);
+        (base_vbat, base_soc, base_temp01, sys_vbus, in_ma, 0, c_ma, d_ma, net_d)
     };
 
     let charging = status_charging || st().cv.engaged || (!net_dischg && ibat_ma >= 50 && status != "Full" && status != "Not charging");
@@ -346,6 +355,17 @@ pub fn read_power_state() -> PowerState {
         vbat_mv * cells * ibat_ma / 100000
     } else {
         0
+    };
+    let raw_in_w10 = if vbus_mv > 0 && ibus_ma > 0 {
+        vbus_mv * ibus_ma / 100000
+    } else {
+        0
+    };
+    // 能量守恒校验：1:1 直充期若 wired_ibus_ma 仅计量 buck 支路（小于电池实充功率），置 0 避免展示失真端口功率
+    let in_w10 = if charging && !net_dischg && raw_in_w10 < chg_w10 {
+        0
+    } else {
+        raw_in_w10
     };
     let dischg_w10 = if net_dischg && vbat_mv > 0 {
         vbat_mv * cells * dischg_ma / 100000
@@ -372,6 +392,7 @@ pub fn read_power_state() -> PowerState {
         vbat_mv,
         ibat_ma,
         chg_w10,
+        in_w10,
         dischg_w10,
         vbus_mv,
         chgtype,

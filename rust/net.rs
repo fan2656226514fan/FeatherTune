@@ -677,6 +677,24 @@ fn http_handle_bg(stream: TcpStream, ctx: &ServerCtx) {
             None => "apprule".into(),
         },
         "/adpf" => "adpf".into(),
+        "/corealloc" => "corealloc status".into(),
+        "/corealloc/rules" => "corealloc rules".into(),
+        "/corealloc/app" => match q(query, "p") {
+            Some(p) if pkg_ok(&p) => format!("corealloc app {}", p),
+            _ => return text(&mut s, "400 Bad Request", "err=bad_pkg\n"),
+        },
+        "/corealloc/set" => match (q(query, "p"), q(query, "s")) {
+            (Some(p), Some(spec)) if pkg_ok(&p) => format!("corealloc set {} {}", p, spec),
+            _ => return text(&mut s, "400 Bad Request", "err=bad_query\n"),
+        },
+        "/corealloc/add" => match q(query, "r") {
+            Some(r) => format!("corealloc add {}", r),
+            None => return text(&mut s, "400 Bad Request", "err=bad_query\n"),
+        },
+        "/corealloc/del" => match q(query, "r") {
+            Some(r) => format!("corealloc del {}", r),
+            None => return text(&mut s, "400 Bad Request", "err=bad_query\n"),
+        },
         "/charge" => "charge".into(),
         "/chglog" => "chglog list".into(),
         "/chglog/read" => format!("chglog read {}", q(query, "f").unwrap_or_else(|| "latest".into())),

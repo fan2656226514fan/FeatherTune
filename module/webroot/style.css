@@ -1425,6 +1425,50 @@
     color: var(--accent);
   }
   .tag.t-game { background: var(--orange-soft); color: var(--orange); }
+  .tag.t-auto { background: var(--green-soft); color: var(--green); }
+
+  .ca-editor { display: flex; flex-direction: column; gap: 10px; }
+  .ca-inputs { display: flex; flex-direction: column; gap: 8px; }
+  .ca-target-row { display: flex; align-items: center; gap: 8px; }
+  .ca-input {
+    width: 100%;
+    min-width: 0;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--surface-tint);
+    color: var(--text);
+    padding: 8px 11px;
+    font-size: 12.5px;
+    outline: none;
+  }
+  .ca-input:focus { border-color: var(--accent); background: var(--surface); }
+  .ca-del-btn {
+    flex: none;
+    border: 0;
+    border-radius: var(--r-pill);
+    padding: 3px 9px;
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--red-soft);
+    color: var(--red);
+    cursor: pointer;
+  }
+  .ca-del-btn:active { transform: scale(0.94); }
+
+  .sheet-core-block {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .sheet-core-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
 
   .tip-banner {
     padding: 13px 15px;

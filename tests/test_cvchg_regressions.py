@@ -863,6 +863,74 @@ class CvChgTests(unittest.TestCase):
         rd = self.cli("chglog", "read", "latest")
         self.assertIn("FAILSAFE", rd)
 
+    def test_21_ufcs_120w_fast_ramp_and_input_power_and_cell_balance_guard(self):
+        """120W UFCS wide-margin start jumps to 80% cap and hits 10900mA in <3s, reports honest USB input power, and falls back to conservative ramp on >=60mV cell imbalance."""
+        ob = self.fake.sys / "class/oplus_chg/battery"
+        oc = self.fake.sys / "class/oplus_chg/common"
+        write_text(oc / "adapter_power", "120000\n")
+        write_text(oc / "cpa_power", "120000\n")
+        write_text(
+            ob / "battery_log_head",
+            "vbat_mv,vbat_min_mv,ibat_ma,ui_soc,batt_soc,batt_temp,shell_temp,wired_online,charge_type,wired_vbus_mv,wired_ibus_ma\n",
+        )
+        def set_120w(vbat, vbat_min, ibat, ibus, soc=22, temp=330, vbus=9600):
+            write_text(
+                ob / "battery_log_content",
+                f"{vbat},{vbat_min},{ibat},{soc},{soc},{temp},{temp},1,15,{vbus},{ibus}\n",
+            )
+            write_text(self.fake.sys / "class/power_supply/battery/capacity", f"{soc}\n")
+            write_text(self.fake.sys / "class/power_supply/battery/temp", f"{temp}\n")
+            write_text(self.fake.sys / "class/power_supply/usb/online", "1\n")
+
+        set_120w(3980, 3978, -3200, 3400)
+        self.start_daemon()
+        self.cli("set", "cvchg_enable", "1")
+        st0 = self.kv("status")
+        self.assertEqual(st0["cvchg_engaged"], "1")
+        self.assertEqual(st0["cvchg_cap_ma"], "10900")
+        self.assertGreaterEqual(int(st0["cvchg_target_ma"]), 8700, f"expected 80% fast start: {st0}")
+        self.assertEqual(st0["cvchg_vbat_diff_mv"], "2")
+
+        # Advance 2.2s with fresh gauge ticks -> must climb smoothly past 85% cliff all the way to 10900mA!
+        for step in range(4):
+            set_120w(4020 + step * 35, 4018 + step * 35, -(8500 + step * 800), 8700 + step * 800)
+            time.sleep(0.55)
+        st1 = self.kv("status")
+        self.assertEqual(st1["cvchg_target_ma"], "10900", f"must hit full 10900mA within 3s: {st1}")
+        self.assertEqual(self.vot_val("UFCS_CURR"), "10900")
+        self.assertEqual(st1["cvchg_peak_active"], "1")
+        self.assertGreater(int(st1["chg_in_w"]), int(st1["chg_w"]), f"USB input power must exceed pack power: {st1}")
+
+        # Energy-conservation guard: if wired_ibus_ma only reports buck branch (200mA) during 10.9A direct charge, chg_in_w MUST be 0 (not bogus 1.9W)
+        set_120w(4150, 4148, -10800, 200)
+        st_buck = self.kv("status")
+        self.assertEqual(st_buck["chg_in_w"], "0")
+
+        # Dual-cell imbalance guard (>=60mV): fresh engage with 80mV imbalance MUST NOT jump to 80% cap
+        self.cli("set", "cvchg_enable", "0")
+        set_120w(3980, 3900, -2800, 3000)
+        self.cli("set", "cvchg_enable", "1")
+        st_imbal = self.kv("status")
+        self.assertEqual(st_imbal["cvchg_vbat_diff_mv"], "80")
+        self.assertLessEqual(int(st_imbal["cvchg_target_ma"]), 3500, f"imbalanced cells must start conservatively: {st_imbal}")
+
+    def test_22_peak_boost_config_and_status_fields(self):
+        """cvchg_peak_boost defaults to 0, validates boolean values, and reports state in status/doctor."""
+        self.start_daemon()
+        st0 = self.kv("status")
+        self.assertEqual(st0["cfg_cvchg_peak_boost"], "0")
+        self.assertEqual(st0["cvchg_peak_boost_cnt"], "0")
+
+        bad = subprocess.run([self.bin, "set", "cvchg_peak_boost", "2"], env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("err=bad_value", bad.stdout)
+
+        self.cli("set", "cvchg_peak_boost", "1")
+        st1 = self.kv("status")
+        self.assertEqual(st1["cfg_cvchg_peak_boost"], "1")
+        doc = self.cli("doctor")
+        self.assertIn("peak_boost=1(cnt=0)", doc)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -59,6 +59,7 @@ const KEYS: &[(&str, Kind)] = &[
     ("cvchg_warm_hook", Kind::Bool),
     ("cvchg_pdo_hook", Kind::Bool),
     ("cvchg_timer_reset", Kind::Bool),
+    ("cvchg_peak_boost", Kind::Bool),
     ("cvchg_ufcs_enable", Kind::Bool),
     ("cvchg_vooc_enable", Kind::Bool),
     ("cvchg_pps_enable", Kind::Bool),
@@ -76,6 +77,9 @@ const KEYS: &[(&str, Kind)] = &[
     ("prop_sf_adpf", Kind::Bool),
     ("prop_hwui_hint", Kind::Bool),
     ("prop_adreno_no_aff", Kind::Bool),
+    ("core_alloc", Kind::Bool),
+    ("core_alloc_cpuset", Kind::Bool),
+    ("core_alloc_game_yield", Kind::Bool),
 ];
 
 fn int_ok(v: &str, lo: i64, hi: i64) -> bool {
@@ -168,6 +172,7 @@ fn clamp_cfg(c: &mut Cfg) {
     c.cvchg_warm_hook = if c.cvchg_warm_hook != 0 { 1 } else { 0 };
     c.cvchg_pdo_hook = if c.cvchg_pdo_hook != 0 { 1 } else { 0 };
     c.cvchg_timer_reset = if c.cvchg_timer_reset != 0 { 1 } else { 0 };
+    c.cvchg_peak_boost = if c.cvchg_peak_boost != 0 { 1 } else { 0 };
     c.cvchg_ufcs_enable = if c.cvchg_ufcs_enable != 0 { 1 } else { 0 };
     c.cvchg_vooc_enable = if c.cvchg_vooc_enable != 0 { 1 } else { 0 };
     c.cvchg_pps_enable = if c.cvchg_pps_enable != 0 { 1 } else { 0 };
@@ -188,6 +193,9 @@ fn clamp_cfg(c: &mut Cfg) {
     c.prop_sf_adpf = if c.prop_sf_adpf != 0 { 1 } else { 0 };
     c.prop_hwui_hint = if c.prop_hwui_hint != 0 { 1 } else { 0 };
     c.prop_adreno_no_aff = if c.prop_adreno_no_aff != 0 { 1 } else { 0 };
+    c.core_alloc = if c.core_alloc != 0 { 1 } else { 0 };
+    c.core_alloc_cpuset = if c.core_alloc_cpuset != 0 { 1 } else { 0 };
+    c.core_alloc_game_yield = if c.core_alloc_game_yield != 0 { 1 } else { 0 };
     if !["auto", "daily", "battery", "game", "perf", "sleep"].contains(&c.mode.as_str()) {
         c.mode = "auto".into();
     }
@@ -260,6 +268,7 @@ pub fn cfg_load() -> bool {
                 "cvchg_warm_hook" => c.cvchg_warm_hook = b(1),
                 "cvchg_pdo_hook" => c.cvchg_pdo_hook = b(1),
                 "cvchg_timer_reset" => c.cvchg_timer_reset = b(1),
+                "cvchg_peak_boost" => c.cvchg_peak_boost = b(0),
                 "cvchg_ufcs_enable" => c.cvchg_ufcs_enable = b(1),
                 "cvchg_vooc_enable" => c.cvchg_vooc_enable = b(1),
                 "cvchg_pps_enable" => c.cvchg_pps_enable = b(1),
@@ -277,6 +286,9 @@ pub fn cfg_load() -> bool {
                 "prop_sf_adpf" => c.prop_sf_adpf = b(0),
                 "prop_hwui_hint" => c.prop_hwui_hint = b(0),
                 "prop_adreno_no_aff" => c.prop_adreno_no_aff = b(0),
+                "core_alloc" => c.core_alloc = b(0),
+                "core_alloc_cpuset" => c.core_alloc_cpuset = b(1),
+                "core_alloc_game_yield" => c.core_alloc_game_yield = b(1),
                 // v1.x 已移除的功能：温度伪装（安全风险）、游戏 cpuset（风驰下无效）、GPU 空操作
                 "accel_ctrl" | "accel_tbat" | "accel_stop_temp" | "accel_resume_temp" | "accel_gentle"
                 | "accel_gauge" | "game_bg_cpus" | "gpu_tune"

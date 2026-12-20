@@ -184,6 +184,12 @@ pub fn apply_profile(name: &str) {
     } else {
         crate::adpf::tick(Instant::now());
     }
+    // 核心分配双引擎协同：off / sleep / 关闭态立即释放全部租约并归还 cpuset
+    if name == "off" || name == "sleep" || st().c.core_alloc == 0 {
+        crate::corealloc::restore_all();
+    } else {
+        crate::corealloc::tick(Instant::now());
+    }
     // 强制重算上限（自定义应用之间切换或规则修改时百分比可能不同）
     st().rt.cap_pct = (-1, -1);
     update_caps(Instant::now());
@@ -214,6 +220,7 @@ pub fn update_caps(now: Instant) {
 /// 不中断当前正在进行的充电闭环或过压/高温充电保护；并保持调度暂停直至用户恢复启用或切换场景。
 pub fn restore_sched_only() {
     crate::adpf::restore_all();
+    crate::corealloc::restore_all();
     crate::props::restore_all();
     tune::uclamp_restore();
     tune::boost_restore();
@@ -234,6 +241,7 @@ pub fn restore_sched_only() {
 pub fn restore_all() {
     st().rt.sched_paused = false;
     crate::adpf::restore_all();
+    crate::corealloc::restore_all();
     crate::props::restore_all();
     tune::uclamp_restore();
     tune::boost_restore();
@@ -347,6 +355,7 @@ pub fn evaluate(now: Instant, force: bool) -> Option<Instant> {
             st().rt.touch_down = false;
             st().rt.burst_until = None;
             crate::adpf::restore_all();
+            crate::corealloc::restore_all();
             update_caps(now);
         }
     }
@@ -391,10 +400,13 @@ pub fn evaluate(now: Instant, force: bool) -> Option<Instant> {
         applied_profile = true;
     }
     if app_switched {
-        // 在 apply_profile 完成后触发 ADPF 应用切换首帧票（若刚在同拍扫描过同 PID，避免重复扫描 /proc）
-        crate::adpf::on_app_switch(now, fg::top_pid(), st().c.launch_boost != 0);
+        // 在 apply_profile 完成后触发 ADPF 首帧票与核心分配切入（含 0s/1.5s/5s 晚改名增量补扫）
+        let tpid = fg::top_pid();
+        crate::adpf::on_app_switch(now, tpid, st().c.launch_boost != 0);
+        crate::corealloc::on_app_switch(now, tpid, &fgp);
+        crate::corealloc::tick(now);
     } else if applied_profile {
-        // apply_profile 内部已调用 adpf::tick
+        // apply_profile 内部已调用 adpf::tick 与 corealloc::tick
     }
     st().rt.cfg_changed = false;
     // 遵循单应用白名单 AppRule.threads 覆盖，并在 custom 或 game(aggressive) 场景生效

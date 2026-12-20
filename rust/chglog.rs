@@ -215,6 +215,7 @@ pub struct LiveTelemetry {
     pub soc: i64,
     pub vbat_mv: i64,
     pub ibat_ma: i64,
+    pub ibus_ma: i64,
     pub dischg_ma: i64,
     pub temp01: i64,
     pub vbus_mv: i64,
@@ -475,7 +476,7 @@ pub fn cmd_read(target: &str) -> String {
         } else {
             prev_evt_note.clear();
         }
-        if note == "TIMER_DONE" {
+        if note == "TIMER_DONE" || note == "PEAK_HOLD" {
             tr += 1;
         }
         if matches!(note, "FAILSAFE" | "HARD_RED" | "EMERG" | "HIGH_TEMP_RELEASE" | "BUS_DROP") {

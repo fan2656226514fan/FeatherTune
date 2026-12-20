@@ -10,8 +10,8 @@
 use std::fs::File;
 use std::time::Instant;
 
-pub const APP_VER: &str = "v3.2.0";
-pub const APP_VC: i32 = 30200;
+pub const APP_VER: &str = "v3.3.0";
+pub const APP_VC: i32 = 30300;
 pub const MAX_POL: usize = 8;
 pub const MAX_RULES: usize = 64;
 pub const MAX_SEEN: usize = 4096;
@@ -35,6 +35,7 @@ pub struct Paths {
     pub conf: String,
     pub games: String,
     pub rules: String,
+    pub corealloc: String,
     pub apps: String,
     pub labels: String,
     pub icons: String,
@@ -82,6 +83,7 @@ pub fn path_init() -> Paths {
     p.conf = format!("{}/config.ini", p.data);
     p.games = format!("{}/games.conf", p.data);
     p.rules = format!("{}/rules.conf", p.data);
+    p.corealloc = format!("{}/corealloc.conf", p.data);
     p.apps = format!("{}/apps.conf", p.data);
     p.labels = format!("{}/labels.conf", p.data);
     p.icons = format!("{}/icons", p.data);
@@ -140,6 +142,7 @@ pub struct Cfg {
     pub cvchg_warm_hook: i32,
     pub cvchg_pdo_hook: i32,
     pub cvchg_timer_reset: i32,
+    pub cvchg_peak_boost: i32,
     pub cvchg_ufcs_enable: i32,
     pub cvchg_vooc_enable: i32,
     pub cvchg_pps_enable: i32,
@@ -159,6 +162,10 @@ pub struct Cfg {
     pub prop_sf_adpf: i32,
     pub prop_hwui_hint: i32,
     pub prop_adreno_no_aff: i32,
+    // 核心分配双引擎（默认关闭；隔离 cpuset + sched_setaffinity 双写 + 双基线租约还原；风驰 official 默认让渡）
+    pub core_alloc: i32,
+    pub core_alloc_cpuset: i32,
+    pub core_alloc_game_yield: i32,
 }
 
 impl Default for Cfg {
@@ -206,6 +213,7 @@ impl Default for Cfg {
             cvchg_warm_hook: 1,
             cvchg_pdo_hook: 1,
             cvchg_timer_reset: 1,
+            cvchg_peak_boost: 0,
             cvchg_ufcs_enable: 1,
             cvchg_vooc_enable: 1,
             cvchg_pps_enable: 1,
@@ -223,6 +231,9 @@ impl Default for Cfg {
             prop_sf_adpf: 0,
             prop_hwui_hint: 0,
             prop_adreno_no_aff: 0,
+            core_alloc: 0,
+            core_alloc_cpuset: 1,
+            core_alloc_game_yield: 1,
         }
     }
 }
@@ -420,6 +431,7 @@ pub struct State {
     pub chglog: crate::chglog::ChgLogState,
     pub cv: crate::cvchg::CvChgState,
     pub adpf: crate::adpf::AdpfState,
+    pub ca: crate::corealloc::CoreAllocState,
     pub props: crate::props::PropState,
 
     pub apps: Vec<AppRule>,
@@ -471,6 +483,7 @@ impl State {
             chglog: crate::chglog::ChgLogState::default(),
             cv: crate::cvchg::CvChgState { last_written_ma: -1, gauge_last_ibat: -1, ..Default::default() },
             adpf: crate::adpf::AdpfState::fresh(),
+            ca: crate::corealloc::CoreAllocState::default(),
             props: crate::props::PropState::default(),
             apps: Vec::new(),
             labels: Vec::new(),

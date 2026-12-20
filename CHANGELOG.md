@@ -2,6 +2,34 @@
 
 版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，ADPF 主调度设计见 [ADPF_v3.md](docs/ADPF_v3.md)，v2 重构依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)。
 
+## v3.3.0 · 2026-12-20
+
+新增面向 Android 15–17 的**三层核心分配双引擎（Core Allocation）**，并整合一加 15 **UFCS 120W 峰值充电极速爬坡与短时维持优化**：
+
+- **核心分配双引擎（默认关闭，零侵入、100% 可还原）**（[`rust/corealloc.rs`](rust/corealloc.rs)、[`module/etc/corealloc.conf`](module/etc/corealloc.conf)）：
+  - **三层统一规则引擎**（`corealloc.conf` `inotify` 热重载，兼容语义核名 `prime/hp-core`、`prime1/2`、`perf/p-core`、`mid`、`low/e-core`、`bg`、`all` 与数字范围）：
+    - **层 1（静态规则）**：包级兜底 `pkg=perf` + 线程级多分支通配 `pkg{RenderThread|UIThread}=prime`（多条命中按位 OR 合并）；
+    - **层 2（动态 Top-N）**：`pkg{top1:Thread-}=prime1` / `pkg{top2:Thread-}=prime1|prime2` 实时揪出匿名重负载线程（专治国产游戏 `Thread-xxxx`）分置独立大核；
+    - **层 3（单应用 Auto 负载分配）**：`pkg=auto` / `pkg=auto(5:low|25:perf|60:prime)`，采用 6 秒时间加权滑窗、核容量归一化、自身负载扣除、连续 2 轮确认 + 8 秒迁移驻留防抖，自动豁免音频/IPC 线程；
+  - **隔离 `cpuset` + 双基线 Fail-Closed 租约 + `core_ctl` 停核避让**：
+    - 非风驰场景采用隔离 `/dev/cpuset/feathertune/<mask>` + `sched_setaffinity` 双写（提供 `core_alloc_cpuset` 开关可随时平滑退回纯亲和），写入前自动过滤离线核与高通 `core_ctl_isolated` 停放核；
+    - 严禁触碰 RT (`SCHED_FIFO`/`SCHED_RR`) 与 `SCHED_DEADLINE` 线程；首次接管前将 `(pid, tid, starttime, orig_aff, orig_cpuset)` 写入 `$DATA/.corealloc.journal`（防子线程继承受控目录污染基线），切出前台/关闭/还原/崩溃后 `journal-restore` 原子迁回原 Android cgroup 并清理空目录；
+    - 切前台后在 `0s / 1.5s / 5s` 零 eBPF 增量补扫捕获 `prctl(PR_SET_NAME)` 晚改名线程；
+  - **一加风驰（`hmbird_II`）智能协同**：`game_mode=official` 下默认自动让渡给官方风驰（`core_alloc_game_yield=1`），避免拆解官方绑核；对显式配置了独立规则的游戏自动切换 `hmbird` 后端（单核走 `prefer_cpu+affinity`，多核走 `prefer_cluster`）；
+  - **WebUI 全链路融入**（[`module/webroot/`](module/webroot/)）：「调度」页新增核心分配控制卡片、「应用」页单应用弹层新增 5 档核心分配选择器与 `corealloc.conf` 规则增删编辑器、「设置」页新增核心分配遥测入口；所有 `/corealloc*` 接口强制 `X-Feather-Token` 鉴权。
+- **UFCS 120W 安全峰值充电优化与诚实功率遥测**（[`rust/cvchg.rs`](rust/cvchg.rs)、[`rust/charge.rs`](rust/charge.rs)、[`rust/cmd.rs`](rust/cmd.rs)）：
+
+- **UFCS 电压×温度×双芯压差感知极速爬坡（默认生效，零额外弹窗）**（[`rust/cvchg.rs`](rust/cvchg.rs)）：
+  - 根治原版 46–47 秒慢爬坡错过 120W 适配器前 30 秒 `10.9A` 峰值窗口的问题：`ENGAGE` 阶段按电压裕量、温度与双芯压差（新增 `vbat_min_mv` 监测，`diff < 60mV`）分层起步（`80% / 60% / 40%`），并在 `vbat < eff.warn` 时移除 `85%` 粗步进断崖、切换 `500ms` 爬坡节拍，~1.5 秒锁满 `10900mA`（物理斜率由内核 `oplus_ufcs_current_work` `+200mA/200ms` 平滑约束），近恒压段自动退回原精细 `+1%` / 半频保护；
+  - **修复 `TIMER_RESET` 后高电量过冲撞 `4548mV HARD_RED` 的实机缺陷**：`WaitRenego` 结束瞬间按当前电量、电压裕量与双芯均衡状态计算安全重入电流（高 SOC `>=72%` 收敛至 `(pre_ibat + 800).min(60% cap)`）并立即补票，消除 5 秒空窗与盲目写回 `10900mA` 过冲。
+- **可选「120W 峰值短时维持」(`cvchg_peak_boost=0/1`，默认关闭)**（[`rust/cvchg.rs`](rust/cvchg.rs)、[`rust/state.rs`](rust/state.rs)、[`rust/cfg.rs`](rust/cfg.rs)、[`module/webroot/`](module/webroot/)）：
+  - 13 道刚性门禁全通过时才允许在低电量期续接 120W 30 秒峰值窗口：仅 120W 级 UFCS（`cap >= 10000mA`）、**仅熄屏且静默 ≥15s（零亮屏弹窗）**、`<=41.5℃` 且低于温控目标 `>=3℃`、`SOC < 60%`、单芯 `<4.39V`、双芯压差 `<60mV`、无温控降流、每轮插线限 **3 次**；重协商后 18s 核验是否恢复 `>=9800mA`，适配器过热未达满载即单次熔断收束至稳态档；
+  - 充电曲线新增 `PEAK_HOLD` 事件标记并计入重协商统计。
+- **诚实功率遥测与 WebUI 充电页更新**（[`rust/charge.rs`](rust/charge.rs)、[`rust/cmd.rs`](rust/cmd.rs)、[`module/webroot/`](module/webroot/)）：
+  - 新增 `chg_in_w`（USB 端口输入功率，带能量守恒校验：1:1 直充期若 `wired_ibus_ma` 仅计量 buck 支路则不输出失真值）、`cvchg_vbat_diff_mv`（双芯压差）与 `cvchg_peak_active`（满载冲刺态），全部纳入 `volatile()` 免高频刷盘；
+  - WebUI「充电」页新增「120W 峰值短时维持」独立开关，透明同时展示电池包实充功率与端口输入功率（绝不虚标 120W）。
+- **回归验证**：[`rust/cvchg.rs`](rust/cvchg.rs) 新增 3 项单元测试，[`tests/test_cvchg_regressions.py`](tests/test_cvchg_regressions.py) 新增第 21–22 项 120W 极速爬坡、端口输入功率与双芯压差保护回归，[`tests/test_web_bridge.py`](tests/test_web_bridge.py) 新增第 10 项 WebUI 渲染回归。
+
 ## v3.2.0 · 2026-12-17
 
 面向全项目完成 4 路并行深度审计与架构加固，覆盖内核模块安全边界、两线程零阻塞解耦、ADPF 与快充高危缺陷修复、WebUI 竞态消除与冗余清理：
