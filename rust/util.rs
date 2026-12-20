@@ -6,6 +6,7 @@
 // ============================================================================
 #![allow(static_mut_refs)]
 
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
 use std::io::Write;
@@ -34,6 +35,7 @@ extern "C" {
     pub fn chdir(p: *const u8) -> CInt;
     pub fn close(fd: CInt) -> CInt;
     pub fn read(fd: CInt, buf: *mut std::ffi::c_void, n: usize) -> isize;
+    pub fn pread(fd: CInt, buf: *mut std::ffi::c_void, count: usize, offset: i64) -> isize;
     pub fn write(fd: CInt, buf: *const std::ffi::c_void, n: usize) -> isize;
     pub fn pipe2(fds: *mut CInt, flags: CInt) -> CInt;
     pub fn execvp(file: *const std::ffi::c_char, argv: *const *const std::ffi::c_char) -> CInt;
@@ -71,6 +73,8 @@ pub const CLOCK_BOOTTIME: CInt = 7;
 pub const F_DUPFD_CLOEXEC: CInt = 1030;
 pub const O_WRONLY: CInt = 1;
 pub const EINTR: CInt = 4;
+pub const ENFILE: CInt = 23;
+pub const EMFILE: CInt = 24;
 pub const PR_SET_NAME: CInt = 15;
 pub const PR_SET_TIMERSLACK: CInt = 29;
 pub const LOCK_EX: CInt = 2;
@@ -111,6 +115,184 @@ pub fn read_all(path: &str) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&b).to_string())
+}
+
+// ----------------------------------------------------------------- FD LRU ----
+/// 有界文件描述符 LRU 缓存（O_RDONLY|O_CLOEXEC 打开，热路径 pread(..., 0) 零重开）。
+/// Linux `/proc` seq_file 在 offset=0 执行 pread 时原地刷新内核快照；若线程退出或返回 <=0，
+/// 立即 close 并从缓存剔除。在 EMFILE/ENFILE 压力下自动缩容退让，切应用/还原/Drop 时全量关闭。
+pub struct FdLru {
+    map: HashMap<String, (CInt, u64)>,
+    cap: usize,
+    seq: u64,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+impl Default for FdLru {
+    fn default() -> Self {
+        Self::new(128)
+    }
+}
+
+impl Drop for FdLru {
+    fn drop(&mut self) {
+        self.close_all();
+    }
+}
+
+impl FdLru {
+    pub fn new(cap: usize) -> Self {
+        Self { map: HashMap::new(), cap: cap.max(1), seq: 0, hits: 0, misses: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    fn pread_fd(fd: CInt, max_len: usize, stop_on_nl: bool) -> Option<Vec<u8>> {
+        let cap = max_len.clamp(64, 64 * 1024);
+        let mut buf = vec![0u8; cap];
+        let mut off = 0usize;
+        while off < cap {
+            let n = unsafe {
+                pread(
+                    fd,
+                    buf[off..].as_mut_ptr() as *mut std::ffi::c_void,
+                    cap - off,
+                    off as i64,
+                )
+            };
+            if n < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(EINTR) {
+                    continue;
+                }
+                return None;
+            }
+            if n == 0 {
+                break;
+            }
+            off += n as usize;
+            if stop_on_nl && buf[..off].contains(&b'\n') {
+                break;
+            }
+        }
+        if off == 0 {
+            return None;
+        }
+        buf.truncate(off);
+        Some(buf)
+    }
+
+    fn evict_oldest(&mut self) {
+        if let Some(oldest_k) = self.map.iter().min_by_key(|(_, (_, s))| *s).map(|(k, _)| k.clone()) {
+            if let Some((fd, _)) = self.map.remove(&oldest_k) {
+                if fd >= 0 {
+                    unsafe { close(fd) };
+                }
+            }
+        }
+    }
+
+    fn shrink_on_fd_pressure(&mut self) {
+        let target = (self.map.len() / 2).max(1);
+        self.cap = self.cap.min(target).max(16);
+        while self.map.len() >= target && !self.is_empty() {
+            self.evict_oldest();
+        }
+    }
+
+    fn read_bytes(&mut self, path: &str, max_len: usize, stop_on_nl: bool) -> Option<Vec<u8>> {
+        if let Some(&(fd, _)) = self.map.get(path) {
+            if let Some(bytes) = Self::pread_fd(fd, max_len, stop_on_nl) {
+                self.seq = self.seq.wrapping_add(1);
+                self.hits = self.hits.saturating_add(1);
+                if let Some(slot) = self.map.get_mut(path) {
+                    slot.1 = self.seq;
+                }
+                return Some(bytes);
+            }
+            if let Some((old_fd, _)) = self.map.remove(path) {
+                if old_fd >= 0 {
+                    unsafe { close(old_fd) };
+                }
+            }
+        }
+        self.misses = self.misses.saturating_add(1);
+        let cpath = CString::new(path).ok()?;
+        let mut fd = unsafe { open(cpath.as_ptr(), O_CLOEXEC, 0u32) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if matches!(err, Some(EMFILE) | Some(ENFILE)) && !self.is_empty() {
+                self.shrink_on_fd_pressure();
+                fd = unsafe { open(cpath.as_ptr(), O_CLOEXEC, 0u32) };
+            }
+        }
+        if fd < 0 {
+            return None;
+        }
+        let Some(bytes) = Self::pread_fd(fd, max_len, stop_on_nl) else {
+            unsafe { close(fd) };
+            return None;
+        };
+        while self.map.len() >= self.cap {
+            self.evict_oldest();
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.map.insert(path.to_string(), (fd, self.seq));
+        Some(bytes)
+    }
+
+    /// 读取整文件（适合多行 `/proc/stat`）。缓存命中走 pread(0)，零重开。
+    pub fn read_all(&mut self, path: &str, max_len: usize) -> Option<String> {
+        let b = self.read_bytes(path, max_len, false)?;
+        Some(String::from_utf8_lossy(&b).to_string())
+    }
+
+    /// 读取首行并去首尾空格/Tab/CR（等价 rdline，单行 `/proc/.../{stat,schedstat,comm}` 单次 pread 完成）。
+    pub fn read_line(&mut self, path: &str, max_len: usize) -> Option<String> {
+        let b = self.read_bytes(path, max_len, true)?;
+        let end = b.iter().position(|&c| c == b'\n').unwrap_or(b.len());
+        let s = String::from_utf8_lossy(&b[..end]);
+        Some(s.trim_matches(|c| c == ' ' || c == '\t' || c == '\r').to_string())
+    }
+
+    /// 立即关闭并移除包含指定子串（如 `/task/1234/`）的缓存项。
+    pub fn invalidate_contains(&mut self, needle: &str) {
+        let drop_keys: Vec<String> = self.map.keys().filter(|k| k.contains(needle)).cloned().collect();
+        for k in drop_keys {
+            if let Some((fd, _)) = self.map.remove(&k) {
+                if fd >= 0 {
+                    unsafe { close(fd) };
+                }
+            }
+        }
+    }
+
+    /// 仅保留满足条件的缓存键，其余立即 close 并移除。
+    pub fn retain_keys<F: Fn(&str) -> bool>(&mut self, keep: F) {
+        let drop_keys: Vec<String> = self.map.keys().filter(|k| !keep(k)).cloned().collect();
+        for k in drop_keys {
+            if let Some((fd, _)) = self.map.remove(&k) {
+                if fd >= 0 {
+                    unsafe { close(fd) };
+                }
+            }
+        }
+    }
+
+    /// 立即关闭全部缓存 fd 并清空，确保零句柄泄漏。
+    pub fn close_all(&mut self) {
+        for (_, (fd, _)) in self.map.drain() {
+            if fd >= 0 {
+                unsafe { close(fd) };
+            }
+        }
+    }
 }
 
 pub fn rdnum(path: &str) -> i64 {
@@ -875,5 +1057,46 @@ fn match_nodes(nodes: &[Node], t: &[u8], pos: usize, budget: &mut usize) -> bool
             Some(np) => match_nodes(rest, t, np, budget),
             None => false,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fd_lru_hits_updates_in_place_evicts_and_closes() {
+        let dir = format!("/tmp/ft_fdlru_test_{}", unsafe { getpid() });
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p1 = format!("{}/task_1_stat", dir);
+        let p2 = format!("{}/task_2_stat", dir);
+        let p3 = format!("{}/task_3_stat", dir);
+        fs::write(&p1, "100 200\n").unwrap();
+        fs::write(&p2, "300 400\n").unwrap();
+        fs::write(&p3, "500 600\n").unwrap();
+
+        let mut lru = FdLru::new(2);
+        assert_eq!(lru.read_line(&p1, 256).as_deref(), Some("100 200"));
+        assert_eq!((lru.hits, lru.misses, lru.len()), (0, 1, 1));
+
+        // 命中缓存且原地覆写后 pread(0) 立即读到最新内容
+        fs::write(&p1, "999 888\n").unwrap();
+        assert_eq!(lru.read_line(&p1, 256).as_deref(), Some("999 888"));
+        assert_eq!((lru.hits, lru.misses, lru.len()), (1, 1, 1));
+
+        // 写满容量 2 后再读第 3 个文件：淘汰最久未用的 p2（因为 p1 随后又命中一次）
+        assert_eq!(lru.read_line(&p2, 256).as_deref(), Some("300 400"));
+        assert_eq!(lru.read_line(&p1, 256).as_deref(), Some("999 888"));
+        assert_eq!(lru.read_line(&p3, 256).as_deref(), Some("500 600"));
+        assert_eq!(lru.len(), 2);
+        assert_eq!(lru.read_line(&p1, 256).as_deref(), Some("999 888"));
+        assert_eq!(lru.hits, 3); // p1 仍在缓存内
+
+        lru.invalidate_contains("task_3_");
+        assert_eq!(lru.len(), 1);
+        lru.close_all();
+        assert!(lru.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

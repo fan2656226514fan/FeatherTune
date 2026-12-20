@@ -605,7 +605,7 @@
     <section class="surface about-card">
       <div class="about-top">
         <b>羽量调校 · FeatherTune</b>
-        <span class="badge on">v3.3.0</span>
+        <span class="badge on">v3.3.1</span>
       </div>
       <p class="hint">面向 Snapdragon SM8850（一加 15 等）的 Google ADPF 范式主调度、多协议恒压控充与全协议充电曲线记录模块。零第三方 Rust 静态守护进程、持久化 fail-closed 还原日志、ColorOS 17 Living Flow 全新交互界面。</p>
       <p class="hint">兼容 Android 15–17 · KernelSU / SukiSU / Magisk / APatch · 元模块环境<br>控制通道：内核直连 / <code>http://127.0.0.1:7891/</code></p>
@@ -687,6 +687,13 @@
         <button data-ca="low" type="button">低功耗</button>
         <button data-ca="prime" type="button">超大核</button>
         <button data-ca="auto" type="button">自动</button>
+      </div>
+      <div class="sheet-preset-wrap">
+        <div class="sheet-core-head">
+          <span class="row-sub">一键引擎预设（按需选用）</span>
+          <span class="row-sub" id="sheetPresetHint">风驰游戏默认交还原厂</span>
+        </div>
+        <div class="preset-chips" id="sheetPresetBar"></div>
       </div>
     </div>
     <div class="sheet-foot">

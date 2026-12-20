@@ -428,6 +428,78 @@ class CoreAllocTests(unittest.TestCase):
         code, body = self.http_req("/corealloc/app?p=com.test.a", token)
         self.assertIn("found=0", body)
 
+    def test_08_presets_apply_clear_and_fd_lru_hits(self):
+        """One-click game presets require auth, suggest per-pkg profile, apply/clear atomically, and FdLru reuses fds with zero leak on restore."""
+        import re
+
+        self.fake.set_fg_app(
+            9500,
+            "com.tencent.tmgp.dfm",
+            [
+                (9501, "RenderThread 1", 40, 6001, 7, "/top-app"),
+                (9502, "GameThread", 35, 6002, 6, "/top-app"),
+                (9503, "Worker-0", 10, 6003, 1, "/top-app"),
+            ],
+        )
+        self.start_daemon()
+        token = read_text(self.fake.data / "webui.token")
+
+        for p in ("/corealloc/presets", "/corealloc/preset?p=com.tencent.tmgp.dfm&id=ue_render"):
+            code, body = self.http_req(p)
+            self.assertEqual(code, 403, p)
+            self.assertIn("err=unauthorized", body)
+
+        code, body = self.http_req("/corealloc/presets", token)
+        self.assertEqual(code, 200)
+        self.assertIn("PRESET=ue_render|", body)
+        self.assertIn("PRESET=anon_top2|", body)
+
+        # Suggested preset is reported even before any rule exists
+        code, app_before = self.http_req("/corealloc/app?p=com.tencent.tmgp.dfm", token)
+        self.assertIn("found=0", app_before)
+        self.assertIn("suggested=ue_render", app_before)
+
+        # Invalid preset rejected
+        code, bad_resp = self.http_req("/corealloc/preset?p=com.tencent.tmgp.dfm&id=nonexistent", token)
+        self.assertIn("err=bad_preset", bad_resp)
+
+        # Apply ue_render preset & enable core_alloc
+        self.cli("set", "core_alloc", "1")
+        code, body = self.http_req("/corealloc/preset?p=com.tencent.tmgp.dfm&id=ue_render", token)
+        self.assertEqual(code, 200)
+        self.assertIn("ok=preset:com.tencent.tmgp.dfm:ue_render:3", body)
+
+        code, app_after = self.http_req("/corealloc/app?p=com.tencent.tmgp.dfm", token)
+        self.assertIn("found=1", app_after)
+        self.assertIn("mode=perf", app_after)
+        self.assertIn("thread_rules=2", app_after)
+        self.assertIn("preset=ue_render", app_after)
+
+        self.assertIn("9501", read_text(self.fake.cg / "feathertune/7/tasks").splitlines())
+        self.assertIn("9502", read_text(self.fake.cg / "feathertune/6/tasks").splitlines())
+        self.assertIn("9503", read_text(self.fake.cg / "feathertune/0-5/tasks").splitlines())
+
+        # Multiple apply ticks must hit FdLru cache (hits > 0, open > 0)
+        self.cli("apply")
+        self.cli("apply")
+        doc_live = self.cli("corealloc", "status")
+        m_live = re.search(r"fd_lru=(\d+)/(\d+)\((\d+)\)", doc_live)
+        self.assertIsNotNone(m_live, doc_live)
+        self.assertGreater(int(m_live.group(1)), 0, doc_live)
+        self.assertGreater(int(m_live.group(3)), 0, doc_live)
+
+        # Clearing preset removes all rules, restores leases, and closes every cached fd (open == 0)
+        code, clr_body = self.http_req("/corealloc/preset?p=com.tencent.tmgp.dfm&id=clear", token)
+        self.assertEqual(code, 200)
+        self.assertIn("ok=preset_cleared:com.tencent.tmgp.dfm", clr_body)
+        st_clr = self.kv("status")
+        self.assertEqual(st_clr["core_alloc_leased"], "0")
+        self.assertFalse((self.fake.cg / "feathertune").exists())
+        doc_clr = self.cli("corealloc", "status")
+        m_clr = re.search(r"fd_lru=(\d+)/(\d+)\((\d+)\)", doc_clr)
+        self.assertIsNotNone(m_clr, doc_clr)
+        self.assertEqual(int(m_clr.group(3)), 0, doc_clr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

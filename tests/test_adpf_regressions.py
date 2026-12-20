@@ -500,6 +500,28 @@ class AdpfTests(unittest.TestCase):
         self.assertLess(mn_after, mn_boost, f"P0-D1 ratchet bug: uclamp.min stayed stuck at {mn_after} (was {mn_boost})")
         self.assertGreater(mn_after, 0)
 
+    def test_15_fd_lru_hits_and_zero_leak_on_disable(self):
+        """ADPF FdLru reuses open /proc/<pid>/task/<tid>/{stat,schedstat} fds on hot ticks and closes all on disable."""
+        import re
+
+        self.start_daemon()
+        time.sleep(0.2)
+        for i in range(3):
+            self.fake.set_schedstat(2001, 2002, 2_000_000 + i * 5_000_000, 50_000, 10 + i)
+            time.sleep(0.15)
+            self.cli("apply")
+        out_live = self.cli("adpf")
+        m_live = re.search(r"fd_lru=(\d+)/(\d+)\((\d+)\)", out_live)
+        self.assertIsNotNone(m_live, out_live)
+        self.assertGreater(int(m_live.group(1)), 0, out_live)
+        self.assertGreater(int(m_live.group(3)), 0, out_live)
+
+        self.cli("set", "adpf_enable", "0")
+        out_off = self.cli("adpf")
+        m_off = re.search(r"fd_lru=(\d+)/(\d+)\((\d+)\)", out_off)
+        self.assertIsNotNone(m_off, out_off)
+        self.assertEqual(int(m_off.group(3)), 0, out_off)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

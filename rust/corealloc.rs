@@ -251,6 +251,7 @@ pub struct CoreAllocState {
     placement: HashMap<i64, PlacementTrack>,
     prev_cpu: [Option<CpuStatPrev>; 64],
     last_cpu_loads: [Option<f64>; 64],
+    fd_lru: FdLru,
 
     delayed_scans: Vec<Instant>,
     next_due: Option<Instant>,
@@ -277,6 +278,7 @@ impl Default for CoreAllocState {
             placement: HashMap::new(),
             prev_cpu: [None; 64],
             last_cpu_loads: [None; 64],
+            fd_lru: FdLru::new(520),
             delayed_scans: Vec::new(),
             next_due: None,
             journal_dirty: false,
@@ -786,8 +788,20 @@ fn persist_journal() -> bool {
 }
 
 fn tid_stat_info(pid: i64, tid: i64) -> Option<(u64, u64, usize)> {
-    let txt = read_all(&format!("{}/{}/task/{}/stat", st().p.proc_, pid, tid))
-        .or_else(|| read_all(&format!("{}/{}/stat", st().p.proc_, tid)))?;
+    let p1 = format!("{}/{}/task/{}/stat", st().p.proc_, pid, tid);
+    let txt = if st().p.proc_ != "/proc" && !exists(&p1) {
+        st().ca.fd_lru.invalidate_contains(&format!("/task/{}/", tid));
+        let p2 = format!("{}/{}/stat", st().p.proc_, tid);
+        if !exists(&p2) {
+            return None;
+        }
+        st().ca.fd_lru.read_line(&p2, 1024)?
+    } else {
+        st().ca.fd_lru.read_line(&p1, 1024).or_else(|| {
+            let p2 = format!("{}/{}/stat", st().p.proc_, tid);
+            st().ca.fd_lru.read_line(&p2, 1024)
+        })?
+    };
     let (_, rest) = txt.rsplit_once(')')?;
     let mut it = rest.split_whitespace();
     // 紧随 ')' 之后第 0 项是 state(field 3)，utime=11(f14), stime=12(f15), starttime=19(f22), processor=36(f39)
@@ -853,6 +867,7 @@ pub fn restore_all() {
     st().ca.placement.clear();
     st().ca.delayed_scans.clear();
     st().ca.next_due = None;
+    st().ca.fd_lru.close_all();
     st().ca.mode_label = if st().c.enable == 0 || st().c.core_alloc == 0 {
         "off".into()
     } else {
@@ -925,12 +940,14 @@ pub fn replay_leftover_journal() -> usize {
     if restored > 0 {
         logmsg(&format!("corealloc: 崩溃回放已还原 {} 条线程核心租约", restored));
     }
+    st().ca.fd_lru.close_all();
     restored
 }
 
 // ------------------------------------------------------------ CPU 负载采样与扣除 ----
 fn sample_cpu_loads() {
-    let Some(text) = read_all(&format!("{}/stat", st().p.proc_)) else { return };
+    let stat_p = format!("{}/stat", st().p.proc_);
+    let Some(text) = st().ca.fd_lru.read_all(&stat_p, 32 * 1024) else { return };
     for line in text.lines() {
         let Some(rest) = line.strip_prefix("cpu") else { continue };
         let Some((id_s, nums_s)) = rest.split_once(' ') else { continue };
@@ -1145,6 +1162,7 @@ pub fn on_app_switch(now: Instant, pid: i64, pkg: &str) {
         st().ca.prev_tid.clear();
         st().ca.activity.clear();
         st().ca.placement.clear();
+        st().ca.fd_lru.close_all();
         // 0s / 1.5s / 5s 三次增量补扫，无 eBPF 捕获 prctl(PR_SET_NAME) 晚改名线程
         st().ca.delayed_scans = vec![
             now,
@@ -1297,6 +1315,17 @@ pub fn tick(now: Instant) {
     st().ca.prev_tid.retain(|t, _| live_set.contains(t));
     st().ca.activity.retain(|t, _| live_set.contains(t));
     st().ca.placement.retain(|t, _| live_set.contains(t));
+    let proc_stat_p = format!("{}/stat", st().p.proc_);
+    st().ca.fd_lru.retain_keys(|k| {
+        if k == proc_stat_p {
+            return true;
+        }
+        k.rsplit_once("/task/")
+            .and_then(|(_, tail)| tail.split('/').next())
+            .and_then(|s| s.parse::<i64>().ok())
+            .map(|t| live_set.contains(&t))
+            .unwrap_or(false)
+    });
 
     // 采集每个线程的 (tid, comm, starttime, norm_pct, avg_pct, peak_pct)
     struct ThreadInfo {
@@ -1315,7 +1344,8 @@ pub fn tick(now: Instant) {
     }
 
     for tid in tids {
-        let Some(comm) = rdline(&format!("{}/{}/comm", tdir, tid)) else { continue };
+        let comm_p = format!("{}/{}/comm", tdir, tid);
+        let Some(comm) = st().ca.fd_lru.read_line(&comm_p, 128) else { continue };
         let Some((starttime, ticks, last_cpu)) = tid_stat_info(pid, tid) else { continue };
         let (mut avg_pct, mut peak_pct, mut dormant) = (0.0, 0.0, false);
         if need_dynamic {
@@ -1511,6 +1541,207 @@ pub fn tick(now: Instant) {
 }
 
 // ------------------------------------------------------------ 命令与配置编辑 ----
+pub struct CorePreset {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub desc: &'static str,
+    pub rules: &'static [&'static str],
+}
+
+/// 经 SM8850 拓扑与主流游戏引擎线程结构验证的可选一键预设（100% 按需启用，绝不默认写入）
+pub const PRESETS: &[CorePreset] = &[
+    CorePreset {
+        id: "unity_dual",
+        title: "Unity 双核隔离",
+        desc: "原神/崩铁/绝区零/金铲铲：UnityMain 与 UnityGfx 分置双超大核，音频归能效核",
+        rules: &[
+            "{pkg}=perf",
+            "{pkg}{UnityMain}=prime1",
+            "{pkg}{UnityGfx*}=prime2",
+            "{pkg}{AudioOut_*|AudioTrack}=low",
+        ],
+    },
+    CorePreset {
+        id: "unity_single",
+        title: "Unity 主线程优先",
+        desc: "王者荣耀/碧蓝航线/FGO：UnityMain 独占超大核，其余线程归性能核",
+        rules: &["{pkg}=perf", "{pkg}{UnityMain}=prime1"],
+    },
+    CorePreset {
+        id: "ue_game",
+        title: "虚幻 Game 优先",
+        desc: "鸣潮/和平精英/PUBGM：GameThread 占 prime1、RenderThread 占 prime2",
+        rules: &[
+            "{pkg}=perf",
+            "{pkg}{GameThread}=prime1",
+            "{pkg}{RenderThread*}=prime2",
+        ],
+    },
+    CorePreset {
+        id: "ue_render",
+        title: "虚幻 Render 优先",
+        desc: "三角洲行动：RenderThread 占 prime1、GameThread 占 prime2",
+        rules: &[
+            "{pkg}=perf",
+            "{pkg}{RenderThread*}=prime1",
+            "{pkg}{GameThread}=prime2",
+        ],
+    },
+    CorePreset {
+        id: "ue_rhi",
+        title: "虚幻 RHI 优先",
+        desc: "无限暖暖/幻塔/堡垒之夜：RHIThread 占 prime1、GameThread 占 prime2",
+        rules: &[
+            "{pkg}=perf",
+            "{pkg}{RHIThread}=prime1",
+            "{pkg}{GameThread}=prime2",
+        ],
+    },
+    CorePreset {
+        id: "ue_game_rhi",
+        title: "虚幻 Game+RHI",
+        desc: "暗区突围/尘白禁区/无畏契约/极品飞车：GameThread 与 RHIThread 分置双超大核",
+        rules: &[
+            "{pkg}=perf",
+            "{pkg}{GameThread}=prime1",
+            "{pkg}{RHIThread}=prime2",
+        ],
+    },
+    CorePreset {
+        id: "anon_top2",
+        title: "匿名重线程 Top2",
+        desc: "燕云十六声/第五人格/荒野乱斗：动态追踪最重 2 条 Thread- 匿名线程分置双超大核",
+        rules: &["{pkg}=perf", "{pkg}{top2:Thread-}=prime1|prime2"],
+    },
+    CorePreset {
+        id: "daily_eco",
+        title: "日常应用省电稳帧",
+        desc: "抖音/B站/微信：常规线程限性能核省电，RenderThread/UIThread 放行全核保跟手",
+        rules: &["{pkg}=perf", "{pkg}{RenderThread|UIThread}=all"],
+    },
+];
+
+/// 按包名给出可选预设推荐提示（仅用于 UI 推荐标识，绝不自动写入或生效）
+pub fn suggest_preset_for_pkg(pkg: &str) -> &'static str {
+    match pkg {
+        "com.miHoYo.Yuanshen"
+        | "com.miHoYo.GenshinImpact"
+        | "com.miHoYo.ys.bilibili"
+        | "com.miHoYo.ys.mi"
+        | "com.miHoYo.hkrpg"
+        | "com.HoYoverse.hkrpgoversea"
+        | "com.miHoYo.hkrpgcb"
+        | "com.miHoYo.Nap"
+        | "com.HoYoverse.Nap"
+        | "com.miHoYo.enterprise.NGHSoD"
+        | "com.miHoYo.bh3.bilibili"
+        | "com.miHoYo.bh3oversea"
+        | "com.tencent.jkchess"
+        | "com.riotgames.league.teamfighttactics"
+        | "com.tencent.lolm"
+        | "com.riotgames.league.wildrift"
+        | "com.tencent.tmgp.cod"
+        | "com.activision.callofduty.shooter"
+        | "com.garena.game.codm"
+        | "com.hypergryph.arknights"
+        | "com.hypergryph.arknights.bilibili"
+        | "com.hypergryph.endfield"
+        | "com.kurogame.haru.hero"
+        | "com.kurogame.haru.bilibili"
+        | "com.netease.nshm"
+        | "com.netease.party"
+        | "com.netease.l22" => "unity_dual",
+        "com.tencent.tmgp.sgame"
+        | "com.levelinfinite.sgameGlobal"
+        | "com.garena.game.kgvn"
+        | "com.garena.game.kgtw"
+        | "com.bilibili.azurlane"
+        | "com.bilibili.fatego"
+        | "com.RoamingStar.BlueArchive"
+        | "com.nexon.bluearchive"
+        | "com.tencent.tmgp.speedmobile"
+        | "com.tencent.KiHan"
+        | "com.tencent.tmgp.cf" => "unity_single",
+        "com.kurogame.mingchao"
+        | "com.kurogame.wutheringwaves.global"
+        | "com.kurogame.mingchao.bilibili"
+        | "com.tencent.tmgp.pubgmhd"
+        | "com.tencent.ig"
+        | "com.pubg.krmobile"
+        | "com.rekoo.pubgm"
+        | "com.vng.pubgmobile"
+        | "com.tencent.tmgp.gnyx"
+        | "com.tencent.toaa" => "ue_game",
+        "com.tencent.tmgp.dfm" | "com.garena.game.df" | "com.proxima.dfm" => "ue_render",
+        "com.papegames.infinitynikki"
+        | "com.infoldgames.infinitynikkien"
+        | "com.pwrd.hotta.laohu"
+        | "com.levelinfinite.hotta.gp"
+        | "com.epicgames.fortnite"
+        | "com.pwrd.nte" => "ue_rhi",
+        "com.tencent.mf.uam"
+        | "com.proximabeta.mf.uamo"
+        | "com.dragonli.projectsnow.lhm"
+        | "com.seasun.snowbreak.google"
+        | "com.tencent.tmgp.valm"
+        | "com.riotgames.valorant.mobile"
+        | "com.tencent.nfsonline"
+        | "com.idreamsky.strinova" => "ue_game_rhi",
+        "com.netease.yyslscn"
+        | "com.netease.yysls"
+        | "com.netease.dwrg"
+        | "com.netease.dwrg5.netease"
+        | "com.netease.idv.googleplay"
+        | "com.supercell.brawlstars"
+        | "com.supercell.clashofclans"
+        | "com.supercell.clashroyale"
+        | "com.netease.racerna"
+        | "com.netease.onmyoji" => "anon_top2",
+        "com.ss.android.ugc.aweme"
+        | "com.smile.gifmaker"
+        | "com.xingin.xhs"
+        | "tv.danmaku.bili"
+        | "com.tencent.mm"
+        | "com.tencent.mobileqq"
+        | "com.sina.weibo"
+        | "com.taobao.taobao"
+        | "com.coolapk.market" => "daily_eco",
+        _ => "",
+    }
+}
+
+fn expand_preset_rules(pkg: &str, preset: &CorePreset) -> Vec<String> {
+    preset
+        .rules
+        .iter()
+        .filter_map(|tpl| parse_rule_line(&tpl.replace("{pkg}", pkg)).map(|r| r.raw))
+        .collect()
+}
+
+fn match_preset_for_rules(pkg: &str, pkg_rules: &[&str]) -> &'static str {
+    if pkg_rules.is_empty() {
+        return "";
+    }
+    let mut cur: Vec<&str> = pkg_rules.to_vec();
+    cur.sort_unstable();
+    for p in PRESETS {
+        let mut exp = expand_preset_rules(pkg, p);
+        exp.sort_unstable();
+        if exp.len() == cur.len() && exp.iter().zip(cur.iter()).all(|(a, b)| a == b) {
+            return p.id;
+        }
+    }
+    ""
+}
+
+pub fn cmd_presets_list() -> String {
+    let mut out = String::new();
+    for p in PRESETS {
+        out.push_str(&format!("PRESET={}|{}|{}\n", p.id, p.title, p.desc));
+    }
+    out
+}
+
 pub fn cmd_rules_raw() -> String {
     fs::read_to_string(&st().p.corealloc).unwrap_or_default()
 }
@@ -1523,7 +1754,9 @@ pub fn cmd_app_info(pkg: &str) -> String {
     let mut pkg_mode = "follow".to_string();
     let mut pkg_spec = String::new();
     let mut thr_count = 0usize;
+    let mut pkg_raws: Vec<&str> = Vec::new();
     for r in st().ca.rules.iter().filter(|r| r.pkg == pkg) {
+        pkg_raws.push(r.raw.as_str());
         match &r.kind {
             CoreRuleKind::PkgStatic { target } => {
                 pkg_spec = target.clone();
@@ -1548,13 +1781,15 @@ pub fn cmd_app_info(pkg: &str) -> String {
         }
     }
     let found = if pkg_mode != "follow" || thr_count > 0 { 1 } else { 0 };
+    let suggested = suggest_preset_for_pkg(pkg);
+    let active_preset = match_preset_for_rules(pkg, &pkg_raws);
     format!(
-        "found={}\npkg={}\nmode={}\nspec={}\nthread_rules={}\n",
-        found, pkg, pkg_mode, pkg_spec, thr_count
+        "found={}\npkg={}\nmode={}\nspec={}\nthread_rules={}\nsuggested={}\npreset={}\n",
+        found, pkg, pkg_mode, pkg_spec, thr_count, suggested, active_preset
     )
 }
 
-fn rewrite_corealloc_file<F: Fn(&CoreRule) -> bool>(drop_rule: F, append: Option<String>) -> bool {
+fn rewrite_corealloc_file_multi<F: Fn(&CoreRule) -> bool>(drop_rule: F, append_lines: &[String]) -> bool {
     let path = st().p.corealloc.clone();
     let old = fs::read_to_string(&path).unwrap_or_default();
     let mut out = String::new();
@@ -1567,8 +1802,8 @@ fn rewrite_corealloc_file<F: Fn(&CoreRule) -> bool>(drop_rule: F, append: Option
         out.push_str(line);
         out.push('\n');
     }
-    if let Some(a) = append {
-        out.push_str(&a);
+    for a in append_lines {
+        out.push_str(a);
         out.push('\n');
     }
     if !write_atomic(&path, out.as_bytes(), true) {
@@ -1577,6 +1812,48 @@ fn rewrite_corealloc_file<F: Fn(&CoreRule) -> bool>(drop_rule: F, append: Option
     st().ca.mtime = Some((-1, -1));
     load_rules();
     true
+}
+
+fn rewrite_corealloc_file<F: Fn(&CoreRule) -> bool>(drop_rule: F, append: Option<String>) -> bool {
+    match append {
+        Some(line) => rewrite_corealloc_file_multi(drop_rule, &[line]),
+        None => rewrite_corealloc_file_multi(drop_rule, &[]),
+    }
+}
+
+/// 一键套用或清空指定包名的全部核心分配预设规则（原子替换该包既有规则）
+pub fn cmd_apply_preset(pkg: &str, preset_id: &str) -> String {
+    if !pkg_ok(pkg) {
+        return "err=bad_pkg\n".into();
+    }
+    load_rules();
+    if preset_id == "clear" {
+        if !rewrite_corealloc_file_multi(|r| r.pkg == pkg, &[]) {
+            return "err=write\n".into();
+        }
+        if st().daemon && st().ca.active_pkg == pkg {
+            restore_all();
+        }
+        return format!("ok=preset_cleared:{}\n", pkg);
+    }
+    let Some(preset) = PRESETS.iter().find(|p| p.id == preset_id) else {
+        return "err=bad_preset\n".into();
+    };
+    let new_lines = expand_preset_rules(pkg, preset);
+    if new_lines.is_empty() {
+        return "err=bad_preset\n".into();
+    }
+    let other_count = st().ca.rules.iter().filter(|r| r.pkg != pkg).count();
+    if other_count + new_lines.len() > MAX_CA_RULES {
+        return "err=too_many_rules\n".into();
+    }
+    if !rewrite_corealloc_file_multi(|r| r.pkg == pkg, &new_lines) {
+        return "err=write\n".into();
+    }
+    if st().daemon && st().ca.active_pkg == pkg {
+        restore_all();
+    }
+    format!("ok=preset:{}:{}:{}\n", pkg, preset.id, new_lines.len())
 }
 
 /// 设置或删除包级核心分配（保留该应用已有的线程级规则）
@@ -1680,7 +1957,7 @@ pub fn doctor_lines() -> String {
     let (sched, parked) = read_online_and_parked();
     let ca = &st().ca;
     let mut o = format!(
-        "corealloc enable={} cpuset={} game_yield={} mode={} backend={} rules={} leased={} active_pkg={} schedulable={} parked={}\n",
+        "corealloc enable={} cpuset={} game_yield={} mode={} backend={} rules={} leased={} active_pkg={} schedulable={} parked={} fd_lru={}/{}({})\n",
         st().c.core_alloc,
         st().c.core_alloc_cpuset,
         st().c.core_alloc_game_yield,
@@ -1690,7 +1967,10 @@ pub fn doctor_lines() -> String {
         ca.leases.len(),
         if ca.active_pkg.is_empty() { "-" } else { ca.active_pkg.as_str() },
         mask_to_cpulist(sched),
-        if parked == 0 { "none".into() } else { mask_to_cpulist(parked) }
+        if parked == 0 { "none".into() } else { mask_to_cpulist(parked) },
+        ca.fd_lru.hits,
+        ca.fd_lru.misses,
+        ca.fd_lru.len(),
     );
     for r in ca.rules.iter().take(16) {
         o.push_str(&format!("  ca_rule: {}\n", r.raw));
@@ -1774,5 +2054,22 @@ mod tests {
         assert_eq!(normalize_orig_cpuset(Some("/feathertune/0-5"), "/foreground", true), "/foreground");
         assert_eq!(normalize_orig_cpuset(Some("/feathertune/0-5"), "", true), "/top-app");
         assert_eq!(normalize_orig_cpuset(Some("/../evil"), "", false), "/");
+    }
+
+    #[test]
+    fn presets_expand_parse_and_suggest_accurately() {
+        let pkg = "com.tencent.tmgp.dfm";
+        for p in PRESETS {
+            let expanded = expand_preset_rules(pkg, p);
+            assert_eq!(expanded.len(), p.rules.len(), "preset {} failed parse", p.id);
+            let refs: Vec<&str> = expanded.iter().map(|s| s.as_str()).collect();
+            assert_eq!(match_preset_for_rules(pkg, &refs), p.id);
+        }
+        assert_eq!(suggest_preset_for_pkg("com.tencent.tmgp.dfm"), "ue_render");
+        assert_eq!(suggest_preset_for_pkg("com.miHoYo.Yuanshen"), "unity_dual");
+        assert_eq!(suggest_preset_for_pkg("com.kurogame.mingchao"), "ue_game");
+        assert_eq!(suggest_preset_for_pkg("com.netease.yyslscn"), "anon_top2");
+        assert_eq!(suggest_preset_for_pkg("com.tencent.mm"), "daily_eco");
+        assert_eq!(suggest_preset_for_pkg("com.unknown.randomapp"), "");
     }
 }

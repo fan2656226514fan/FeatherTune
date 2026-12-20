@@ -2,6 +2,19 @@
 
 版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，ADPF 主调度设计见 [ADPF_v3.md](docs/ADPF_v3.md)，v2 重构依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)。
 
+## v3.3.1 · 2026-12-20
+
+新增**可选游戏/日常核心分配一键预设模板**与 **FD LRU 零重开低开销 `/proc` 采样优化**（默认零侵入、100% 可还原）：
+
+- **FD LRU 有界句柄缓存零重开采样**（[`rust/util.rs`](rust/util.rs)、[`rust/adpf.rs`](rust/adpf.rs)、[`rust/corealloc.rs`](rust/corealloc.rs)）：
+  - 新增 `FdLru`（`open(O_RDONLY|O_CLOEXEC)` + `pread(fd, buf, len, 0)`），分别以 `cap=96`（ADPF）与 `cap=520`（核心分配，完整覆盖 `MAX_SCAN_TIDS=256` 双文件且总量安全低于 `RLIMIT_NOFILE`）复用高频 `/proc/<pid>/task/<tid>/{stat,schedstat,comm}` 与 `/proc/stat` 句柄，单行采样由 `openat+fstat+read+read+close` 降至单次 `pread`，显著削减高频热路径系统调用与 dentry 查找开销；
+  - 具备 `EMFILE`/`ENFILE` 自动缩容退让、死线程读取失败即刻 `close` 剔除、切前台/停用/还原/崩溃回放/`Drop` 全量 `close_all()` 零泄漏保护；`feather adpf` / `feather corealloc status` 遥测新增 `fd_lru=hits/misses(open)` 观测项。
+- **可选游戏/日常核心分配一键预设模板**（[`rust/corealloc.rs`](rust/corealloc.rs)、[`rust/cmd.rs`](rust/cmd.rs)、[`rust/net.rs`](rust/net.rs)、[`module/webroot/`](module/webroot/)）：
+  - 内置 8 组经 SM8850 与主流游戏引擎验证的可选模板（`unity_dual`、`unity_single`、`ue_game`、`ue_render`、`ue_rhi`、`ue_game_rhi`、`anon_top2`、`daily_eco`）及一键 `clear` 清空规则，100% 按需点选生效（默认不写入任何规则，风驰游戏仍保持原厂让渡）；
+  - 新增 `corealloc presets` / `corealloc preset <pkg> <id|clear>` CLI 与强鉴权 HTTP 接口（`/corealloc/presets`、`/corealloc/preset`），并在 `corealloc app <pkg>` 中返回包名推荐标识 `suggested=` 与当前命中预设 `preset=`；
+  - WebUI 单应用弹层新增零 `innerHTML` 预设芯片栏，自动标星推荐引擎预设并支持一键套用与清空。
+- **回归验证**：[`rust/util.rs`](rust/util.rs) 与 [`rust/corealloc.rs`](rust/corealloc.rs) 新增单元测试，[`tests/test_corealloc_regressions.py`](tests/test_corealloc_regressions.py) 新增第 8 项预设与 FD LRU 回归、[`tests/test_adpf_regressions.py`](tests/test_adpf_regressions.py) 新增第 15 项 ADPF FD LRU 零泄漏回归、[`tests/test_web_bridge.py`](tests/test_web_bridge.py) 新增第 12 项预设 UI 回归。
+
 ## v3.3.0 · 2026-12-20
 
 新增面向 Android 15–17 的**三层核心分配双引擎（Core Allocation）**，并整合一加 15 **UFCS 120W 峰值充电极速爬坡与短时维持优化**：

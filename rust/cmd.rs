@@ -685,6 +685,17 @@ pub fn run_cmd_with_pkgs(line: &str, pre_pkgs: Option<&[String]>) -> String {
         "corealloc" => match args.get(1).copied().unwrap_or("status") {
             "status" | "doctor" => crate::corealloc::doctor_lines(),
             "rules" => crate::corealloc::cmd_rules_raw(),
+            "presets" => crate::corealloc::cmd_presets_list(),
+            "preset" => match (args.get(2).copied(), args.get(3).copied()) {
+                (Some(p), Some(id)) => {
+                    let r = crate::corealloc::cmd_apply_preset(p, id);
+                    if st().daemon && r.starts_with("ok=") {
+                        apply_now();
+                    }
+                    r
+                }
+                _ => "err=usage\n".into(),
+            },
             "app" => match args.get(2).copied() {
                 Some(p) => crate::corealloc::cmd_app_info(p),
                 None => "err=usage\n".into(),

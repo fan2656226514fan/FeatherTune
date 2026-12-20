@@ -330,13 +330,14 @@ pub struct AdpfState {
 
     // 假环境模拟表（仅 FEATHER_PROC_ROOT != "/proc" 单元测试使用）
     mock_uclamp: HashMap<i32, (u32, u32, u32)>,
+    fd_lru: FdLru,
     epoch_base: Option<Instant>,
     pub next_due: Option<Instant>,
 }
 
 impl AdpfState {
     pub fn fresh() -> Self {
-        Self { headroom_pct: 100, eff_worker_max: UCLAMP_MAX_DEFAULT, ..Default::default() }
+        Self { headroom_pct: 100, eff_worker_max: UCLAMP_MAX_DEFAULT, fd_lru: FdLru::new(96), ..Default::default() }
     }
 }
 
@@ -476,10 +477,11 @@ fn profile_for(scene: &str, game_adpf: bool) -> Option<AdpfProfile> {
 fn read_task_starttime(pid: i64, tid: i32) -> Option<u64> {
     let tdir = format!("{}/{}/task/{}", st().p.proc_, pid, tid);
     if !exists(&tdir) {
+        st().adpf.fd_lru.invalidate_contains(&format!("/task/{}/", tid));
         return None;
     }
     let stat_p = format!("{}/stat", tdir);
-    let Some(raw) = rdline(&stat_p) else {
+    let Some(raw) = st().adpf.fd_lru.read_line(&stat_p, 1024) else {
         return if !is_real_proc() { Some(1) } else { None };
     };
     let after_comm = raw.rsplit_once(')')?.1;
@@ -553,6 +555,7 @@ pub fn replay_leftover_journal() -> usize {
         }
     }
     let _ = fs::remove_file(&p);
+    st().adpf.fd_lru.close_all();
     if restored > 0 {
         logmsg(&format!("adpf: 崩溃回放已还原 {} 条遗留线程 uclamp", restored));
     }
@@ -861,6 +864,7 @@ fn drop_dead_tid(tid: i32) {
         st().adpf.journal_dirty = true;
     }
     st().adpf.stats.remove(&tid);
+    st().adpf.fd_lru.invalidate_contains(&format!("/task/{}/", tid));
 }
 
 fn restore_one_tid(tid: i32, rec: TouchedTask) {
@@ -1218,6 +1222,13 @@ fn scan_threads(fg_pid: i64, now: u64, force: bool, scan_gap_ms: u64) {
         }
     }
     st().adpf.stats.retain(|t, _| new_set.contains(t));
+    st().adpf.fd_lru.retain_keys(|k| {
+        k.rsplit_once("/task/")
+            .and_then(|(_, tail)| tail.split('/').next())
+            .and_then(|s| s.parse::<i32>().ok())
+            .map(|t| new_set.contains(&t))
+            .unwrap_or(false)
+    });
 
     st().adpf.crit_tids = crits;
     st().adpf.worker_tids = workers;
@@ -1226,7 +1237,12 @@ fn scan_threads(fg_pid: i64, now: u64, force: bool, scan_gap_ms: u64) {
 
 // ------------------------------------------------------------ schedstat 采样 & PID ----
 fn read_schedstat(pid: i64, tid: i32) -> Option<(u64, u64, u64)> {
-    let line = rdline(&format!("{}/{}/task/{}/schedstat", st().p.proc_, pid, tid))?;
+    let p = format!("{}/{}/task/{}/schedstat", st().p.proc_, pid, tid);
+    if !is_real_proc() && !exists(&p) {
+        st().adpf.fd_lru.invalidate_contains(&format!("/task/{}/", tid));
+        return None;
+    }
+    let line = st().adpf.fd_lru.read_line(&p, 256)?;
     let mut it = line.split_whitespace();
     let exec_ns = it.next()?.parse::<u64>().ok()?;
     let delay_ns = it.next()?.parse::<u64>().ok()?;
@@ -1617,6 +1633,7 @@ pub fn restore_all() {
     a.worker_tids.clear();
     a.stats.clear();
     a.mock_uclamp.clear();
+    a.fd_lru.close_all();
     a.votes = [CpuVote::default(); 4];
     a.pid_uclamp_min = 0;
     a.pid_prev_err = 0;
@@ -1657,7 +1674,7 @@ pub fn doctor_lines() -> String {
     let s = &*st();
     let a = &s.adpf;
     format!(
-        "adpf enable={} active={} mode={} target_us={} schedstats={} headroom={}% skin={:.1}℃ cpu={:.1}℃\n  uclamp_min={} worker_max={} jank={} delay={}us busy={}% crit={} work={} touched={} syscalls={}/{} native_keep={}\n",
+        "adpf enable={} active={} mode={} target_us={} schedstats={} headroom={}% skin={:.1}℃ cpu={:.1}℃\n  uclamp_min={} worker_max={} jank={} delay={}us busy={}% crit={} work={} touched={} syscalls={}/{} native_keep={} fd_lru={}/{}({})\n",
         s.c.adpf_enable,
         a.active as i32,
         if a.mode_tag.is_empty() { "off" } else { a.mode_tag.as_str() },
@@ -1677,5 +1694,8 @@ pub fn doctor_lines() -> String {
         a.syscalls_ok,
         a.syscalls_err,
         a.native_preserved,
+        a.fd_lru.hits,
+        a.fd_lru.misses,
+        a.fd_lru.len(),
     )
 }

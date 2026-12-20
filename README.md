@@ -6,7 +6,7 @@
 
 Zero-dependency Rust Daemon · Google ADPF Per-Task UClamp PID & Thermal Headroom · 3-Tier Core Allocation (`cpuset` + `affinity` / `hmbird`) · Event-Driven (`poll` + `inotify` + `evdev`) · Multi-Protocol 120W CV & Velocity-PI Charging · Live Charging Curve Recorder · ColorOS 17 Living Flow WebUI
 
-[![Version](https://img.shields.io/badge/version-v3.3.0-2563eb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v3.3.1-2563eb.svg)](CHANGELOG.md)
 [![Language](https://img.shields.io/badge/Rust-0_external_crates-dea584.svg)](Cargo.toml)
 [![Target](https://img.shields.io/badge/target-AArch64_static--pie-10b981.svg)](tools/build_arm64.sh)
 [![Android](https://img.shields.io/badge/Android-15--17_(SDK_35--37)-3ddc84.svg)](docs/USAGE.md)
@@ -17,7 +17,7 @@ Zero-dependency Rust Daemon · Google ADPF Per-Task UClamp PID & Thermal Headroo
 </div>
 
 > [!NOTE]
-> **当前版本：v3.3.0**。新增面向 Android 15–17 的 **三层核心分配双引擎（Core Allocation）**（默认关闭，支持静态包/线程语义规则、动态 `top1/top2` 匿名重线程隔离与单应用可选 Auto 负载分配；隔离 `/dev/cpuset/feathertune` + `sched_setaffinity` 双写、高通 `core_ctl_isolated` 停核过滤、Fail-Closed 双基线租约 `.corealloc.journal` 原子还原，风驰 `official` 游戏档自动让渡，并全面融入 WebUI「调度」「应用」「设置」页）；同时整合基于一加 15 实机采样与 `oplus_chg_v2.ko` 反汇编的 **UFCS 120W 安全峰值极速爬坡与短时维持优化**（分层起步 + 500ms 爬坡节拍 + 修复高电量 `TIMER_RESET` 撞 `HARD_RED` + 可选熄屏 13 门禁 `cvchg_peak_boost` + 真实端口输入功率与双芯压差监测）。已完成 12 项 Rust 单元测试、`clippy -D warnings` 零告警、x86_64 与 AArch64 (`qemu-aarch64-static`) 全量回归测试及 `cvchg.ko` 6 道离线门禁核验。
+> **当前版本：v3.3.1**。在 v3.3.0 **三层核心分配双引擎（Core Allocation）** 与一加 15 **UFCS 120W 安全峰值极速爬坡/短时维持** 的基础上，新增两项零侵入可选增强：① **可选游戏/日常核心分配一键预设模板**（内置 8 组经 SM8850 与主流游戏引擎结构验证的预设 + 一键清空，默认绝不写入、风驰游戏保持原厂让渡，WebUI 单应用弹层自动标星推荐并支持 CLI/HTTP 鉴权操作）；② **FD LRU 零重开低开销 `/proc` 采样优化**（`adpf.rs` 与 `corealloc.rs` 全面接入有界 `FdLru` + `pread(..., 0)`，将高频热路径从每次 `openat+fstat+read+close` 降至单次 `pread`，退线程/切应用/停用/还原全量 `close_all()` 零泄漏，遥测暴露 `fd_lru=hits/misses(open)`）。已完成 14 项 Rust 单元测试、`clippy -D warnings` 零告警、x86_64 与 AArch64 (`qemu-aarch64-static`) 全量回归测试及 `cvchg.ko` 6 道离线门禁核验。
 
 ---
 
@@ -99,6 +99,7 @@ v3.3 新增与 ADPF 正交互补的 **纯 Rust 三层核心分配双引擎**（�
 | **层 3 · 单应用 Auto 负载分配** | 借鉴 `QixiaThreads`：支持 `pkg=auto` 与自定义阶梯 `pkg=auto(5:low\|25:perf\|60:prime)`，采用 **6 秒时间加权滑窗 + 核心容量归一化 + 自身负载扣除 (`subtract_self_loads`) + 连续 2 轮确认 + 8 秒迁移驻留防抖**，线程进入静默期自动归还租约 |
 | **双后端与风驰协同** | 非风驰（WALT/EAS）默认隔离 `/dev/cpuset/feathertune/<mask>` + `sched_setaffinity` 双写（读前短路防冗余写，`core_alloc_cpuset=0` 可退纯亲和）；一加风驰（`hmbird_II`）`game_mode=official` 下默认自动让渡（`core_alloc_game_yield=1`），仅对显式配置了独立规则的游戏切至 `prefer_cpu`/`prefer_cluster` 协同 |
 | **停核避让与双基线还原** | 实时过滤离线核与高通 `core_ctl_isolated` 停放核；严禁修改 `SCHED_FIFO/RR/DEADLINE` 线程；切前台 `0s / 1.5s / 5s` 零 eBPF 补扫捕获晚改名线程；首次写入前持久化 `(pid, tid, starttime, orig_aff, orig_cpuset)` 到 `.corealloc.journal`（防子线程继承受控目录污染基线），切出/停用/还原/崩溃后经 `journal-restore` 原子迁回原 Android cpuset 并清理空目录 |
+| **一键引擎预设与 FD LRU 采样（v3.3.1）** | 内置 8 组可选游戏/日常引擎模板（`unity_dual`、`unity_single`、`ue_game`、`ue_render`、`ue_rhi`、`ue_game_rhi`、`anon_top2`、`daily_eco`）及 `clear` 清空，WebUI 单应用弹层按包名标星推荐、按需点选生效（默认不写任何规则）；热路径 `/proc` 采样与 ADPF 共用有界 `FdLru` + `pread(0)` 零重开机制，退线程/切前台/还原全量 `close_all()` 零泄漏 |
 
 ---
 
@@ -177,7 +178,7 @@ v3.3 新增与 ADPF 正交互补的 **纯 Rust 三层核心分配双引擎**（�
 - **硬件拓扑**：运行时自动探测 cpufreq policy、频点表、核心容量与屏幕刷新率，不硬编码机型
 
 ### 安装步骤
-1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v3.3.0.zip`（已装 `v2.1.2+` 可直接在 ROOT 管理器内在线更新），刷入并重启。
+1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v3.3.1.zip`（已装 `v2.1.2+` 可直接在 ROOT 管理器内在线更新），刷入并重启。
    - 覆盖升级会无损保留用户配置，逐键补全缺失配置项（含 `corealloc.conf`）并合并新版游戏名单。
 2. **打开 WebUI**：
    - **KernelSU / SukiSU / APatch**：直接在模块列表点击「WebUI」。
@@ -190,7 +191,9 @@ CTL=/data/adb/modules/feather_tune/bin/ctl.sh
 
 su -c "sh $CTL status"                              # 查看实时场景、上限、ADPF、核心分配、cvchg.ko 状态与日志计数
 su -c "sh $CTL adpf"                                # 查看 ADPF 热裕量、uclamp.min/worker_max、syscall 与原生保帧计数
-su -c "sh $CTL corealloc"                           # 查看核心分配活跃租约、隔离 cpuset、停放核与命中规则
+su -c "sh $CTL corealloc"                           # 查看核心分配活跃租约、隔离 cpuset、停放核、FD LRU 命中与规则
+su -c "sh $CTL corealloc presets"                   # 列出 8 组可选游戏/日常核心分配预设模板
+su -c "sh $CTL corealloc preset com.tencent.tmgp.dfm ue_render" # 一键套用预设（传 clear 清空该应用全部规则）
 su -c "sh $CTL corealloc set com.tencent.mm perf"   # 为单个应用设置包级核心池（支持 perf/low/prime/auto/follow）
 su -c "sh $CTL corealloc add 'com.netease.yyslscn{top2:Thread-}=prime1|prime2'"  # 添加动态 Top-2 规则
 su -c "sh $CTL doctor"                              # 全量环境诊断（拓扑、ADPF、核心分配、WALT、hmbird、cvchg）

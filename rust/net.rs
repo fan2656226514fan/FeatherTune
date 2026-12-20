@@ -695,6 +695,11 @@ fn http_handle_bg(stream: TcpStream, ctx: &ServerCtx) {
             Some(r) => format!("corealloc del {}", r),
             None => return text(&mut s, "400 Bad Request", "err=bad_query\n"),
         },
+        "/corealloc/presets" => "corealloc presets".into(),
+        "/corealloc/preset" => match (q(query, "p"), q(query, "id")) {
+            (Some(p), Some(id)) if pkg_ok(&p) => format!("corealloc preset {} {}", p, id),
+            _ => return text(&mut s, "400 Bad Request", "err=bad_query\n"),
+        },
         "/charge" => "charge".into(),
         "/chglog" => "chglog list".into(),
         "/chglog/read" => format!("chglog read {}", q(query, "f").unwrap_or_else(|| "latest".into())),

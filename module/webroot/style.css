@@ -1469,6 +1469,49 @@
     justify-content: space-between;
     gap: 8px;
   }
+  .sheet-preset-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 4px;
+  }
+  .preset-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .preset-chip {
+    border: 1px solid var(--line);
+    border-radius: var(--r-pill);
+    padding: 5px 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+    background: var(--surface-soft);
+    color: var(--sub);
+    cursor: pointer;
+    transition: transform 0.14s var(--ease-spring), border-color 0.16s ease, background-color 0.16s ease, color 0.16s ease;
+  }
+  .preset-chip:active { transform: scale(0.95); }
+  .preset-chip.rec {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .preset-chip.on {
+    border-color: transparent;
+    background: var(--accent);
+    color: #fff;
+  }
+  .preset-chip.danger {
+    border-color: transparent;
+    background: var(--red-soft);
+    color: var(--red);
+  }
+  .preset-chip:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+    pointer-events: none;
+  }
 
   .tip-banner {
     padding: 13px 15px;

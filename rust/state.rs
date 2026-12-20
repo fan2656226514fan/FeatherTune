@@ -10,8 +10,8 @@
 use std::fs::File;
 use std::time::Instant;
 
-pub const APP_VER: &str = "v3.3.0";
-pub const APP_VC: i32 = 30300;
+pub const APP_VER: &str = "v3.3.1";
+pub const APP_VC: i32 = 30301;
 pub const MAX_POL: usize = 8;
 pub const MAX_RULES: usize = 64;
 pub const MAX_SEEN: usize = 4096;

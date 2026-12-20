@@ -1,7 +1,7 @@
 id=feather_tune
 name=羽量调校 · FeatherTune
-version=v3.3.0
-versionCode=30300
+version=v3.3.1
+versionCode=30301
 author=FeatherTune
 description=Android 15–17 arm64 Google ADPF 主调度、三层核心分配双引擎与多协议 120W 恒压控充（v3.3）。两线程解耦零阻塞架构、单轴 uclamp 非对称 PID + 热裕量闭环、静态/动态 Top-N/Auto 核心分配（隔离 cpuset 双基线可还原 + 风驰自动让渡）及一加 15/13 UFCS/PPS 恒压加速（按需可逆 cvchg.ko 含看门狗）。无需 system 挂载，可与元模块共存。
 updateJson=https://raw.githubusercontent.com/mingzun09/FeatherTune/main/update.json

@@ -1,5 +1,5 @@
 /* ============================================================================
-   羽量调校 · ColorOS 17 Living Flow WebUI 逻辑  (v3.3.0)
+   羽量调校 · ColorOS 17 Living Flow WebUI 逻辑  (v3.3.1)
    ---------------------------------------------------------------------------
    通道策略：
      1. 浏览器托管同源 HTTP（action.sh 带 #token=...）
@@ -84,7 +84,7 @@ function isValidStatus(txt) {
 }
 function isReadOnlyCmd(cmd) {
   return cmd === 'status' || cmd === 'doctor' || cmd === 'adpf' || cmd === 'rules'
-    || cmd === 'corealloc' || cmd === 'corealloc status' || cmd === 'corealloc rules' || cmd.startsWith('corealloc app ')
+    || cmd === 'corealloc' || cmd === 'corealloc status' || cmd === 'corealloc rules' || cmd === 'corealloc presets' || cmd.startsWith('corealloc app ')
     || cmd === 'labels' || cmd === 'apps' || cmd === 'version' || cmd.startsWith('apprule ')
     || cmd.startsWith('log') || cmd === 'chglog list' || cmd.startsWith('chglog read');
 }
@@ -196,6 +196,11 @@ function httpMap(cmd) {
   if (cmd === 'adpf')   return '/adpf';
   if (cmd === 'corealloc' || cmd === 'corealloc status') return '/corealloc';
   if (cmd === 'corealloc rules') return '/corealloc/rules';
+  if (cmd === 'corealloc presets') return '/corealloc/presets';
+  if (cmd.startsWith('corealloc preset ')) {
+    const parts = cmd.split(/\s+/);
+    return `/corealloc/preset?p=${q(parts[2] || '')}&id=${q(parts[3] || '')}`;
+  }
   if (cmd.startsWith('corealloc app ')) return '/corealloc/app?p=' + q(cmd.slice(14).trim());
   if (cmd.startsWith('corealloc set ')) {
     const parts = cmd.split(/\s+/);
@@ -2308,6 +2313,19 @@ function readSheetSnapshot() {
   };
 }
 const CA_SEG_LABEL = { follow: '跟随系统', perf: '性能核（perf）', low: '低功耗（low）', prime: '超大核（prime）', auto: '自动负载分配（auto）' };
+const CA_PRESETS = [
+  { id: 'unity_dual', title: 'Unity 双核', desc: '原神/崩铁/绝区零/金铲铲：UnityMain+UnityGfx 分置双超大核，音频归能效核' },
+  { id: 'unity_single', title: 'Unity 单核', desc: '王者荣耀/碧蓝/FGO：UnityMain 独占超大核，其余线程归性能核' },
+  { id: 'ue_game', title: 'UE Game优先', desc: '鸣潮/和平精英/PUBGM：GameThread→prime1，RenderThread→prime2' },
+  { id: 'ue_render', title: 'UE Render优先', desc: '三角洲行动：RenderThread→prime1，GameThread→prime2' },
+  { id: 'ue_rhi', title: 'UE RHI优先', desc: '无限暖暖/幻塔/堡垒之夜：RHIThread→prime1，GameThread→prime2' },
+  { id: 'ue_game_rhi', title: 'UE Game+RHI', desc: '暗区/尘白/无畏契约/极品飞车：GameThread+RHIThread 分置双超大核' },
+  { id: 'anon_top2', title: '匿名 Top2', desc: '燕云/第五人格/荒野乱斗：动态隔离最重 2 条 Thread- 线程至双超大核' },
+  { id: 'daily_eco', title: '日常省电', desc: '抖音/B站/微信：常规线程限性能核，渲染/UI 线程放行全核' }
+];
+let sheetSuggestedPreset = '';
+let sheetActivePreset = '';
+
 function setSheetCore(caMode, extraHint) {
   const norm = (caMode in CA_SEG_LABEL) ? caMode : 'follow';
   const btns = $$('#sheetCoreSeg button');
@@ -2323,6 +2341,75 @@ function setSheetCore(caMode, extraHint) {
   }
   setText($('#sheetCoreHint'), extraHint || CA_SEG_LABEL[norm] || '跟随系统');
 }
+function renderSheetPresets(suggestedId, activeId, hasRules) {
+  const bar = $('#sheetPresetBar');
+  if (!bar) return;
+  const frag = document.createDocumentFragment();
+  let hintTxt = '风驰游戏默认交还原厂；按需点选模板一键生成规则';
+  CA_PRESETS.forEach((p) => {
+    const isRec = p.id === suggestedId;
+    const isOn = p.id === activeId;
+    const cls = 'preset-chip' + (isOn ? ' on' : (isRec ? ' rec' : ''));
+    const btn = dom('button', cls, isRec ? '★ ' + p.title : p.title);
+    btn.type = 'button';
+    btn.dataset.preset = p.id;
+    btn.title = p.desc;
+    btn.addEventListener('click', () => applySheetPreset(p.id, p.title));
+    frag.appendChild(btn);
+    if (isOn) hintTxt = `已套用「${p.title}」· ${p.desc}`;
+    else if (isRec && !activeId) hintTxt = `推荐「${p.title}」· ${p.desc}（风驰游戏默认让渡，按需选用）`;
+  });
+  const clr = dom('button', 'preset-chip danger', '清空规则');
+  clr.type = 'button';
+  clr.dataset.preset = 'clear';
+  clr.disabled = !hasRules && !activeId;
+  clr.addEventListener('click', () => applySheetPreset('clear', '清空规则'));
+  frag.appendChild(clr);
+  replaceDom(bar, frag);
+  setText($('#sheetPresetHint'), hintTxt);
+}
+function applyCoreInfoToSheet(kv) {
+  const caMode = (kv.mode && kv.mode in CA_SEG_LABEL) ? kv.mode : 'follow';
+  const thrN = parseInt(kv.thread_rules || '0', 10) || 0;
+  const spec = kv.spec || '';
+  const hasRules = kv.found === '1' || thrN > 0 || caMode !== 'follow';
+  if (hasRules) {
+    const hint = kv.mode === 'custom'
+      ? `自定义核池 ${spec}${thrN > 0 ? ' · ' + thrN + ' 条线程规则' : ''}`
+      : `${CA_SEG_LABEL[caMode] || '跟随系统'}${thrN > 0 ? ' · 含 ' + thrN + ' 条线程规则' : ''}`;
+    setSheetCore(caMode, hint);
+  } else {
+    setSheetCore('follow', '跟随系统');
+  }
+  sheetSuggestedPreset = kv.suggested || '';
+  sheetActivePreset = kv.preset || '';
+  renderSheetPresets(sheetSuggestedPreset, sheetActivePreset, hasRules);
+  if (sheetInitial) {
+    sheetInitial = { ...sheetInitial, ca: caMode, thrN };
+  }
+}
+async function applySheetPreset(presetId, title) {
+  if (!sheetPkg) return;
+  if (TRANSPORT === 'demo') {
+    const clearing = presetId === 'clear';
+    sheetActivePreset = clearing ? '' : presetId;
+    setSheetCore(clearing ? 'follow' : 'perf', clearing ? '跟随系统' : `性能核（perf）· 预设 ${title}`);
+    renderSheetPresets(sheetSuggestedPreset, sheetActivePreset, !clearing);
+    if (sheetInitial) sheetInitial = { ...sheetInitial, ca: clearing ? 'follow' : 'perf', thrN: clearing ? 0 : 2 };
+    toast(clearing ? '已清空演示规则' : `已套用预设：${title}`);
+    return;
+  }
+  const pkg = sheetPkg;
+  const reqSeq = sheetReqSeq;
+  if (!await mutate(`corealloc preset ${pkg} ${presetId}`)) return;
+  toast(presetId === 'clear' ? '已清空该应用核心分配规则' : `已套用预设：${title}`);
+  const raw = await api(`corealloc app ${pkg}`);
+  if (reqSeq === sheetReqSeq && sheetPkg === pkg && raw && !/^err=/m.test(raw)) {
+    applyCoreInfoToSheet(parseKV(raw));
+  }
+  loadCoreAllocRules();
+  setTimeout(refresh, 400);
+}
 function openSheet(pkg) {
   sheetPkg = pkg;
   const reqSeq = ++sheetReqSeq;
@@ -2331,8 +2418,11 @@ function openSheet(pkg) {
   const initMode = rec.mode || 'follow';
   setSheetMode(initMode);
   setSheetSliders(100, 100, 0, true);
+  sheetSuggestedPreset = '';
+  sheetActivePreset = '';
   setSheetCore('follow', '跟随系统');
-  sheetInitial = { mode: initMode, perf: 100, prime: 100, floor: 0, threads: true, ca: 'follow' };
+  renderSheetPresets('', '', false);
+  sheetInitial = { mode: initMode, perf: 100, prime: 100, floor: 0, threads: true, ca: 'follow', thrN: 0 };
   $('#appSheet')?.classList.remove('hidden');
 
   if (TRANSPORT !== 'demo' && initMode !== 'follow') {
@@ -2353,16 +2443,7 @@ function openSheet(pkg) {
   if (TRANSPORT !== 'demo') {
     api(`corealloc app ${pkg}`).then((raw) => {
       if (reqSeq !== sheetReqSeq || sheetPkg !== pkg || !raw || /^err=/m.test(raw)) return;
-      const kv = parseKV(raw);
-      if (kv.found !== '1') return;
-      const caMode = (kv.mode && kv.mode in CA_SEG_LABEL) ? kv.mode : 'follow';
-      const thrN = parseInt(kv.thread_rules || '0', 10) || 0;
-      const spec = kv.spec || '';
-      const hint = kv.mode === 'custom'
-        ? `自定义核池 ${spec}${thrN > 0 ? ' · ' + thrN + ' 条线程规则' : ''}`
-        : `${CA_SEG_LABEL[caMode] || '跟随系统'}${thrN > 0 ? ' · 含 ' + thrN + ' 条线程规则' : ''}`;
-      setSheetCore(caMode, hint);
-      sheetInitial = { ...sheetInitial, ca: caMode };
+      applyCoreInfoToSheet(parseKV(raw));
     }).catch(() => {});
   }
 }
@@ -2470,8 +2551,8 @@ $('#sheetClose')?.addEventListener('click', async () => {
 });
 $('#sheetReset')?.addEventListener('click', async () => {
   if (!await saveApp(sheetPkg, 'follow', 100, 100, 0, 1)) return;
-  if (sheetInitial && sheetInitial.ca && sheetInitial.ca !== 'follow') {
-    await mutate(`corealloc set ${sheetPkg} follow`);
+  if (sheetInitial && ((sheetInitial.ca && sheetInitial.ca !== 'follow') || sheetInitial.thrN > 0 || sheetActivePreset)) {
+    await mutate(`corealloc preset ${sheetPkg} clear`);
     loadCoreAllocRules();
   }
   const rec = appListCache.find((a) => a.pkg === sheetPkg);

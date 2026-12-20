@@ -152,6 +152,7 @@ class WebBridgeTests(unittest.TestCase):
                  '/apps', '/labels', '/icon?p=com.test.denied',
                  '/icon?p=com.test.denied&r=force', '/charge?probe=1', '/doctor', '/adpf',
                  '/corealloc', '/corealloc/rules', '/corealloc/app?p=com.test.denied',
+                 '/corealloc/presets', '/corealloc/preset?p=com.test.denied&id=ue_render',
                  '/corealloc/set?p=com.test.denied&s=perf', '/corealloc/add?r=com.test.denied%3Dperf',
                  '/corealloc/del?r=com.test.denied%3Dperf',
                  '/status', '/log', '/rules', '/games')
@@ -633,6 +634,46 @@ function make(hash = '', store = new Map()) {
   assert.equal(g.nodes.get('#caRulesList').children.length, 2);
   assert.equal(g.nodes.get('#caRulesList').children[0].children[0].textContent, 'com.evil{<script>alert(1)</script>}');
   assert.equal(g.nodes.get('#caRulesList').children[1].children[1].className, 'tag t-auto');
+
+  // 回归 12：v3.3.1 核心分配一键预设路由、只读判定、单应用推荐芯片高亮与零 innerHTML 点击落盘
+  assert.equal(g.run("httpMap('corealloc presets')"), '/corealloc/presets');
+  assert.equal(g.run("httpMap('corealloc preset com.tencent.tmgp.dfm ue_render')"), '/corealloc/preset?p=com.tencent.tmgp.dfm&id=ue_render');
+  assert.equal(g.run("isReadOnlyCmd('corealloc presets')"), true);
+  assert.equal(g.run("isReadOnlyCmd('corealloc preset com.tencent.tmgp.dfm ue_render')"), false);
+  const p = make('#token=' + tok64);
+  p.run("TRANSPORT='http';");
+  let presetApplied = false;
+  p.context.fetch = async (url, opts) => {
+    p.requests.push({ url, opts });
+    if (url.includes('/corealloc/preset?p=com.tencent.tmgp.dfm&id=ue_render')) {
+      presetApplied = true;
+      return { ok: true, text: async () => 'ok=preset:com.tencent.tmgp.dfm:ue_render:3\n' };
+    }
+    if (url.includes('/corealloc/app?p=com.tencent.tmgp.dfm')) {
+      return {
+        ok: true,
+        text: async () => presetApplied
+          ? 'found=1\npkg=com.tencent.tmgp.dfm\nmode=perf\nspec=perf\nthread_rules=2\nsuggested=ue_render\npreset=ue_render\n'
+          : 'found=0\npkg=com.tencent.tmgp.dfm\nmode=follow\nspec=\nthread_rules=0\nsuggested=ue_render\npreset=\n'
+      };
+    }
+    return { ok: true, text: async () => '' };
+  };
+  p.run("appListCache=[{pkg:'com.tencent.tmgp.dfm',mode:'follow',game:true,label:'三角洲行动'}]; openSheet('com.tencent.tmgp.dfm');");
+  await new Promise(r => setImmediate(r));
+  const chipsBefore = p.nodes.get('#sheetPresetBar').children;
+  assert.equal(chipsBefore.length, 9);
+  const recChip = chipsBefore.find(c => c.dataset.preset === 'ue_render');
+  assert(recChip && recChip.className.includes('rec') && recChip.textContent.includes('★'));
+  const clrChipBefore = chipsBefore.find(c => c.dataset.preset === 'clear');
+  assert.equal(clrChipBefore.disabled, true);
+  await recChip.listeners.click();
+  await new Promise(r => setImmediate(r));
+  assert(p.requests.some(r => r.url.includes('/corealloc/preset?p=com.tencent.tmgp.dfm&id=ue_render')));
+  const chipsAfter = p.nodes.get('#sheetPresetBar').children;
+  const activeChip = chipsAfter.find(c => c.dataset.preset === 'ue_render');
+  assert(activeChip && activeChip.className.includes('on'));
+  assert.equal(chipsAfter.find(c => c.dataset.preset === 'clear').disabled, false);
 
   console.log('PASS WebUI fragment/session token, authenticated fetch, no false success, string callbacks, errors/timeouts/cleanup, shell quoting, KSU io/bootstrap fast-path, ColorOS 17 restore guard, chglog curve and DOM XSS safety');
 })().catch(e=>{console.error(e);process.exitCode=1;});
