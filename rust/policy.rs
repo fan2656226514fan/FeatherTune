@@ -176,6 +176,8 @@ pub fn apply_profile(name: &str) {
         }
     }
     tune::io_tune(st().c.io_tune != 0 && name != "off");
+    tune::sync_bouncing_guard(name, &gm);
+    tune::sync_game_opt_unlimit(name, &gm);
     st().rt.cur = name.to_string();
     st().rt.app_sig = current_app_sig();
     // ADPF 主调度协同：off / sleep / 非 adpf 游戏档立即释放全部 per-task 投票，避免与风驰冲突
@@ -227,6 +229,7 @@ pub fn restore_sched_only() {
     hmbird::restore();
     freq::release_all();
     tune::io_tune(false);
+    tune::oplus_synergy_restore_all();
     st().rt.sched_paused = true;
     st().rt.cur = "sched_off".into();
     st().rt.reason = "restore-sched".into();
@@ -248,6 +251,7 @@ pub fn restore_all() {
     hmbird::restore();
     freq::release_all();
     tune::io_tune(false);
+    tune::oplus_synergy_restore_all();
     crate::cvchg::cvchg_restore_all();
     charge::charge_restore();
     let left = if crate::cvchg::is_failsafe_guard_active() {
@@ -356,7 +360,10 @@ pub fn evaluate(now: Instant, force: bool) -> Option<Instant> {
             st().rt.burst_until = None;
             crate::adpf::restore_all();
             crate::corealloc::restore_all();
+            tune::oplus_synergy_restore_all();
             update_caps(now);
+        } else {
+            st().rt.cfg_changed = true;
         }
     }
     let (want, fgp) = decide(scr);

@@ -9,7 +9,7 @@ if ! command -v abort >/dev/null 2>&1; then
   return 1 2>/dev/null || exit 1
 fi
 [ -n "${MODPATH:-}" ] || abort "MODPATH 为空，安装环境异常"
-ui_print "- 羽量调校 FeatherTune v3.3.1"
+ui_print "- 羽量调校 FeatherTune v3.3.2"
 ABI=$(getprop ro.product.cpu.abi 2>/dev/null)
 SDK=$(getprop ro.build.version.sdk 2>/dev/null)
 [ "$ABI" = "arm64-v8a" ] || abort "仅支持 arm64-v8a；当前 ABI: ${ABI:-unknown}"
@@ -133,10 +133,10 @@ if [ -f "$CONF" ]; then
     ui_print "- 已补全纯内存一次性属性配置段（默认全关）"
   fi
 fi
-# v3.2 → v3.3 无损补全核心分配双引擎配置键（默认关闭，保留用户已有键值）
+# v3.2 → v3.3 无损补全核心分配双引擎与 OPLUS 内核协同配置键（默认关闭，保留用户已有键值）
 if [ -f "$CONF" ]; then
   ca_missing=""
-  for kv in core_alloc=0 core_alloc_cpuset=1 core_alloc_game_yield=1; do
+  for kv in core_alloc=0 core_alloc_cpuset=1 core_alloc_game_yield=1 core_alloc_skip_self=0 bouncing_guard=0 game_opt_unlimit=0; do
     k=${kv%%=*}
     has_key "$k" || ca_missing="${ca_missing}${kv}
 "
@@ -144,10 +144,10 @@ if [ -f "$CONF" ]; then
   if [ -n "$ca_missing" ]; then
     {
       echo ""
-      echo "# --- v3.3 新增：核心分配双引擎（默认关闭，规则见 corealloc.conf）---"
+      echo "# --- v3.3 新增：核心分配双引擎与 OPLUS 内核按场景协同（默认关闭，规则见 corealloc.conf）---"
       printf '%s' "$ca_missing"
     } >> "$CONF"
-    ui_print "- 已补全 v3.3 核心分配配置项（默认关闭）"
+    ui_print "- 已补全 v3.3 核心分配与内核协同配置项（默认关闭）"
   fi
 fi
 # 合并新版游戏名单（只追加缺失的包名，去 CR 且确保尾部换行，不删除用户条目）

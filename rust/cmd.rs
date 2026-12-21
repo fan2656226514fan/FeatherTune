@@ -47,6 +47,7 @@ pub fn core_status_with_ps(ps_opt: Option<&PowerState>) -> String {
     let adpf_s = crate::adpf::status_lines();
     let ca_s = crate::corealloc::status_lines();
     let props_s = crate::props::status_lines();
+    let oplus_s = tune::oplus_status_lines();
     let cvchg_s = crate::cvchg::status_lines();
 
     let s = &*st();
@@ -136,6 +137,7 @@ pub fn core_status_with_ps(ps_opt: Option<&PowerState>) -> String {
     o.push_str(&adpf_s);
     o.push_str(&ca_s);
     o.push_str(&props_s);
+    o.push_str(&oplus_s);
     o.push_str(&cvchg_s);
     o
 }
@@ -166,6 +168,9 @@ fn volatile(line: &str) -> bool {
         "adpf_syscalls=",
         "core_alloc_leased=",
         "core_alloc_parked=",
+        "oplus_bouncing_node=",
+        "oplus_gameopt_node=",
+        "oplus_skipaff_node=",
         "cvchg_target_ma=",
         "cvchg_ceiling_ma=",
         "cvchg_th_pred=",
@@ -331,6 +336,7 @@ fn cmd_doctor() -> String {
     o.push_str(&crate::adpf::doctor_lines());
     o.push_str(&crate::corealloc::doctor_lines());
     o.push_str(&crate::props::doctor_lines());
+    o.push_str(&tune::oplus_doctor_lines());
     o.push_str(&crate::cvchg::doctor_lines());
     let pid = rdnum(&st().p.pid);
     o.push_str(&format!("daemon pid={} alive={}\n", pid.max(0), b(pid_alive(pid))));

@@ -675,6 +675,16 @@ function make(hash = '', store = new Map()) {
   assert(activeChip && activeChip.className.includes('on'));
   assert.equal(chipsAfter.find(c => c.dataset.preset === 'clear').disabled, false);
 
+  // 回归 13：v3.3.2 OPLUS 原厂内核按场景协同开关与节点状态动态回显
+  g.run("state.cfg_bouncing_guard='1'; state.oplus_bouncing_node='0'; state.oplus_bouncing_act='1'; state.cfg_game_opt_unlimit='1'; state.oplus_gameopt_node='1'; state.oplus_gameopt_act='1'; state.cfg_core_alloc_skip_self='1'; state.oplus_skipaff_node='1'; state.oplus_skipaff_act='1'; render();");
+  assert(g.nodes.get('#bouncingSub').textContent.includes('暂关'));
+  assert(g.nodes.get('#gameOptUnlimitSub').textContent.includes('暂清'));
+  assert(g.nodes.get('#caSkipAffSub').textContent.includes('已激活内核拦截'));
+  g.run("state.oplus_bouncing_node='-1'; state.oplus_gameopt_node='-1'; state.oplus_skipaff_node='-1'; render();");
+  assert(g.nodes.get('#bouncingSub').textContent.includes('无 cpufreq_bouncing'));
+  assert(g.nodes.get('#gameOptUnlimitSub').textContent.includes('自动跳过'));
+  assert(g.nodes.get('#caSkipAffSub').textContent.includes('自动跳过'));
+
   console.log('PASS WebUI fragment/session token, authenticated fetch, no false success, string callbacks, errors/timeouts/cleanup, shell quoting, KSU io/bootstrap fast-path, ColorOS 17 restore guard, chglog curve and DOM XSS safety');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 '''

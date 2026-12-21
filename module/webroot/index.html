@@ -438,10 +438,31 @@
         </div>
         <label class="cos-switch"><input type="checkbox" data-key="core_alloc_game_yield" aria-label="风驰游戏自动让渡" checked><i></i></label>
       </div>
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">拦截游戏自改绑核</span>
+          <span class="row-sub" id="caSkipAffSub">默认关闭；仅核心分配接管游戏期间启用 /proc/game_opt/skip_gameself_setaffinity，阻止游戏覆写亲和性，退出即还原</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="core_alloc_skip_self" aria-label="拦截游戏自改绑核"><i></i></label>
+      </div>
     </section>
 
     <div class="sec-hd"><span>进阶调度项</span></div>
     <section class="surface list-card">
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">满速/ADPF 游戏解除频点弹跳</span>
+          <span class="row-sub" id="bouncingSub">默认关闭；日常保留原厂 cpufreq_bouncing 50ms 抑峰，仅在满速或 ADPF/激进游戏档暂关防掉频，切回即还原</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="bouncing_guard" aria-label="满速与ADPF游戏解除频点弹跳"><i></i></label>
+      </div>
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">非风驰游戏解除 game_opt 限频</span>
+          <span class="row-sub" id="gameOptUnlimitSub">默认关闭；仅 ADPF/激进游戏档暂清 /proc/game_opt 自身限频防双头互搏，不碰温控与官方风驰档</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="game_opt_unlimit" aria-label="非风驰游戏解除game_opt限频"><i></i></label>
+      </div>
       <div class="list-row">
         <div class="row-copy">
           <span class="row-title">线程归位</span>
@@ -585,7 +606,7 @@
         <span class="act-ico green"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg></span>
         <div class="row-copy">
           <span class="row-title">环境诊断</span>
-          <span class="row-sub">拓扑、调速器、hmbird、uclamp 与 cvchg 全量检测</span>
+          <span class="row-sub">拓扑、调速器、hmbird、fqm 限频归因、uclamp 与 cvchg 全量检测</span>
         </div>
         <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
       </button>
@@ -605,7 +626,7 @@
     <section class="surface about-card">
       <div class="about-top">
         <b>羽量调校 · FeatherTune</b>
-        <span class="badge on">v3.3.1</span>
+        <span class="badge on">v3.3.2</span>
       </div>
       <p class="hint">面向 Snapdragon SM8850（一加 15 等）的 Google ADPF 范式主调度、多协议恒压控充与全协议充电曲线记录模块。零第三方 Rust 静态守护进程、持久化 fail-closed 还原日志、ColorOS 17 Living Flow 全新交互界面。</p>
       <p class="hint">兼容 Android 15–17 · KernelSU / SukiSU / Magisk / APatch · 元模块环境<br>控制通道：内核直连 / <code>http://127.0.0.1:7891/</code></p>

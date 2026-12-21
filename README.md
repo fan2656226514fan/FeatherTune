@@ -6,7 +6,7 @@
 
 Zero-dependency Rust Daemon · Google ADPF Per-Task UClamp PID & Thermal Headroom · 3-Tier Core Allocation (`cpuset` + `affinity` / `hmbird`) · Event-Driven (`poll` + `inotify` + `evdev`) · Multi-Protocol 120W CV & Velocity-PI Charging · Live Charging Curve Recorder · ColorOS 17 Living Flow WebUI
 
-[![Version](https://img.shields.io/badge/version-v3.3.1-2563eb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v3.3.2-2563eb.svg)](CHANGELOG.md)
 [![Language](https://img.shields.io/badge/Rust-0_external_crates-dea584.svg)](Cargo.toml)
 [![Target](https://img.shields.io/badge/target-AArch64_static--pie-10b981.svg)](tools/build_arm64.sh)
 [![Android](https://img.shields.io/badge/Android-15--17_(SDK_35--37)-3ddc84.svg)](docs/USAGE.md)
@@ -17,7 +17,7 @@ Zero-dependency Rust Daemon · Google ADPF Per-Task UClamp PID & Thermal Headroo
 </div>
 
 > [!NOTE]
-> **当前版本：v3.3.1**。在 v3.3.0 **三层核心分配双引擎（Core Allocation）** 与一加 15 **UFCS 120W 安全峰值极速爬坡/短时维持** 的基础上，新增两项零侵入可选增强：① **可选游戏/日常核心分配一键预设模板**（内置 8 组经 SM8850 与主流游戏引擎结构验证的预设 + 一键清空，默认绝不写入、风驰游戏保持原厂让渡，WebUI 单应用弹层自动标星推荐并支持 CLI/HTTP 鉴权操作）；② **FD LRU 零重开低开销 `/proc` 采样优化**（`adpf.rs` 与 `corealloc.rs` 全面接入有界 `FdLru` + `pread(..., 0)`，将高频热路径从每次 `openat+fstat+read+close` 降至单次 `pread`，退线程/切应用/停用/还原全量 `close_all()` 零泄漏，遥测暴露 `fd_lru=hits/misses(open)`）。已完成 14 项 Rust 单元测试、`clippy -D warnings` 零告警、x86_64 与 AArch64 (`qemu-aarch64-static`) 全量回归测试及 `cvchg.ko` 6 道离线门禁核验。
+> **当前版本：v3.3.2**。基于一加 15（ColorOS 17）实机 `/proc/oplus_freqreq_monitor/fqm_dump` 采样与 `oplus_bsp_game_opt.ko` 静态反汇编，在 v3.3.1（三层核心分配双引擎 + 8 组可选游戏预设 + `FdLru` 零重开采样 + UFCS 120W 极速爬坡）之上新增 **P0 只读 `freq_qos` 限频归因诊断**（`feather doctor` 按簇直接定位 `URCC/msm_performance`、`cpufreq_bouncing`、`thermal_cdev`、`scmi_limit`、`game_opt` 等限频源）与 **P1/P2 三项默认关闭的 OPLUS 原厂内核按场景协同选项**（`bouncing_guard`、`game_opt_unlimit`、`core_alloc_skip_self`，均严格 Fail-Closed 记入 `.restore.journal`，切场景/息屏/停用/崩溃 100% 原子还原，非一加机型静默跳过）。已完成 15 项 Rust 单元测试、`clippy -D warnings` 零告警、x86_64 与 AArch64 (`qemu-aarch64-static`) 全量回归测试及 `cvchg.ko` 6 道离线门禁核验。
 
 ---
 
@@ -100,6 +100,7 @@ v3.3 新增与 ADPF 正交互补的 **纯 Rust 三层核心分配双引擎**（�
 | **双后端与风驰协同** | 非风驰（WALT/EAS）默认隔离 `/dev/cpuset/feathertune/<mask>` + `sched_setaffinity` 双写（读前短路防冗余写，`core_alloc_cpuset=0` 可退纯亲和）；一加风驰（`hmbird_II`）`game_mode=official` 下默认自动让渡（`core_alloc_game_yield=1`），仅对显式配置了独立规则的游戏切至 `prefer_cpu`/`prefer_cluster` 协同 |
 | **停核避让与双基线还原** | 实时过滤离线核与高通 `core_ctl_isolated` 停放核；严禁修改 `SCHED_FIFO/RR/DEADLINE` 线程；切前台 `0s / 1.5s / 5s` 零 eBPF 补扫捕获晚改名线程；首次写入前持久化 `(pid, tid, starttime, orig_aff, orig_cpuset)` 到 `.corealloc.journal`（防子线程继承受控目录污染基线），切出/停用/还原/崩溃后经 `journal-restore` 原子迁回原 Android cpuset 并清理空目录 |
 | **一键引擎预设与 FD LRU 采样（v3.3.1）** | 内置 8 组可选游戏/日常引擎模板（`unity_dual`、`unity_single`、`ue_game`、`ue_render`、`ue_rhi`、`ue_game_rhi`、`anon_top2`、`daily_eco`）及 `clear` 清空，WebUI 单应用弹层按包名标星推荐、按需点选生效（默认不写任何规则）；热路径 `/proc` 采样与 ADPF 共用有界 `FdLru` + `pread(0)` 零重开机制，退线程/切前台/还原全量 `close_all()` 零泄漏 |
+| **OPLUS 原厂内核按场景协同（v3.3.2）** | `feather doctor` 按需只读解析 `/proc/oplus_freqreq_monitor/fqm_dump` 逐簇归因限频源；提供 3 项默认关闭的可选协同开关（`bouncing_guard` 仅满速/ADPF/激进游戏暂关 50ms 弹跳限频、`game_opt_unlimit` 仅非风驰游戏暂清 `game_opt` 自身限频、`core_alloc_skip_self` 仅核心分配接管游戏期间拦截游戏自改绑核），全部 Fail-Closed 记入 `.restore.journal`，切出/息屏/崩溃 100% 原子还原 |
 
 ---
 
@@ -178,7 +179,7 @@ v3.3 新增与 ADPF 正交互补的 **纯 Rust 三层核心分配双引擎**（�
 - **硬件拓扑**：运行时自动探测 cpufreq policy、频点表、核心容量与屏幕刷新率，不硬编码机型
 
 ### 安装步骤
-1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v3.3.1.zip`（已装 `v2.1.2+` 可直接在 ROOT 管理器内在线更新），刷入并重启。
+1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v3.3.2.zip`（已装 `v2.1.2+` 可直接在 ROOT 管理器内在线更新），刷入并重启。
    - 覆盖升级会无损保留用户配置，逐键补全缺失配置项（含 `corealloc.conf`）并合并新版游戏名单。
 2. **打开 WebUI**：
    - **KernelSU / SukiSU / APatch**：直接在模块列表点击「WebUI」。
@@ -196,12 +197,15 @@ su -c "sh $CTL corealloc presets"                   # 列出 8 组可选游戏/�
 su -c "sh $CTL corealloc preset com.tencent.tmgp.dfm ue_render" # 一键套用预设（传 clear 清空该应用全部规则）
 su -c "sh $CTL corealloc set com.tencent.mm perf"   # 为单个应用设置包级核心池（支持 perf/low/prime/auto/follow）
 su -c "sh $CTL corealloc add 'com.netease.yyslscn{top2:Thread-}=prime1|prime2'"  # 添加动态 Top-2 规则
-su -c "sh $CTL doctor"                              # 全量环境诊断（拓扑、ADPF、核心分配、WALT、hmbird、cvchg）
+su -c "sh $CTL doctor"                              # 全量环境诊断（拓扑、ADPF、核心分配、fqm 限频归因、hmbird、cvchg）
 su -c "sh $CTL charge"                              # 查看电池/端口功率、设备树标定与 cvchg.ko 7/7 kprobe 健康码
 su -c "sh $CTL chglog list"                         # 列出已保存的充电曲线 CSV 会话（支持 read <file|latest> / del <file>）
 su -c "sh $CTL mode auto"                           # 切换模式：auto | daily | battery | game | perf
 su -c "sh $CTL set intensity 50"                    # 调整空闲省电强度（0~100，默认 50）
 su -c "sh $CTL set core_alloc 1"                    # 开启核心分配双引擎（0=关闭并原子迁回原 cpuset）
+su -c "sh $CTL set bouncing_guard 1"                # 可选：满速/ADPF/激进游戏暂关 cpufreq_bouncing（日常保持原厂）
+su -c "sh $CTL set game_opt_unlimit 1"              # 可选：非风驰游戏档暂清 /proc/game_opt 自身限频（不碰温控）
+su -c "sh $CTL set core_alloc_skip_self 1"          # 可选：核心分配接管游戏时阻止游戏自身覆写亲和性
 su -c "sh $CTL set cvchg_enable 1"                  # 开启多协议恒压与温控闭环（0=关闭并交还原厂）
 su -c "sh $CTL set cvchg_peak_boost 1"              # 可选开启 120W 熄屏峰值短时维持（13 道门禁，默认关闭）
 su -c "sh $CTL pkg add <包名>"                       # 将应用加入游戏名单（精确包名）

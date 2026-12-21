@@ -568,6 +568,89 @@ sys.exit(2)
         self.assertEqual(d3.get("debug.hwui.use_hint_manager"), "false")
         self.assertFalse((self.data / ".prop.journal").exists())
 
+    def test_oplus_synergy_fqm_doctor_bouncing_and_gameopt_restore(self):
+        """P0 fqm_dump attribution in doctor + P1 bouncing_guard + P2a game_opt_unlimit strict scene gating, screen-off restore, and SIGKILL journal recovery."""
+        b_dir = self.fake / "sys/module/cpufreq_bouncing/parameters"
+        b_dir.mkdir(parents=True, exist_ok=True)
+        b_en = b_dir / "enable"
+        b_en.write_text("1\n", encoding="utf-8")
+        (b_dir / "trace").write_text("0,1,2361600,3628800,3610460\n", encoding="utf-8")
+        msm_dir = self.fake / "sys/kernel/msm_performance/parameters"
+        msm_dir.mkdir(parents=True, exist_ok=True)
+        (msm_dir / "cpu_max_freq").write_text("0:3033600 6:3129600\n", encoding="utf-8")
+        go_dir = self.fake / "proc/game_opt"
+        go_dir.mkdir(parents=True, exist_ok=True)
+        go_unlim = go_dir / "disable_cpufreq_limit"
+        go_unlim.write_text("0\n", encoding="utf-8")
+        (go_dir / "game_pid").write_text("game_pid=-1\n", encoding="utf-8")
+        fqm_dir = self.fake / "proc/oplus_freqreq_monitor"
+        fqm_dir.mkdir(parents=True, exist_ok=True)
+        (fqm_dir / "fqm_dump").write_text(
+            "cnt, 3\n"
+            "req, index, timestamp, cluster, pid, larget_min, smallest_max, min, max, max_cluster, comm, utc, stack\n"
+            "19640, 2, 200, 0, 2331, 0, 2745600, 0, 3033600, 1, UrccWorker, 2026-12-21 14:07:22.770, freq_qos_update_request<-set_cpu_max_freq [msm_performance]<-sysfs_kf_write\n"
+            "51416, 1, 200, 1, 2331, 0, 3129600, 0, 3129600, 1, UrccWorker, 2026-12-21 14:07:22.770, freq_qos_update_request<-set_cpu_max_freq [msm_performance]<-sysfs_kf_write\n"
+            "81152, 2, 250, 1, 372, 0, 2438400, 0, 4608000, 1, kworker/4:1H, 2026-12-21 14:13:01.744, freq_qos_update_request<-cb_do_boundary_change_work [cpufreq_bouncing]\n",
+            encoding="utf-8",
+        )
+
+        # Start in daily mode with defaults (bouncing_guard=0, game_opt_unlimit=0)
+        self.fg(1111, 5555)
+        self.start("daily")
+        doc = self.cmd("doctor")
+        self.assertIn("fqm_caps=cluster0:3033600[URCC/msm_performance] | cluster1:3129600[URCC/msm_performance]", doc)
+        self.assertIn("msm_perf_cpu_max_freq=0:3033600 6:3129600", doc)
+        self.assertEqual(b_en.read_text().strip(), "1")
+        self.assertEqual(go_unlim.read_text().strip(), "0")
+
+        # Enable both optional synergies -> daily MUST keep stock bouncing=1 and game_opt_unlimit=0
+        self.cmd("set bouncing_guard 1")
+        self.cmd("set game_opt_unlimit 1")
+        self.assertEqual(b_en.read_text().strip(), "1")
+        self.assertEqual(go_unlim.read_text().strip(), "0")
+
+        # Switch to perf mode -> bouncing suppressed (0), game_opt_unlimit still untouched (0)
+        self.cmd("mode perf")
+        self.assertEqual(b_en.read_text().strip(), "0")
+        self.assertEqual(go_unlim.read_text().strip(), "0")
+        self.assertEqual(self.status().get("oplus_bouncing_act"), "1")
+        self.assertEqual(self.status().get("oplus_gameopt_act"), "0")
+
+        # Enter game in official mode -> BOTH restored immediately (never fights stock hmbird)
+        self.fg(1111, 4242)
+        self.cmd("mode auto")
+        wait_for(lambda: self.status().get("profile") == "game", 4, "enter game official")
+        self.assertEqual(b_en.read_text().strip(), "1")
+        self.assertEqual(go_unlim.read_text().strip(), "0")
+
+        # Switch game_mode=adpf -> BOTH engage cleanly
+        self.cmd("set game_mode adpf")
+        self.assertEqual(b_en.read_text().strip(), "0")
+        self.assertEqual(go_unlim.read_text().strip(), "1")
+        st_g = self.status()
+        self.assertEqual(st_g.get("oplus_bouncing_act"), "1")
+        self.assertEqual(st_g.get("oplus_gameopt_act"), "1")
+
+        # Screen off (even with screen_off_saver=0) -> BOTH restored immediately; screen on -> re-engaged
+        self.cmd("set screen_off_saver 0")
+        (self.fake / "sys/class/backlight/panel0-backlight/brightness").write_text("0\n")
+        self.cmd("apply")
+        self.assertEqual(b_en.read_text().strip(), "1")
+        self.assertEqual(go_unlim.read_text().strip(), "0")
+        (self.fake / "sys/class/backlight/panel0-backlight/brightness").write_text("500\n")
+        self.cmd("apply")
+        self.assertEqual(b_en.read_text().strip(), "0")
+        self.assertEqual(go_unlim.read_text().strip(), "1")
+
+        # SIGKILL + journal-restore -> 100% restored to original values
+        self.daemon.kill()
+        self.daemon.wait(timeout=4)
+        self.daemon = None
+        r_jr = subprocess.run([str(self.binary), "journal-restore"], env=self.env, capture_output=True, text=True, timeout=8)
+        self.assertEqual(r_jr.returncode, 0, r_jr.stdout + r_jr.stderr)
+        self.assertEqual(b_en.read_text().strip(), "1")
+        self.assertEqual(go_unlim.read_text().strip(), "0")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

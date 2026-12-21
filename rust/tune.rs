@@ -224,3 +224,291 @@ pub fn io_tune(on: bool) {
         }
     }
 }
+
+// -------------------------------------------------- OPLUS 内核按场景协同 ----
+// 所有写入节点严格 fail-closed 记入 .restore.journal；无节点（非一加机型）静默跳过。
+
+fn bouncing_enable_path() -> String {
+    format!("{}/module/cpufreq_bouncing/parameters/enable", st().p.sys)
+}
+
+fn gameopt_unlimit_path() -> String {
+    format!("{}/game_opt/disable_cpufreq_limit", st().p.proc_)
+}
+
+fn skip_gameself_aff_path() -> String {
+    format!("{}/game_opt/skip_gameself_setaffinity", st().p.proc_)
+}
+
+fn is_oplus_synergy(p: &str) -> bool {
+    p.ends_with("/module/cpufreq_bouncing/parameters/enable")
+        || p.ends_with("/game_opt/disable_cpufreq_limit")
+        || p.ends_with("/game_opt/skip_gameself_setaffinity")
+}
+
+fn apply_journaled_toggle(path: &str, active: bool, target_val: &str, tag: &str) {
+    if !active {
+        if journal::has(path) {
+            journal::restore_where(|p| p == path);
+            logv(&format!("oplus: 已还原 {}", tag));
+        }
+        return;
+    }
+    if !exists(path) {
+        return;
+    }
+    let Some(cur) = rdline(path) else { return };
+    if cur == target_val {
+        return;
+    }
+    if !writable(path) || !journal::record_current(path) {
+        return;
+    }
+    if wrp(path, target_val) {
+        logv(&format!("oplus: {} 设为 {}（原值 {} 已入账）", tag, target_val, cur));
+    }
+}
+
+/// P1: 仅在 perf 满速或 game(adpf/aggressive) 场景暂关 cpufreq_bouncing 50ms 弹跳限频；
+/// 日常/省电/熄屏/官方风驰档立即按日志还原原厂开启态（绝不触碰任何温控节点）。
+pub fn sync_bouncing_guard(scene: &str, game_mode: &str) {
+    let want = st().c.enable != 0
+        && st().c.bouncing_guard != 0
+        && !st().rt.sched_paused
+        && st().rt.screen
+        && (scene == "perf" || (scene == "game" && matches!(game_mode, "adpf" | "aggressive")));
+    apply_journaled_toggle(&bouncing_enable_path(), want, "0", "cpufreq_bouncing");
+}
+
+/// P2a: 仅在非 official 游戏档（adpf/aggressive）暂清 oplus_bsp_game_opt 自身 freq_qos 限频，
+/// 防止与 FeatherTune ADPF 闭环双头限频互搏；退出后写回原值触发内核 __freq_qos_request_restore。
+pub fn sync_game_opt_unlimit(scene: &str, game_mode: &str) {
+    let want = st().c.enable != 0
+        && st().c.game_opt_unlimit != 0
+        && !st().rt.sched_paused
+        && st().rt.screen
+        && scene == "game"
+        && matches!(game_mode, "adpf" | "aggressive");
+    apply_journaled_toggle(&gameopt_unlimit_path(), want, "1", "game_opt/disable_cpufreq_limit");
+}
+
+/// P2b: 核心分配接管游戏线程期间，可选开启内核 sched_setaffinity_early_hook 阻止游戏自身覆写绑核
+/// （实机反汇编确认：仅当 current->tgid == p->tgid == game_pid 时跳过，外部 root 守护完全放行）。
+pub fn sync_skip_gameself_affinity(active: bool) {
+    let want = active
+        && st().c.enable != 0
+        && st().c.core_alloc != 0
+        && st().c.core_alloc_skip_self != 0
+        && !st().rt.sched_paused
+        && st().rt.screen;
+    apply_journaled_toggle(&skip_gameself_aff_path(), want, "1", "game_opt/skip_gameself_setaffinity");
+}
+
+pub fn oplus_synergy_restore_all() {
+    journal::restore_where(is_oplus_synergy);
+}
+
+fn read_tri_flag(path: &str) -> i32 {
+    if !exists(path) {
+        return -1;
+    }
+    match rdline(path).as_deref() {
+        Some("1") | Some("Y") | Some("y") => 1,
+        Some("0") | Some("N") | Some("n") => 0,
+        _ => -1,
+    }
+}
+
+pub fn oplus_status_lines() -> String {
+    let c = &st().c;
+    let bp = bouncing_enable_path();
+    let gp = gameopt_unlimit_path();
+    let sp = skip_gameself_aff_path();
+    format!(
+        "cfg_bouncing_guard={}\ncfg_game_opt_unlimit={}\ncfg_core_alloc_skip_self={}\noplus_bouncing_node={}\noplus_bouncing_act={}\noplus_gameopt_node={}\noplus_gameopt_act={}\noplus_skipaff_node={}\noplus_skipaff_act={}\n",
+        c.bouncing_guard,
+        c.game_opt_unlimit,
+        c.core_alloc_skip_self,
+        read_tri_flag(&bp),
+        journal::has(&bp) as i32,
+        read_tri_flag(&gp),
+        journal::has(&gp) as i32,
+        read_tri_flag(&sp),
+        journal::has(&sp) as i32,
+    )
+}
+
+// -------------------------------------------- P0: fqm_dump 实时限频归因 ----
+fn classify_fqm_source(comm: &str, stack: &str) -> String {
+    if stack.contains("msm_performance") {
+        if comm.contains("Urcc") || comm.contains("Uah") {
+            "URCC/msm_performance".into()
+        } else {
+            format!("msm_performance({})", comm)
+        }
+    } else if stack.contains("cpufreq_bouncing") {
+        "cpufreq_bouncing".into()
+    } else if stack.contains("qti_cpufreq_cdev") || stack.contains("cpufreq_cdev") {
+        "thermal_cdev".into()
+    } else if stack.contains("scmi_limit_notify_cb") {
+        "scmi_limit".into()
+    } else if stack.contains("oplus_bsp_game_opt") {
+        "game_opt".into()
+    } else if stack.contains("store_scaling_max_freq") {
+        format!("sysfs({})", comm)
+    } else {
+        comm.to_string()
+    }
+}
+
+/// 纯只读解析 `/proc/oplus_freqreq_monitor/fqm_dump`，按集群汇总当前真实生效的限频归因。
+/// 返回每簇限频源列表 `(cluster, [(max_khz, source_label)])`（已按频率升序排列，最紧限频在前）。
+pub fn parse_fqm_caps(raw: &str, cluster_hw_max: &[i64]) -> Vec<(usize, Vec<(i64, String)>)> {
+    use std::collections::BTreeMap;
+    // key = (cluster, req_id) -> (ts, idx, max_khz, source)
+    let mut latest: BTreeMap<(usize, u64), (u64, u64, i64, String)> = BTreeMap::new();
+    for line in raw.lines() {
+        let s = line.trim();
+        if s.is_empty() || s.starts_with("cnt") || s.starts_with("req,") {
+            continue;
+        }
+        let mut it = s.splitn(13, ',');
+        let Some(req_s) = it.next() else { continue };
+        let Some(idx_s) = it.next() else { continue };
+        let Some(ts_s) = it.next() else { continue };
+        let Some(cl_s) = it.next() else { continue };
+        let _pid = it.next();
+        let _lmin = it.next();
+        let _smax = it.next();
+        let _min = it.next();
+        let Some(max_s) = it.next() else { continue };
+        let _mcl = it.next();
+        let Some(comm_s) = it.next() else { continue };
+        let _utc = it.next();
+        let stack_s = it.next().unwrap_or("");
+        let (Ok(req), Ok(idx), Ok(ts), Ok(cl), Ok(max_khz)) = (
+            req_s.trim().parse::<u64>(),
+            idx_s.trim().parse::<u64>(),
+            ts_s.trim().parse::<u64>(),
+            cl_s.trim().parse::<usize>(),
+            max_s.trim().parse::<i64>(),
+        ) else {
+            continue;
+        };
+        if max_khz <= 0 || cl >= 8 {
+            continue; // max=0 属于 MIN 请求，跳过
+        }
+        let key = (cl, req);
+        let replace = match latest.get(&key) {
+            Some(&(pts, pidx, _, _)) => (ts, idx) >= (pts, pidx),
+            None => true,
+        };
+        if replace {
+            let src = classify_fqm_source(comm_s.trim(), stack_s.trim());
+            latest.insert(key, (ts, idx, max_khz, src));
+        }
+    }
+
+    let mut per_cl: BTreeMap<usize, BTreeMap<String, i64>> = BTreeMap::new();
+    for (&(cl, _), &(_, _, max_khz, ref src)) in latest.iter() {
+        if max_khz >= 2_000_000_000 {
+            continue; // INT_MAX 未限频哨兵
+        }
+        let hw_max = cluster_hw_max.get(cl).copied().unwrap_or(0);
+        if hw_max > 0 && max_khz >= hw_max {
+            continue; // 等于或高于该簇硬件满频，说明未压频
+        }
+        let entry = per_cl.entry(cl).or_default().entry(src.clone()).or_insert(max_khz);
+        if max_khz < *entry {
+            *entry = max_khz;
+        }
+    }
+
+    let mut out = Vec::new();
+    for (cl, map) in per_cl {
+        let mut items: Vec<(i64, String)> = map.into_iter().map(|(src, f)| (f, src)).collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        out.push((cl, items));
+    }
+    out
+}
+
+/// 生成 `feather doctor` 的 OPLUS 内核协同与只读限频归因诊断段（仅按需诊断时读取，平常零开销）
+pub fn oplus_doctor_lines() -> String {
+    let bp = bouncing_enable_path();
+    let gp = gameopt_unlimit_path();
+    let sp = skip_gameself_aff_path();
+    let msm_p = format!("{}/kernel/msm_performance/parameters/cpu_max_freq", st().p.sys);
+    let fqm_p = format!("{}/oplus_freqreq_monitor/fqm_dump", st().p.proc_);
+    let has_any = exists(&bp) || exists(&gp) || exists(&sp) || exists(&msm_p) || exists(&fqm_p);
+    if !has_any {
+        return String::new();
+    }
+    let mut o = format!(
+        "oplus_kernel bouncing_node={} guard={} act={} | game_opt_unlimit_node={} cfg={} act={} | skip_gameself_aff_node={} cfg={} act={}\n",
+        read_tri_flag(&bp),
+        st().c.bouncing_guard,
+        journal::has(&bp) as i32,
+        read_tri_flag(&gp),
+        st().c.game_opt_unlimit,
+        journal::has(&gp) as i32,
+        read_tri_flag(&sp),
+        st().c.core_alloc_skip_self,
+        journal::has(&sp) as i32,
+    );
+    if let Some(tr) = rdline(&format!("{}/module/cpufreq_bouncing/parameters/trace", st().p.sys)) {
+        o.push_str(&format!("  cpufreq_bouncing_trace={}\n", tr));
+    }
+    if let Some(mp) = rdline(&msm_p) {
+        o.push_str(&format!("  msm_perf_cpu_max_freq={}\n", mp));
+    }
+    if let Some(gpid) = rdline(&format!("{}/game_opt/game_pid", st().p.proc_)) {
+        o.push_str(&format!("  game_opt_pid={}\n", gpid));
+    }
+    if exists(&fqm_p) {
+        if let Ok(bytes) = std::fs::read(&fqm_p) {
+            let lim = bytes.len().min(256 * 1024);
+            let raw = String::from_utf8_lossy(&bytes[..lim]);
+            let hw_max: Vec<i64> = st().pol.iter().map(|p| p.max).collect();
+            let caps = parse_fqm_caps(&raw, &hw_max);
+            if caps.is_empty() {
+                o.push_str("  fqm_caps=none (unrestricted)\n");
+            } else {
+                let parts: Vec<String> = caps
+                    .into_iter()
+                    .map(|(cl, items)| {
+                        let s: Vec<String> = items.into_iter().map(|(f, src)| format!("{}[{}]", f, src)).collect();
+                        format!("cluster{}:{}", cl, s.join(","))
+                    })
+                    .collect();
+                o.push_str(&format!("  fqm_caps={}\n", parts.join(" | ")));
+            }
+        }
+    }
+    o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fqm_parser_attributes_urcc_bouncing_and_ignores_released_or_min() {
+        let sample = "\
+cnt, 4
+req, index, timestamp, cluster, pid, larget_min, smallest_max, min, max, max_cluster, comm, utc, stack
+19640, 1, 100, 0, 2331, 0, 2745600, 0, 3628800, 1, UrccWorker, 2026-12-21 14:07:22.225, freq_qos_update_request<-set_cpu_max_freq [msm_performance]<-kobj_attr_store<-sysfs_kf_write
+19640, 2, 200, 0, 2331, 0, 2745600, 0, 3033600, 1, UrccWorker, 2026-12-21 14:07:22.770, freq_qos_update_request<-set_cpu_max_freq [msm_performance]<-kobj_attr_store<-sysfs_kf_write
+51416, 1, 200, 1, 2331, 0, 3129600, 0, 3129600, 1, UrccWorker, 2026-12-21 14:07:22.770, freq_qos_update_request<-set_cpu_max_freq [msm_performance]<-kobj_attr_store<-sysfs_kf_write
+81152, 1, 150, 1, 372, 0, 2438400, 0, 2438400, 1, kworker/4:1H, 2026-12-21 14:12:24.832, freq_qos_update_request<-cb_do_boundary_change_work [cpufreq_bouncing]<-process_scheduled_works
+81152, 2, 250, 1, 372, 0, 2438400, 0, 4608000, 1, kworker/4:1H, 2026-12-21 14:13:01.744, freq_qos_update_request<-cb_do_boundary_change_work [cpufreq_bouncing]<-process_scheduled_works
+30296, 1, 260, 0, 372, 787200, 0, 787200, 0, 1, kworker/4:1H, 2026-12-21 14:07:34.947, freq_qos_update_request<-update_policy_online [sched_walt]
+13944, 0, 10, 0, 768, 0, 2147483647, 0, 2147483647, 1, modprobe, 1970-06-22 06:15:31.637, freq_qos_add_request<-__cpufreq_limits_init [oplus_bsp_game_opt]
+";
+        let caps = parse_fqm_caps(sample, &[3_628_800, 4_608_000]);
+        assert_eq!(caps.len(), 2);
+        assert_eq!(caps[0], (0, vec![(3_033_600, "URCC/msm_performance".into())]));
+        // cpufreq_bouncing 已恢复到 4608000（hw_max），因此 cluster1 仅保留仍生效的 URCC 3129600
+        assert_eq!(caps[1], (1, vec![(3_129_600, "URCC/msm_performance".into())]));
+    }
+}

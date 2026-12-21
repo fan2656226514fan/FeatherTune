@@ -2,6 +2,19 @@
 
 版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，ADPF 主调度设计见 [ADPF_v3.md](docs/ADPF_v3.md)，v2 重构依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)。
 
+## v3.3.2 · 2026-12-21
+
+基于一加 15（ColorOS 17）实机 `/proc/oplus_freqreq_monitor/fqm_dump` 采样与 `oplus_bsp_game_opt.ko` 静态反汇编，新增 **只读 `freq_qos` 限频归因诊断** 与 **3 项默认关闭的 OPLUS 原厂内核按场景协同选项**（全部严格 Fail-Closed 记入 `.restore.journal`，切场景/息屏/停用/卸载/`SIGKILL` 崩溃均 100% 原子还原，非一加机型静默跳过）：
+
+- **P0 · 只读内核限频归因诊断（零常驻开销）**（[`rust/tune.rs`](rust/tune.rs)、[`rust/cmd.rs`](rust/cmd.rs)）：
+  - `feather doctor` 与 WebUI「环境诊断」按需解析 `/proc/oplus_freqreq_monitor/fqm_dump`、`/sys/kernel/msm_performance/parameters/cpu_max_freq`、`cpufreq_bouncing` 与 `/proc/game_opt/game_pid`，直接按集群定位当前实际限频发起者（如 `URCC/msm_performance`、`cpufreq_bouncing`、`thermal_cdev`、`scmi_limit`、`game_opt` 或 `sysfs(...)`）。
+- **P1 · `cpufreq_bouncing` 场景感知协同（`bouncing_guard=0/1`，默认关闭）**（[`rust/tune.rs`](rust/tune.rs)、[`rust/policy.rs`](rust/policy.rs)）：
+  - 日常/省电/熄屏及游戏 `official` 风驰档始终保留原厂 `cpufreq_bouncing` 50ms 瞬时抑峰；仅在用户开启开关并切至 `perf`（满速）或 `game_mode=adpf/aggressive` 时暂设 `/sys/module/cpufreq_bouncing/parameters/enable=0` 防重负载掉频，退出/息屏即刻还原原值（绝不触碰任何温控节点）。
+- **P2 · 非风驰游戏档与核心分配可选内核协同（默认关闭）**（[`rust/tune.rs`](rust/tune.rs)、[`rust/policy.rs`](rust/policy.rs)、[`rust/corealloc.rs`](rust/corealloc.rs)）：
+  - `game_opt_unlimit=0/1`：仅在 `game_mode=adpf/aggressive` 期间暂设 `/proc/game_opt/disable_cpufreq_limit=1`（反汇编确认仅清零 `game_opt` 自身限频，不碰温控与 URCC），退出写回 `0` 触发内核 `__freq_qos_request_restore`；
+  - `core_alloc_skip_self=0/1`：仅在核心分配已持有游戏线程租约期间启用 `/proc/game_opt/skip_gameself_setaffinity=1`（反汇编 `sched_setaffinity_early_hook` 确认仅拦截游戏进程自身覆写亲和性，外部 root 守护完全放行），退出/清空租约立即还原。
+- **WebUI、配置迁移与回归验证**：[`module/webroot/index.html`](module/webroot/index.html) / [`app.js`](module/webroot/app.js)「调度」页新增 3 项开关与实时节点存在/激活回显；[`module/customize.sh`](module/customize.sh) 无损补全缺失配置键；[`rust/tune.rs`](rust/tune.rs) 新增 `fqm_dump` 解析单元测试，[`tests/test_policy_regressions.py`](tests/test_policy_regressions.py)（第 20 项）、[`tests/test_corealloc_regressions.py`](tests/test_corealloc_regressions.py)（第 9 项）与 [`tests/test_web_bridge.py`](tests/test_web_bridge.py)（第 13 项）新增完整端到端与崩溃恢复回归。
+
 ## v3.3.1 · 2026-12-20
 
 新增**可选游戏/日常核心分配一键预设模板**与 **FD LRU 零重开低开销 `/proc` 采样优化**（默认零侵入、100% 可还原）：

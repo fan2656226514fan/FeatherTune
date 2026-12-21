@@ -868,6 +868,7 @@ pub fn restore_all() {
     st().ca.delayed_scans.clear();
     st().ca.next_due = None;
     st().ca.fd_lru.close_all();
+    crate::tune::sync_skip_gameself_affinity(false);
     st().ca.mode_label = if st().c.enable == 0 || st().c.core_alloc == 0 {
         "off".into()
     } else {
@@ -1192,6 +1193,7 @@ pub fn tick(now: Instant) {
         if !st().ca.leases.is_empty() || !st().ca.active_pkg.is_empty() {
             restore_all();
         }
+        crate::tune::sync_skip_gameself_affinity(false);
         st().ca.mode_label = if st().c.enable == 0 || st().c.core_alloc == 0 { "off".into() } else { "idle".into() };
         st().ca.next_due = None;
         return;
@@ -1203,6 +1205,7 @@ pub fn tick(now: Instant) {
         if !st().ca.leases.is_empty() {
             restore_all();
         }
+        crate::tune::sync_skip_gameself_affinity(false);
         st().ca.mode_label = "idle".into();
         st().ca.next_due = None;
         return;
@@ -1216,6 +1219,7 @@ pub fn tick(now: Instant) {
         if !st().ca.leases.is_empty() {
             restore_all();
         }
+        crate::tune::sync_skip_gameself_affinity(false);
         st().ca.mode_label = "yield_hmbird".into();
         st().ca.backend = "none".into();
         st().ca.next_due = None;
@@ -1253,6 +1257,7 @@ pub fn tick(now: Instant) {
         if !st().ca.leases.is_empty() {
             restore_all();
         }
+        crate::tune::sync_skip_gameself_affinity(false);
         st().ca.mode_label = "idle".into();
         st().ca.backend = "none".into();
         st().ca.next_due = None;
@@ -1535,6 +1540,8 @@ pub fn tick(now: Instant) {
         "static".into()
     };
     let _ = desired_tids;
+    let skip_self_want = !st().ca.leases.is_empty() && (st().rt.cur == "game" || crate::cfg::is_game(&pkg));
+    crate::tune::sync_skip_gameself_affinity(skip_self_want);
 
     let interval = Duration::from_secs(if need_dynamic { 1 } else { 3 });
     st().ca.next_due = Some(now + interval);

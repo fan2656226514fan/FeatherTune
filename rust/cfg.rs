@@ -80,6 +80,9 @@ const KEYS: &[(&str, Kind)] = &[
     ("core_alloc", Kind::Bool),
     ("core_alloc_cpuset", Kind::Bool),
     ("core_alloc_game_yield", Kind::Bool),
+    ("core_alloc_skip_self", Kind::Bool),
+    ("bouncing_guard", Kind::Bool),
+    ("game_opt_unlimit", Kind::Bool),
 ];
 
 fn int_ok(v: &str, lo: i64, hi: i64) -> bool {
@@ -196,6 +199,9 @@ fn clamp_cfg(c: &mut Cfg) {
     c.core_alloc = if c.core_alloc != 0 { 1 } else { 0 };
     c.core_alloc_cpuset = if c.core_alloc_cpuset != 0 { 1 } else { 0 };
     c.core_alloc_game_yield = if c.core_alloc_game_yield != 0 { 1 } else { 0 };
+    c.core_alloc_skip_self = if c.core_alloc_skip_self != 0 { 1 } else { 0 };
+    c.bouncing_guard = if c.bouncing_guard != 0 { 1 } else { 0 };
+    c.game_opt_unlimit = if c.game_opt_unlimit != 0 { 1 } else { 0 };
     if !["auto", "daily", "battery", "game", "perf", "sleep"].contains(&c.mode.as_str()) {
         c.mode = "auto".into();
     }
@@ -289,6 +295,9 @@ pub fn cfg_load() -> bool {
                 "core_alloc" => c.core_alloc = b(0),
                 "core_alloc_cpuset" => c.core_alloc_cpuset = b(1),
                 "core_alloc_game_yield" => c.core_alloc_game_yield = b(1),
+                "core_alloc_skip_self" => c.core_alloc_skip_self = b(0),
+                "bouncing_guard" => c.bouncing_guard = b(0),
+                "game_opt_unlimit" => c.game_opt_unlimit = b(0),
                 // v1.x 已移除的功能：温度伪装（安全风险）、游戏 cpuset（风驰下无效）、GPU 空操作
                 "accel_ctrl" | "accel_tbat" | "accel_stop_temp" | "accel_resume_temp" | "accel_gentle"
                 | "accel_gauge" | "game_bg_cpus" | "gpu_tune"

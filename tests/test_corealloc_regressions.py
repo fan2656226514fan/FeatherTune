@@ -500,6 +500,45 @@ class CoreAllocTests(unittest.TestCase):
         self.assertIsNotNone(m_clr, doc_clr)
         self.assertEqual(int(m_clr.group(3)), 0, doc_clr)
 
+    def test_09_skip_gameself_setaffinity_lifecycle_and_journal_restore(self):
+        """P2b: core_alloc_skip_self activates /proc/game_opt/skip_gameself_setaffinity ONLY when leasing a game and restores cleanly on disable or SIGKILL journal-restore."""
+        skip_node = self.fake.proc / "game_opt/skip_gameself_setaffinity"
+        write_text(skip_node, "0\n")
+        write_text(self.fake.proc / "game_opt/game_pid", "game_pid=9600\n")
+
+        # 1. Non-game app leased -> skip_gameself_setaffinity MUST remain 0
+        self.fake.set_fg_app(9601, "com.tencent.mm", [(9601, "Main", 10, 7001, 0, "/top-app")])
+        self.start_daemon()
+        self.cli("corealloc", "set", "com.tencent.mm", "perf")
+        self.cli("set", "core_alloc", "1")
+        self.cli("set", "core_alloc_skip_self", "1")
+        self.assertEqual(read_text(skip_node), "0")
+
+        # 2. Switch to game with explicit rule -> leased -> skip_gameself_setaffinity flips to 1
+        self.fake.set_fg_app(
+            9600,
+            "com.netease.yyslscn",
+            [(9600, "Main", 30, 7002, 7, "/top-app")],
+        )
+        self.cli("corealloc", "set", "com.netease.yyslscn", "perf")
+        self.cli("apply")
+        self.assertEqual(read_text(skip_node), "1")
+        self.assertEqual(self.kv("status").get("oplus_skipaff_act"), "1")
+
+        # 3. Disable core_alloc_skip_self -> immediately restores 0
+        self.cli("set", "core_alloc_skip_self", "0")
+        self.assertEqual(read_text(skip_node), "0")
+
+        # 4. Re-enable, SIGKILL daemon, and verify journal-restore resets skip_gameself_setaffinity back to 0
+        self.cli("set", "core_alloc_skip_self", "1")
+        self.assertEqual(read_text(skip_node), "1")
+        self.proc.kill()
+        self.proc.wait()
+        self.proc = None
+        out = self.cli("journal-restore")
+        self.assertIn("restored=", out)
+        self.assertEqual(read_text(skip_node), "0")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

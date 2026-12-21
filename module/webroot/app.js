@@ -1,5 +1,5 @@
 /* ============================================================================
-   羽量调校 · ColorOS 17 Living Flow WebUI 逻辑  (v3.3.1)
+   羽量调校 · ColorOS 17 Living Flow WebUI 逻辑  (v3.3.2)
    ---------------------------------------------------------------------------
    通道策略：
      1. 浏览器托管同源 HTTP（action.sh 带 #token=...）
@@ -44,6 +44,9 @@ const MOCK_STATE = {
   adpf_active: '1', adpf_mode: 'daily', adpf_uclamp_min: '0', adpf_worker_max: '512',
   adpf_jank: 'light', adpf_headroom: '96', adpf_crit_tids: '4', adpf_work_tids: '6',
   cfg_core_alloc: '0', cfg_core_alloc_cpuset: '1', cfg_core_alloc_game_yield: '1',
+  cfg_core_alloc_skip_self: '0', cfg_bouncing_guard: '0', cfg_game_opt_unlimit: '0',
+  oplus_bouncing_node: '1', oplus_bouncing_act: '0', oplus_gameopt_node: '0', oplus_gameopt_act: '0',
+  oplus_skipaff_node: '0', oplus_skipaff_act: '0',
   core_alloc_mode: 'off', core_alloc_backend: 'none', core_alloc_pkg: '',
   core_alloc_leased: '0', core_alloc_rules: '2', core_alloc_parked: '0x0',
   games: '328'
@@ -785,7 +788,10 @@ function render() {
     prop_sf_adpf: state.cfg_prop_sf_adpf, prop_hwui_hint: state.cfg_prop_hwui_hint,
     prop_adreno_no_aff: state.cfg_prop_adreno_no_aff,
     core_alloc: state.cfg_core_alloc, core_alloc_cpuset: state.cfg_core_alloc_cpuset,
-    core_alloc_game_yield: state.cfg_core_alloc_game_yield
+    core_alloc_game_yield: state.cfg_core_alloc_game_yield,
+    core_alloc_skip_self: state.cfg_core_alloc_skip_self,
+    bouncing_guard: state.cfg_bouncing_guard,
+    game_opt_unlimit: state.cfg_game_opt_unlimit
   };
   $$('.cos-switch input').forEach((el) => {
     const k = el.dataset.key;
@@ -835,6 +841,34 @@ function render() {
           ? `${CA_MODE_CN[caMode] || caMode} · ${caPkg || '前台'} · 租约 ${caLeased} 线程 · ${caBack}（规则 ${caRules} 条）`
           : `已启用待命（已加载 ${caRules} 条规则；请在「应用」页为目标应用分配核心）`);
   }
+
+  // OPLUS 原厂内核按场景协同实时状态（无节点时自动标注，绝不误报）
+  const bNode = state.oplus_bouncing_node;
+  setText($('#bouncingSub'), bNode === '-1'
+    ? '当前设备无 cpufreq_bouncing 节点（仅一加/OPLUS 内核支持，自动跳过）'
+    : state.cfg_bouncing_guard === '1'
+      ? (state.oplus_bouncing_act === '1'
+        ? 'cpufreq_bouncing 已在本场景暂关（原值已入还原日志，退出/息屏自动恢复）'
+        : `已启用待命（当前节点=${bNode === '1' ? '开启' : '关闭'}；日常保留原厂抑峰，进满速或 ADPF/激进游戏档才暂关）`)
+      : `默认关闭（当前原厂节点=${bNode === '1' ? '开启' : (bNode === '0' ? '关闭' : '未探测')}）；仅满速/ADPF/激进游戏档暂关 50ms 弹跳限频`);
+
+  const gNode = state.oplus_gameopt_node;
+  setText($('#gameOptUnlimitSub'), gNode === '-1'
+    ? '当前设备无 /proc/game_opt/disable_cpufreq_limit 节点（自动跳过）'
+    : state.cfg_game_opt_unlimit === '1'
+      ? (state.oplus_gameopt_act === '1'
+        ? 'game_opt 自身限频已在本游戏档暂清（不碰温控，切出立即恢复）'
+        : '已启用待命；仅在 ADPF/激进游戏档暂清 game_opt 自身限频，官方风驰档不触碰')
+      : '默认关闭；仅 ADPF/激进游戏档暂清 /proc/game_opt 自身限频防双头互搏，不碰温控与官方风驰档');
+
+  const sNode = state.oplus_skipaff_node;
+  setText($('#caSkipAffSub'), sNode === '-1'
+    ? '当前设备无 /proc/game_opt/skip_gameself_setaffinity 节点（自动跳过）'
+    : state.cfg_core_alloc_skip_self === '1'
+      ? (state.oplus_skipaff_act === '1'
+        ? '已激活内核拦截：阻止当前游戏进程覆写亲和性，外部核心分配照常放行'
+        : '已启用待命；仅在核心分配接管游戏线程期间激活，退出立即还原')
+      : '默认关闭；仅核心分配接管游戏期间启用 skip_gameself_setaffinity，阻止游戏覆写亲和性，退出即还原');
 
   // ADPF 主调度闭环
   const adpfEl = $('#stAdpf');

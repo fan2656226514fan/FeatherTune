@@ -10,8 +10,8 @@
 use std::fs::File;
 use std::time::Instant;
 
-pub const APP_VER: &str = "v3.3.1";
-pub const APP_VC: i32 = 30301;
+pub const APP_VER: &str = "v3.3.2";
+pub const APP_VC: i32 = 30302;
 pub const MAX_POL: usize = 8;
 pub const MAX_RULES: usize = 64;
 pub const MAX_SEEN: usize = 4096;
@@ -166,6 +166,10 @@ pub struct Cfg {
     pub core_alloc: i32,
     pub core_alloc_cpuset: i32,
     pub core_alloc_game_yield: i32,
+    pub core_alloc_skip_self: i32,
+    // OPLUS 内核按场景可选协同（默认全部关闭，写入前 fail-closed 记入 .restore.journal，退出/停用/崩溃自动还原）
+    pub bouncing_guard: i32,
+    pub game_opt_unlimit: i32,
 }
 
 impl Default for Cfg {
@@ -234,6 +238,9 @@ impl Default for Cfg {
             core_alloc: 0,
             core_alloc_cpuset: 1,
             core_alloc_game_yield: 1,
+            core_alloc_skip_self: 0,
+            bouncing_guard: 0,
+            game_opt_unlimit: 0,
         }
     }
 }
