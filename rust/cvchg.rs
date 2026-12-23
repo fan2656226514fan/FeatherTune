@@ -79,9 +79,15 @@ const PWR_GLITCH_LOW_IBAT_MA: i64 = 500; // ibat 骤降到几百 mA 即判毛刺
 const PWR_GLITCH_RECOVER_VBUS_MV: i64 = 7000; // 电源恢复判定：vbus 回到高压
 const PWR_GLITCH_RECOVER_IBAT_MA: i64 = 800; // 电源恢复判定：电流回到正常水平
 const PWR_GLITCH_TICK_MS: u64 = 500; // 毛刺活跃期的快速复查周期
+// 真机 00:18:58 实测：第 3 次伪插拔恢复 27s 后才出现 type=0（延迟重协商/延迟 PROTO_LOST），
+// 超出 9s 容错宽限窗；因此在最近一次毛刺后额外保留一段「会话保持窗」：
+// 窗内遇 !online（wired_online()!=false）或 chgtype==0 不 release_session、不打 PROTO_LOST，保持 engaged 与强控等协议回来。
+const PWR_GLITCH_HOLD_MS: u64 = 90_000;
 // 伪插拔毛刺后协议落到 SVOOC(14) 时，仅限「本会话曾是 UFCS + 最近 120s 内有毛刺」的受控回拉
 const GLITCH_FALLBACK_WINDOW_MS: u64 = 120_000; // 毛刺后允许回拉 UFCS 的时间窗
 const GLITCH_FALLBACK_MAX_TRIES: i32 = 2; // 毛刺后 SVOOC→UFCS 最大重握手次数，失败即放手交还原厂
+const GLITCH_FALLBACK_PULSE_MS: u64 = 4_000; // 回拉用途的 mmi=0 断充脉冲（2s→4s，给适配器/充电栈完整复位重协商）
+const GLITCH_FALLBACK_RENEGO_WAIT_MS: u64 = 15_000; // 回拉用途 WaitRenego 等待上限（普通 Timer Reset 仍 12s）
 
 // ------------------------------------------------------------ 运行期状态 ----
 #[derive(Clone, Debug, Default)]
@@ -2211,7 +2217,14 @@ fn start_timer_reset(reason: &str, s: &Sample, now_inst: Instant, now: u64) {
     ));
     let _ = vot_clear("UFCS_CURR");
     st().cv.last_written_ma = -1;
-    if st().c.cvchg_vooc_enable != 0 {
+    if is_fallback {
+        // 拉回 UFCS 用途：显式确保 UFCS/PPS 未被禁用（清 disable 票），并无条件临时禁用 VOOC/SVOOC
+        //（与 cvchg_vooc_enable 配置无关；脉冲结束后由 restore_vooc_temp_disable → apply_protocol_switches 还原）。
+        let _ = set_disable_node("UFCS_DISABLE", false);
+        let _ = set_disable_node("PPS_DISABLE", false);
+        st().cv.vooc_temp_disabled = true;
+        let _ = set_disable_node("VOOC_DISABLE", true);
+    } else if st().c.cvchg_vooc_enable != 0 {
         st().cv.vooc_temp_disabled = true;
         let _ = set_disable_node("VOOC_DISABLE", true);
     }
@@ -2236,8 +2249,10 @@ fn start_timer_reset(reason: &str, s: &Sample, now_inst: Instant, now: u64) {
     st().cv.tr_eval_due_ms = 0;
     st().cv.tr_eval_is_peak_boost = false;
     st().cv.tr_phase = TimerResetPhase::PulseOff;
-    st().cv.tr_until_ms = now + TIMER_RESET_PULSE_MS;
-    st().cv.next_due = Some(now_inst + Duration::from_millis(TIMER_RESET_PULSE_MS));
+    // 毛刺后 SVOOC→UFCS 回拉使用更长的断充脉冲（4s），给适配器/充电栈完整复位后再重协商
+    let pulse_ms = if reason == "glitch_fallback_to_ufcs" { GLITCH_FALLBACK_PULSE_MS } else { TIMER_RESET_PULSE_MS };
+    st().cv.tr_until_ms = now + pulse_ms;
+    st().cv.next_due = Some(now_inst + Duration::from_millis(pulse_ms));
 }
 
 fn step_timer_reset(s: &Sample, eff: &EffThresholds, now_inst: Instant, now: u64) -> bool {
@@ -2254,6 +2269,7 @@ fn step_timer_reset(s: &Sample, eff: &EffThresholds, now_inst: Instant, now: u64
                 st().cv.mmi_stuck_zero = true;
                 restore_vooc_temp_disable();
                 st().cv.tr_is_peak_boost = false;
+                st().cv.tr_fallback_to_ufcs = false;
                 st().cv.tr_phase = TimerResetPhase::Idle;
                 st().cv.write_fail = true;
                 st().cv.next_due = Some(now_inst + Duration::from_millis(500));
@@ -2262,7 +2278,9 @@ fn step_timer_reset(s: &Sample, eff: &EffThresholds, now_inst: Instant, now: u64
             st().cv.timer_reset_count += 1;
             st().cv.saw_high_v = false;
             st().cv.tr_phase = TimerResetPhase::WaitRenego;
-            st().cv.tr_until_ms = now + 12_000;
+            // 回拉用途等待更久（15s）：真机 SVOOC 回拉后 12s 仍停在 5V 协商中，提前超时会恢复 VOOC 让 SVOOC 抢回
+            let wait_ms = if st().cv.tr_fallback_to_ufcs { GLITCH_FALLBACK_RENEGO_WAIT_MS } else { 12_000 };
+            st().cv.tr_until_ms = now + wait_ms;
             st().cv.next_due = Some(now_inst + Duration::from_secs(1));
             true
         }
@@ -2562,6 +2580,14 @@ fn pwr_glitch_transient_sample(s: &Sample) -> bool {
     !s.online || s.discharging || s.chgtype == 0
 }
 
+/// 毛刺后「会话保持窗」（90s，自 `pwr_last_glitch_ms` 起算）：
+/// 超出 9s 容错宽限窗后仍可能发生延迟重协商（真机第 3 次伪插拔后 27s 才出现 type=0），
+/// 此窗口内遇 `!online`（物理仍插着）或 `chgtype==0` 也不得 release_session / 打 PROTO_LOST。
+/// 未发生过毛刺（`pwr_last_glitch_ms==0`）时恒为 false，不影响正常场景。
+fn pwr_glitch_hold_active(now: u64, last_glitch_ms: u64) -> bool {
+    last_glitch_ms != 0 && now >= last_glitch_ms && now - last_glitch_ms <= PWR_GLITCH_HOLD_MS
+}
+
 /// 单拍电源毛刺状态机（纯函数，不读写全局状态）：
 /// - `can_enter`：严格进入条件（`pwr_glitch_eligible` 的结果），只在非毛刺状态下用于判定“进入”；
 /// - `hard_unplug`：真实拔线（`wired_online()==Some(false)`），只有它才会立即清空毛刺与宽限。
@@ -2817,6 +2843,8 @@ pub fn cvchg_tick(now_inst: Instant) {
         ));
     }
     let pwr_guard = PwrGlitchGate::evaluate(st().cv.pwr_glitch_active, st().cv.pwr_glitch_until_ms, now);
+    // 毛刺后 90s 会话保持窗（超出 9s 宽限后仍可能延迟重协商）：只保护 !online(非真拔线)/type=0 不丢会话，不冻结控制
+    let post_glitch_hold = pwr_glitch_hold_active(now, st().cv.pwr_last_glitch_ms);
 
     // 毛刺/宽限期间冻结功率上限重算：伪插拔时 adapter_power 可能瞬时塌陷或缺失，
     // 若照常更新会把 cap_valid 置 false 或把目标压低，导致 release_session 丢掉整个接管会话。
@@ -2916,10 +2944,15 @@ pub fn cvchg_tick(now_inst: Instant) {
             st().cv.next_due = Some(now_inst + Duration::from_secs(2));
             return;
         }
-        // 毛刺活跃期 / 恢复宽限窗内的 online=false 属于 MMI 断充/重协商瞬态（物理仍插着，wired_online()!=Some(false)）：
+        // 毛刺活跃期 / 恢复宽限窗 / 毛刺后 90s 会话保持窗内的 online=false 属于 MMI 断充/延迟重协商瞬态
+        // （物理仍插着，wired_online()!=Some(false)；真机实测第 3 次伪插拔恢复 27s 后才出现 type=0）：
         // 保持 engaged 与全部强控/钩子不动，绝不打 PROTO_LOST、不 release_session，500ms 后快速复查，
         // 等 online 与协议回来后再走毛刺恢复（UFCS/PPS）或慢协议/SVOOC 回拉逻辑。
-        if pwr_guard.any() && st().cv.engaged && st().cv.tr_phase == TimerResetPhase::Idle && !glitch_hard_unplug {
+        if (pwr_guard.any() || post_glitch_hold)
+            && st().cv.engaged
+            && st().cv.tr_phase == TimerResetPhase::Idle
+            && !glitch_hard_unplug
+        {
             sync_kernel_hooks(&s, &eff);
             update_phase_label();
             st().cv.next_due = Some(now_inst + Duration::from_millis(PWR_GLITCH_TICK_MS));
@@ -3135,12 +3168,12 @@ pub fn cvchg_tick(now_inst: Instant) {
     // 5. 同步内核可逆钩子
     sync_kernel_hooks(&s, &eff);
 
-    // 毛刺 / 宽限窗内的协议号瞬态（掉 0 重协商中；或毛刺活跃期电源尚未回来时协议号抖动成 DCP(2)/SVOOC(14) 等）：
-    // 只要物理仍插着，就保持会话与强控，不当作「非 UFCS/PPS」交还原厂，也不清 last_chgtype / 旧协议电流票；
-    // 500ms 后复查，等电源回来且协议落定后再走恢复 / 慢协议 fallback / SVOOC 回拉。
+    // 毛刺 / 宽限窗 / 毛刺后 90s 会话保持窗内的协议号瞬态（掉 0 重协商中；或毛刺活跃期电源尚未回来时
+    // 协议号抖动成 DCP(2)/SVOOC(14) 等）：只要物理仍插着，就保持会话与强控，不当作「非 UFCS/PPS」交还原厂，
+    // 也不清 last_chgtype / 旧协议电流票；500ms 后复查，等电源回来且协议落定后再走恢复 / 慢协议 fallback / SVOOC 回拉。
     let transient_proto_wait = st().cv.engaged
         && !glitch_hard_unplug
-        && ((pwr_guard.any() && s.chgtype == 0)
+        && (((pwr_guard.any() || post_glitch_hold) && s.chgtype == 0)
             || (pwr_guard.control_frozen() && s.chgtype != 8 && s.chgtype != 15));
     if transient_proto_wait {
         update_phase_label();
@@ -4316,6 +4349,34 @@ mod tests {
         assert_eq!(pwr_glitch_step(&mut cv3, 3_000, &off, false, true), PwrGlitchEvent::None);
         assert!(!cv3.pwr_glitch_active);
         assert_eq!(cv3.pwr_glitch_until_ms, 0);
+    }
+
+    #[test]
+    fn pwr_glitch_post_hold_window_lasts_90s_after_glitch() {
+        // 未发生过毛刺：保持窗恒为 false，不影响正常场景的 PROTO_LOST 释放
+        assert!(!pwr_glitch_hold_active(500_000, 0));
+        let last = 100_000;
+        // 9s 容错宽限窗早已过期，但 90s 会话保持窗仍生效
+        assert!(pwr_glitch_hold_active(last + 9_000 + 18_000, last));
+        assert!(pwr_glitch_hold_active(last + PWR_GLITCH_HOLD_MS, last));
+        assert!(!pwr_glitch_hold_active(last + PWR_GLITCH_HOLD_MS + 1, last));
+        assert!(!pwr_glitch_hold_active(last.saturating_sub(1), last));
+
+        // 端到端串联（真机 00:18:31 恢复 → 00:18:58 延迟 type=0，间隔 27s）：
+        let mut cv = CvChgState::default();
+        let s0 = glitch_sample(9100, 4505, true, 15);
+        let dip = glitch_sample(5244, 600, true, 15);
+        let rec = glitch_sample(9000, 3000, true, 15);
+        assert_eq!(pwr_glitch_step(&mut cv, 10_000, &s0, true, false), PwrGlitchEvent::None);
+        assert_eq!(pwr_glitch_step(&mut cv, 12_000, &dip, true, false), PwrGlitchEvent::Enter);
+        assert_eq!(pwr_glitch_step(&mut cv, 16_000, &rec, true, false), PwrGlitchEvent::Recover);
+        assert_eq!(cv.pwr_last_glitch_ms, 16_000);
+        // 9s 宽限窗在 25s 结束；27s 时 gate 已过期（旧逻辑此处会走 !online → PROTO_LOST），但 90s 保持窗仍生效
+        let gate_at_27 = PwrGlitchGate::evaluate(cv.pwr_glitch_active, cv.pwr_glitch_until_ms, 16_000 + 27_000);
+        assert!(!gate_at_27.any(), "9s 宽限窗此时已过期");
+        assert!(pwr_glitch_hold_active(16_000 + 27_000, cv.pwr_last_glitch_ms), "27s 延迟重协商仍在 90s 会话保持窗内");
+        assert!(pwr_glitch_hold_active(16_000 + PWR_GLITCH_HOLD_MS, cv.pwr_last_glitch_ms));
+        assert!(!pwr_glitch_hold_active(16_000 + PWR_GLITCH_HOLD_MS + 1, cv.pwr_last_glitch_ms));
     }
 
     fn base_glitch_fallback_input() -> GlitchFallbackInput {

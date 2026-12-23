@@ -954,8 +954,8 @@ class CvChgTests(unittest.TestCase):
         self.assertEqual(read_text(self.fake.sys / "class/oplus_chg/battery/mmi_charging_enable"), "0", "应发起 mmi=0 脉冲")
         self.assertEqual(self.kv("status")["cvchg_engaged"], "1", "回拉期间保持会话不释放")
 
-        # 4) 脉冲结束后重协商回 UFCS：WaitRenego 判成功并保持接管
-        time.sleep(2.3)
+        # 4) 脉冲（4s）结束后重协商回 UFCS：WaitRenego 判成功并保持接管
+        time.sleep(4.4)
         self.cli("apply")  # 结束 PulseOff -> WaitRenego
         self.fake.set_sample(vbat_mv=4307, ibat_ma=-3000, soc=79, temp01=360, online=1, chgtype=15, vbus_mv=9100)
         self.cli("apply")  # WaitRenego 看到 UFCS -> renego_ok
@@ -965,6 +965,49 @@ class CvChgTests(unittest.TestCase):
         self.assertEqual(st_after["cvchg_proto"], "UFCS")
         self.assertEqual(read_text(self.fake.sys / "class/oplus_chg/battery/mmi_charging_enable"), "1")
         self.assertEqual(self.vot_active("VOOC_DISABLE"), "0", "回拉完成后应恢复 VOOC_DISABLE=0")
+        self.assertNotIn("PROTO_LOST", (self.fake.data / "feather.log").read_text(encoding="utf-8"))
+
+    def test_24_delayed_proto_lost_within_post_glitch_hold_keeps_session(self):
+        """Real-device 00:18:58: 27s after glitch recovery (9s grace expired) a delayed type=0 / !online transient must NOT release the session or log PROTO_LOST; protocol returning UFCS keeps control."""
+        self.start_daemon()
+        self.cli("set", "cvchg_enable", "1")
+        time.sleep(0.2)
+        self.assertEqual(self.kv("status")["cvchg_engaged"], "1")
+        self.fake.set_sample(vbat_mv=4354, ibat_ma=-6480, soc=60, temp01=360, online=1, chgtype=15, vbus_mv=9175)
+        self.cli("apply")
+        # 毛刺 Enter -> Recover（vbus 9.0V / ibat 3000mA）
+        self.fake.set_sample(vbat_mv=4354, ibat_ma=-1085, soc=60, temp01=360, online=1, chgtype=15, vbus_mv=5244)
+        self.cli("apply")
+        self.assertIn("检测到电源毛刺", (self.fake.data / "feather.log").read_text(encoding="utf-8"))
+        self.fake.set_sample(vbat_mv=4354, ibat_ma=-3000, soc=60, temp01=360, online=1, chgtype=15, vbus_mv=9000)
+        self.cli("apply")
+        self.assertIn("电源恢复", (self.fake.data / "feather.log").read_text(encoding="utf-8"))
+        # 等待 9s 容错宽限窗真正过期（90s 会话保持窗仍在）
+        time.sleep(9.6)
+
+        # 延迟瞬态 A：battery_log 里 online=0 / type=0（物理 usb/online 仍为 1，非真拔线）
+        self._raw_sample(4354, 0, 60, 360, 0, 0, 0)
+        self.cli("apply")
+        self.cli("apply")
+        st_a = self.kv("status")
+        self.assertEqual(st_a["cvchg_engaged"], "1", "宽限过期后 90s 保持窗内 !online 仍不得 release_session")
+        self.assertNotEqual(st_a["cvchg_phase"], "unplugged")
+        self.assertNotIn("PROTO_LOST", (self.fake.data / "feather.log").read_text(encoding="utf-8"))
+
+        # 延迟瞬态 B：online=1 但 type=0（重协商中）
+        self._raw_sample(4354, -3000, 60, 360, 1, 0, 9100)
+        self.cli("apply")
+        st_b = self.kv("status")
+        self.assertEqual(st_b["cvchg_engaged"], "1", "保持窗内 type=0 不得交还原厂")
+        self.assertNotIn("PROTO_LOST", (self.fake.data / "feather.log").read_text(encoding="utf-8"))
+
+        # 协议回到 UFCS：继续接管，目标未丢
+        self.fake.set_sample(vbat_mv=4354, ibat_ma=-3000, soc=60, temp01=360, online=1, chgtype=15, vbus_mv=9100)
+        self.cli("apply")
+        st_c = self.kv("status")
+        self.assertEqual(st_c["cvchg_engaged"], "1")
+        self.assertEqual(st_c["cvchg_proto"], "UFCS")
+        self.assertGreater(int(st_c["cvchg_target_ma"]), 0)
         self.assertNotIn("PROTO_LOST", (self.fake.data / "feather.log").read_text(encoding="utf-8"))
 
     def test_22_peak_boost_config_and_status_fields(self):
