@@ -2,6 +2,18 @@
 
 版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，ADPF 主调度设计见 [ADPF_v3.md](docs/ADPF_v3.md)，v2 重构依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)。
 
+## 真机实测通过 · 2026-12-24
+
+- **测试环境**：一加 15 PLK110（ColorOS 17 / GKI 6.12.69）、KernelSU、AaTempSpoof v16.0（`cb.txt=2 / dl=80 / sj=180`，温度伪装 36.0℃、热控配置覆盖开启）、FeatherTune 本地补丁最终版 `module/bin/feather` sha256 `0e6f7bbc4e70949fad7c2c7fa34eebb63b3ce84e9b92df58dc154ae3020503ba`（2,115,680 B）。
+- **测试过程**：超低电量 8% → 56%（第三轮，00:09–00:21）与 56% → 99%（第四轮，00:32–00:47），原装 120W 充电器，触发多次 AaTempSpoof 自动伪插拔。
+- **结果：通过**
+  - 起充 `ENGAGE type=15(UFCS) cap=10900mA`，低电量满流 10.5A；
+  - 每次伪插拔均记录 `检测到电源毛刺(断充/重协商瞬态)` → `电源恢复 … 保持原目标 …mA，容错宽限 9s`；断充 2s 后 14–55s 平滑回到断充前电流水平；
+  - **无** `CV_UNLATCH`（毛刺/宽限期）、**无** `FAILSAFE`、**无** `TIMER_RESET(adapter_throttle)`、**无** `PROTO_LOST`（含恢复后 90s 迟发瞬态，90s 会话保持窗生效）、**无** 掉 QC2/SVOOC；全程 `cvchg_proto=UFCS`、`cvchg_tr_count=0`、`cvchg_drops=0`；
+  - 模块读数 ≥80%（系统约 84–85%）后自动伪插拔按截止逻辑停止；拔枪 `检测到拔线，释放全部强控与钩子` 干净释放；
+  - 外部复位日志新文案 `检测到外部复位 COOL_DOWN 强控 … (连续 N 次)` 30s 限频正常。
+- **已知遗留**：73% 等高 SOC 直接插枪起步时偶发数次 `FAILSAFE ↔ CV_UNLATCH` 自收敛震荡（与伪插拔无关，既有起步过冲问题，未修）；SVOOC→UFCS 回拉改进（4s 脉冲/15s 等待/显式协议票）保留作兜底，本轮未落到 SVOOC 故未实战触发。
+
 ## v3.3.2 本地补丁 · 与 AaTempSpoof 共存（2026-12-23）
 
 基于 v3.3.2（66e54ca）的本地定制补丁，未改版本号：

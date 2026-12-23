@@ -90,3 +90,13 @@ adb shell "su -c 'sh /data/adb/modules/feather_tune/service.sh start'"
 3. `feather.log` 应出现 `检测到电源毛刺…` / `电源恢复…`（CC 与 CV 段均应出现，且不应出现 `PROTO_LOST`，包括恢复后 90s 内延迟出现的 `type=0` 瞬态），**不应**出现 `CV_UNLATCH`（毛刺窗口内）、`FAILSAFE vbat≥4550`、`TIMER_RESET (adapter_throttle)`、`协议切换 15 -> 11`、`交还原厂`；协议保持 UFCS，电流平滑恢复。若重协商意外落到 `SVOOC(14)`，应看到 `毛刺后协议落到 SVOOC(14)，第 1/2 次受控重握手拉回 UFCS`（4s mmi 脉冲 + VOOC_DISABLE=1 + WaitRenego 最长 15s），脉冲后协议回到 UFCS 且 `VOOC_DISABLE` 恢复 0；最多 2 次失败后交还原厂 SVOOC（已知降级，约 20–40s 恢复原厂快充）。
 4. 拔枪后 `检测到拔线，释放全部强控与钩子`，状态 `plugged=0 / cvchg_phase=unplugged`。
 5. 旧配置键 `cvchg_shell_inject` 等被忽略（`feather set ...` 返回 `unknown_key`）。
+
+
+## 真机实测记录
+
+### 2026-12-24 · v3.3.2 本地补丁最终版（`0e6f7bbc…`）通过
+- 环境：PLK110 / ColorOS 17 / KernelSU，AaTempSpoof v16.0（`cb.txt=2`、`dl=80`、`sj=180`、温度伪装 36.0℃、热控配置覆盖开启）。
+- 两段测试：8%→56%（00:09–00:21）、56%→99%（00:32–00:47），原装 120W 充电器。
+- 通过项：起充 UFCS 满流 10.5A；每次自动伪插拔均 `检测到电源毛刺` → `电源恢复 … 宽限 9s`，电流 14–55s 平滑恢复；全程无 `CV_UNLATCH`（毛刺/宽限期）/`FAILSAFE`/`TIMER_RESET(adapter_throttle)`/`PROTO_LOST`/掉 QC2 或 SVOOC；`tr_count=0`、`drops=0`、协议保持 UFCS；模块读数 ≥80% 后停止触发；拔枪干净释放。
+- 历史修复轨迹：v1（外部复位容错）→ 删减三项 → 毛刺容错首版 → A/B（进入条件、保持/续期、断充不丢会话、SVOOC 回拉）→ 毛刺进入条件放宽（去掉 `!discharging` 门槛）→ 90s 会话保持窗 + SVOOC 回拉时序改进（4s 脉冲/15s 等待/显式协议票）。
+- 已知遗留：高 SOC（~73%）直接插枪起步偶发数次 `FAILSAFE↔CV_UNLATCH` 自收敛震荡（与伪插拔无关，未修）；SVOOC 回拉本轮未触发。
