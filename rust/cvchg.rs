@@ -2528,10 +2528,14 @@ impl PwrGlitchGate {
     }
 }
 
-/// 「能否进入毛刺」的严格条件：真实接管 PPS/UFCS、有线在线、非放空、且不处于 Timer Reset 脉宽脉冲中。
-/// 真实拔枪（wired_online=false）、正常充电、正常 CV 尾段均不会进入毛刺状态。
-fn pwr_glitch_eligible(engaged: bool, online: bool, discharging: bool, chgtype: i64, tr_idle: bool) -> bool {
-    engaged && online && !discharging && (chgtype == 8 || chgtype == 15) && tr_idle
+/// 「能否进入毛刺」的严格条件：真实接管 PPS/UFCS、有线在线、且不处于 Timer Reset 脉宽脉冲中。
+/// 注意不再用 `discharging` 把关：`Sample.discharging` 只是 `ibat_raw > 50` 的派生标志，而 AaTempSpoof
+/// 伪插拔断充时 `ibat_raw` 会变正/0（被当成放电），真机 15:11:40 那次 vbus 仍 8746mV 没塌、只有 ibat 4995→93
+/// 骤降，若要求 `!discharging` 就会漏判毛刺、导致 CV_UNLATCH 复发。误判防线由 `pwr_glitch_detect` 的
+/// 「上一拍仍 ≥1200mA 的阶跃式骤降」保证（正常 CV 尾段缓慢降到几百 mA 不满足），真实拔枪（online=false /
+/// wired_online=false）仍在进入前被排除。
+fn pwr_glitch_eligible(engaged: bool, online: bool, chgtype: i64, tr_idle: bool) -> bool {
+    engaged && online && (chgtype == 8 || chgtype == 15) && tr_idle
 }
 
 /// 单拍毛刺触发判定（纯函数）：
@@ -2799,7 +2803,6 @@ pub fn cvchg_tick(now_inst: Instant) {
     let glitch_eligible = pwr_glitch_eligible(
         st().cv.engaged,
         s.online,
-        s.discharging,
         s.chgtype,
         st().cv.tr_phase == TimerResetPhase::Idle,
     );
@@ -4115,7 +4118,7 @@ mod tests {
         let s0 = glitch_sample(9100, 4505, true, 15);
         assert_eq!(pwr_glitch_step(&mut cv, 1_000, &s0, true, false), PwrGlitchEvent::None);
         let unplugged = glitch_sample(0, 0, false, 0);
-        assert!(!pwr_glitch_eligible(true, unplugged.online, unplugged.discharging, unplugged.chgtype, true));
+        assert!(!pwr_glitch_eligible(true, unplugged.online, unplugged.chgtype, true));
         assert_eq!(pwr_glitch_step(&mut cv, 2_000, &unplugged, false, true), PwrGlitchEvent::None);
         assert!(!cv.pwr_glitch_active);
         assert_eq!(cv.pwr_glitch_until_ms, 0);
@@ -4130,15 +4133,15 @@ mod tests {
         assert!(!pwr_glitch_detect(9100, 1199, 9100, 500));
         assert!(!pwr_glitch_detect(9100, 4505, 9100, 501));
 
-        // Timer Reset 脉宽/等待中不判毛刺；PD/SVOOC/未接管/放电都不判；PPS 与 UFCS 允许
-        assert!(!pwr_glitch_eligible(true, true, false, 15, false));
-        assert!(!pwr_glitch_eligible(false, true, false, 15, true));
-        assert!(!pwr_glitch_eligible(true, true, false, 11, true));
-        assert!(!pwr_glitch_eligible(true, true, false, 14, true));
-        assert!(!pwr_glitch_eligible(true, true, true, 15, true));
-        assert!(!pwr_glitch_eligible(true, false, false, 15, true));
-        assert!(pwr_glitch_eligible(true, true, false, 8, true));
-        assert!(pwr_glitch_eligible(true, true, false, 15, true));
+        // Timer Reset 脉宽/等待中不判毛刺；PD/SVOOC/未接管/离线都不判；PPS 与 UFCS 允许。
+        // 注意：`discharging` 不再作为进入门槛——断充瞬态 ibat_raw 变正/0 会被派生成 discharging=true，必须仍允许进入。
+        assert!(!pwr_glitch_eligible(true, true, 15, false));
+        assert!(!pwr_glitch_eligible(false, true, 15, true));
+        assert!(!pwr_glitch_eligible(true, true, 11, true));
+        assert!(!pwr_glitch_eligible(true, true, 14, true));
+        assert!(!pwr_glitch_eligible(true, false, 15, true));
+        assert!(pwr_glitch_eligible(true, true, 8, true));
+        assert!(pwr_glitch_eligible(true, true, 15, true));
 
         // 已在毛刺中遇到真实拔枪：立即清空毛刺与宽限，不残留
         let mut cv2 = CvChgState::default();
@@ -4149,6 +4152,48 @@ mod tests {
         assert_eq!(pwr_glitch_step(&mut cv2, 3_000, &unplugged, false, true), PwrGlitchEvent::None);
         assert!(!cv2.pwr_glitch_active);
         assert_eq!(cv2.pwr_glitch_until_ms, 0);
+    }
+
+    #[test]
+    fn pwr_glitch_enters_on_ibat_collapse_even_when_discharging_flag_set() {
+        // 真机 15:11:40 场景：MMI 断充 2s，ibat 4995 -> 93mA 骤降但 vbus 仍 8746mV（未塌到 6.5V 以下），
+        // 且 ibat_raw 变正/0 被派生为 discharging=true —— 仍必须能进入毛刺宽限，避免 CV_UNLATCH 复发。
+        let mut cv = CvChgState::default();
+        let before = glitch_sample(9139, 4995, true, 15);
+        assert_eq!(pwr_glitch_step(&mut cv, 1_000, &before, true, false), PwrGlitchEvent::None);
+
+        let mut dip = glitch_sample(8746, 0, true, 15);
+        dip.discharging = true; // ibat_raw>50 的派生结果（断充时 ibat_raw 变正/0）
+        let can_enter = pwr_glitch_eligible(true, dip.online, dip.chgtype, true);
+        assert!(can_enter, "discharging=true 不得挡住断充瞬态的进入判定");
+        assert!(pwr_glitch_detect(9139, 4995, 8746, 0), "vbus 8746>6500，仅靠 ibat 阶跃分支触发");
+        assert_eq!(pwr_glitch_step(&mut cv, 3_000, &dip, can_enter, false), PwrGlitchEvent::Enter);
+        assert!(cv.pwr_glitch_active);
+        assert_eq!(cv.pwr_glitch_until_ms, 3_000 + PWR_GLITCH_SETTLE_MS);
+        assert_eq!(cv.pwr_last_glitch_ms, 3_000);
+
+        // 正常 CV 尾段：上一拍 900mA、本拍 400mA，vbus 9000 高压 -> 不进入
+        let mut cv2 = CvChgState::default();
+        let t0 = glitch_sample(9000, 900, true, 15);
+        assert_eq!(pwr_glitch_step(&mut cv2, 1_000, &t0, true, false), PwrGlitchEvent::None);
+        let t1 = glitch_sample(9000, 400, true, 15);
+        assert_eq!(pwr_glitch_step(&mut cv2, 2_000, &t1, true, false), PwrGlitchEvent::None);
+        assert!(!cv2.pwr_glitch_active, "正常 CV 尾段缓慢降流不得误判毛刺");
+        // 即使尾段 discharging=true（ibat=0），上一拍 <1200mA 也不得误判
+        let mut tail_dis = glitch_sample(9000, 0, true, 15);
+        tail_dis.discharging = true;
+        assert_eq!(pwr_glitch_step(&mut cv2, 3_000, &tail_dis, true, false), PwrGlitchEvent::None);
+        assert!(!cv2.pwr_glitch_active);
+
+        // 真实拔枪（wired_online=false -> hard_unplug=true）：即便 ibat 骤降也不进入
+        let mut cv3 = CvChgState::default();
+        let b0 = glitch_sample(9139, 4995, true, 15);
+        let _ = pwr_glitch_step(&mut cv3, 1_000, &b0, true, false);
+        let mut u = glitch_sample(0, 0, false, 0);
+        u.discharging = true;
+        assert!(!pwr_glitch_eligible(true, u.online, u.chgtype, true));
+        assert_eq!(pwr_glitch_step(&mut cv3, 2_000, &u, false, true), PwrGlitchEvent::None);
+        assert!(!cv3.pwr_glitch_active);
     }
 
     #[test]
@@ -4215,7 +4260,7 @@ mod tests {
         // 此时 can_enter=false（不满足严格进入条件）且不是真拔线：绝不能清 active/until，必须保持并续期
         let mut off = glitch_sample(0, 0, false, 0);
         off.discharging = true;
-        assert!(!pwr_glitch_eligible(true, off.online, off.discharging, off.chgtype, true));
+        assert!(!pwr_glitch_eligible(true, off.online, off.chgtype, true));
         assert_eq!(pwr_glitch_step(&mut cv, 4_000, &off, false, false), PwrGlitchEvent::None);
         assert!(cv.pwr_glitch_active, "!online 瞬态不得清掉毛刺状态");
         assert_eq!(cv.pwr_glitch_until_ms, 4_000 + PWR_GLITCH_SETTLE_MS);
