@@ -1,12 +1,22 @@
 <div align="center">
 
-# 羽量调校 · FeatherTune
+# 羽量调校 · FeatherTune（AaTempSpoof 兼容修改版）
 
 **面向 Snapdragon SM8850（一加 15 等）的 Google ADPF 范式主调度、三层核心分配双引擎与多协议 120W 恒压控充模块**
 
+> [!IMPORTANT]
+> **本仓库是个人修改版（Fork）**：基于上游 [mingzun09/FeatherTune](https://github.com/mingzun09/FeatherTune) **v3.3.2（66e54ca）**，针对 **AaTempSpoof v16** 共存做了本地适配：
+> - **外部强控复位容错**：`COOL_DOWN/UFCS_CURR/FV_MAX` 的 `force_active` 被外部（OPLUS 充电栈）复位时，补票轮询 5s→2s、日志限频并点名实际被复位节点、45s 内抑制电流凹陷型 `TIMER_RESET`、放宽 `fallback_to_ufcs` 重试；
+> - **自动伪插拔电源毛刺容错**：识别 AaTempSpoof 自动伪插拔的 2s MMI 断充瞬态，毛刺期与恢复后 9s 宽限窗冻结 `CV_UNLATCH`/PID 升流/`FAILSAFE`，恢复时重置 PID 与 failsafe 计数并保持原 `cv_only`/目标电流，不再误掉到 910mA 或掉 QC2；
+> - **删除 3 项重复边缘功能**：`cvchg_shell_inject` 壳温注入、`charge_ctrl` 兼容充电限流、`cvchg_bypass_buck`（保留 `plc_bypass_active()` 旁路让渡检测）；
+> - **更新源改指本 Fork**：`module/module.prop` 的 `updateJson`、`update.json` 的 `zipUrl`/`changelog`、README 安装链接均指向本仓库与其 Release。
+>
+> 补丁清单、上游更新后的重新适配流程与真机验证清单见 **[docs/FORK_MAINTENANCE.md](docs/FORK_MAINTENANCE.md)**。
+
 Zero-dependency Rust Daemon · Google ADPF Per-Task UClamp PID & Thermal Headroom · 3-Tier Core Allocation (`cpuset` + `affinity` / `hmbird`) · Event-Driven (`poll` + `inotify` + `evdev`) · Multi-Protocol 120W CV & Velocity-PI Charging · Live Charging Curve Recorder · ColorOS 17 Living Flow WebUI
 
-[![Version](https://img.shields.io/badge/version-v3.3.2-2563eb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v3.3.2%20compat-2563eb.svg)](CHANGELOG.md)
+[![Release](https://img.shields.io/github/v/release/fan2656226514fan/FeatherTune?label=release)](https://github.com/fan2656226514fan/FeatherTune/releases)
 [![Language](https://img.shields.io/badge/Rust-0_external_crates-dea584.svg)](Cargo.toml)
 [![Target](https://img.shields.io/badge/target-AArch64_static--pie-10b981.svg)](tools/build_arm64.sh)
 [![Android](https://img.shields.io/badge/Android-15--17_(SDK_35--37)-3ddc84.svg)](docs/USAGE.md)

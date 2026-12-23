@@ -2,7 +2,7 @@
 
 版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，ADPF 主调度设计见 [ADPF_v3.md](docs/ADPF_v3.md)，v2 重构依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)。
 
-## v3.3.2 本地补丁 · 与 AaTempSpoof 共存（未发版）
+## v3.3.2 本地补丁 · 与 AaTempSpoof 共存（2026-12-23）
 
 基于 v3.3.2（66e54ca）的本地定制补丁，未改版本号：
 
