@@ -19,13 +19,25 @@
 ### 2. 自动伪插拔电源毛刺容错（`rust/cvchg.rs`）
 保留 AaTempSpoof 自动伪插拔（UFCS/SVOOC 且电量 <80% 时每 180s MMI 断充 2s）用于拉高充电功率；FeatherTune 需把断充/回升当"电源毛刺"平滑容忍：
 - 常量 `PWR_GLITCH_*`：`SETTLE_MS=9000`、`PREV_VBUS=7000`/`LOW_VBUS=6500`、`PREV_IBAT=1200`/`LOW_IBAT=500`、`RECOVER_VBUS=7000`/`RECOVER_IBAT=800`、`TICK_MS=500`。
-- `CvChgState`：`pwr_glitch_active`、`pwr_glitch_until_ms`、`pwr_glitch_log_ms`、`pwr_prev_vbus_mv`、`pwr_prev_ibat_ma`（会话复位处同步清零）。
-- 纯函数：`pwr_glitch_eligible/detect/recovered/step`、`PwrGlitchGate`。
-- `cvchg_tick` 集成（在 FAILSAFE/CV_ONLY/PID/TimerReset 判定之前）：
+- `CvChgState`：`pwr_glitch_active`、`pwr_glitch_until_ms`、`pwr_glitch_log_ms`、`pwr_prev_vbus_mv`、`pwr_prev_ibat_ma`、`pwr_last_glitch_ms`、`glitch_fallback_tried`、`tr_fallback_to_ufcs`（`release_session`/`reset_plug_session` 同步清零；`pwr_last_glitch_ms` 仅真实拔线/会话复位清零）。
+- 纯函数：`pwr_glitch_eligible/detect/recovered/transient_sample/step`、`PwrGlitchGate`。
+- **进入条件与保持条件分离（真机第一轮实测后修正）**：`pwr_glitch_step(cv, now, s, can_enter, hard_unplug)`。
+  - 进入仍严格（`can_enter = pwr_glitch_eligible(...)`：engaged + online + !discharging + chgtype∈{8,15} + tr_phase==Idle，且上一拍 vbus≥7000→本拍≤6500 或 上一拍 ibat≥1200→本拍≤500）；
+  - 一旦 `active`（或处于宽限窗内），遇到 `!online` / `discharging==true`（断充期间 `ibat_raw` 变正/0）/ `chgtype==0`（协议重协商中）**不再清状态**：保持 `active=true` 并每拍续期 `until=now+9000` + 刷新 `pwr_last_glitch_ms`，不再因 `can_enter=false` 丢失宽限窗；
+  - 只有 `hard_unplug`（`wired_online()==Some(false)`，或 `handle_unplug()` 的 `reset_plug_session`）才立即清空 `active/until`；
+  - 恢复判定 `pwr_glitch_recovered(online, chgtype, vbus, ibat)`：`online && chgtype∈{8,15} && vbus≥7000 && ibat≥800` 才返回 `Recover`；电源未回来（vbus<7000 或 ibat<800）时协议号即使抖成 0/DCP(2)/SVOOC(14) 也保持 `active`；只有电源已回来且协议落定为非 UFCS/PPS（SVOOC 14 / QC2 11 等）才结束 `active` 并保留 9s 宽限窗，交协议分支处理。
+- **断充瞬态不丢会话（`cvchg_tick`）**：
+  - `if !s.online` 分支（`wired_online()` 已先判真拔线）：若 `pwr_guard.any() && engaged && tr_phase==Idle && !hard_unplug` → 保持 `engaged`/强控/钩子，只 `sync_kernel_hooks + update_phase_label + next_due=now+500ms` 并 return，**绝不 `release_session` / 不打 `PROTO_LOST`**；
+  - 协议号瞬态掉 0：`sync_kernel_hooks` 之后、`done_full`/协议切换之前，若 `pwr_guard.any() && engaged && s.chgtype==0 && !hard_unplug` → 保持会话等待 500ms 复查（不清 `last_chgtype` / 旧协议电流票，不当作「非 UFCS/PPS」交还原厂）。
+- **毛刺后 SVOOC(14) → UFCS 回拉**：
+  - 常量 `GLITCH_FALLBACK_WINDOW_MS=120_000`、`GLITCH_FALLBACK_MAX_TRIES=2`；纯函数 `glitch_fallback_wanted()`（候选：曾是 UFCS 会话 + 120s 内有毛刺 + 次数未用尽 + timer_reset/ufcs 开关）、`glitch_fallback_allowed()`（候选 + 安全门禁：温度 ≤42℃、SOC<80、vbat<setpoint-50、亮屏静默、冷却 20s、无高温/PLC/failsafe/done_full/drop 上限）；
+  - `cvchg_tick` 第 7 节：`chgtype==14` 且 `glitch_fallback_allowed` → `glitch_fallback_tried += 1`、`fallback_since_ms=now`，保持 `engaged` 不释放，调用 `start_timer_reset("glitch_fallback_to_ufcs", ...)`（清 `UFCS_CURR` + `VOOC_DISABLE=1` + `mmi=0` 2s 脉冲）；`glitch_fallback_wanted` 但冷却/安全门禁暂未满足 → 500ms 轮询等待、不立刻交还原厂；次数用尽或超 120s 窗 → 按原逻辑 `release_session` 交还原厂 SVOOC；
+  - `start_timer_reset` 对 `fallback_to_ufcs` / `glitch_fallback_to_ufcs` 置 `tr_fallback_to_ufcs=true`；`step_timer_reset` 的 `WaitRenego` 仅在非 fallback 用途下遇 `chgtype==14` 立即 done，fallback 用途会等到脉冲后重协商回 UFCS/PPS（`renego_ok`）或 12s 超时，失败打日志并恢复 `VOOC_DISABLE`。
+- `cvchg_tick` 门控集成（在 FAILSAFE/CV_ONLY/PID/TimerReset 判定之前）：
   - 毛刺活跃期：冻结 `compute_cap`、`update_cv_only`、FAILSAFE、PID/HARD_RED/EMERG/`write_current`、Timer Reset、peak/tr_eval，500ms 快速复查；
   - 恢复：重置 PID 积分/误差与 failsafe 计数，保持 `cv_only` 与原 `target_current`；
   - 恢复后 9s 宽限窗：仍冻结 `update_cv_only`/FAILSAFE 块/Timer Reset/peak/BUS_DROP/满充终止/`compute_cap`，允许 PID 降流与 HARD_RED/EMERG 收敛；到期恢复原逻辑。
-- 单测：`pwr_glitch_state_machine_enters_holds_recovers_and_expires_grace`、`pwr_glitch_ignores_real_unplug_non_managed_and_normal_cv_tail`、`pwr_glitch_grace_suppresses_unlatch_failsafe_and_timer_reset_until_expiry`。
+- 单测：`pwr_glitch_state_machine_enters_holds_recovers_and_expires_grace`、`pwr_glitch_ignores_real_unplug_non_managed_and_normal_cv_tail`、`pwr_glitch_grace_suppresses_unlatch_failsafe_and_timer_reset_until_expiry`、`pwr_glitch_keeps_state_across_offline_discharging_and_type0_transient`、`glitch_fallback_gate_requires_recent_glitch_for_svooc_only`；端到端 `tests/test_cvchg_regressions.py::test_23_glitch_offline_transient_keeps_session_and_svoc_fallback`。
 
 ### 3. 删除与 AaTempSpoof 重复的边缘功能
 - 壳温注入 `cvchg_shell_inject` / `cvchg_shell_val`（`cvchg.rs`、`adpf.rs`、`cfg.rs`、`config.ini`、WebUI）。
@@ -53,7 +65,7 @@ git cherry-pick local-v3.3.2-compat          # 或 git rebase --onto upstream/vX
 source ~/.cargo/env
 CARGO_TARGET_DIR=/root/ft-target bash tools/build_arm64.sh
 # 4) 测试
-CARGO_TARGET_DIR=/root/ft-target cargo test --locked        # 当前 20 项（含 4 项本地新增）
+CARGO_TARGET_DIR=/root/ft-target cargo test --locked        # 当前 22 项（含 7 项本地新增）
 python3 -m unittest discover -s tests                        # 或 tests/run_tests_wsl.sh（需 x86 release 二进制）
 python3 -c "from tools.build_info import verify; print(verify())"
 # 5) 打包 zip 并发布
@@ -67,13 +79,13 @@ adb shell "su -c 'sh /data/adb/modules/feather_tune/service.sh start'"
 ```
 
 ## 补丁锚点（按函数名/常量定位，行号会随上游漂移）
-- `rust/cvchg.rs`：`CvChgState`、`release_session`、`reset_plug_session`、`rearm_active_forces`、`force_external_clear_active`、`force_reset_nodes`、`eval_timer_reset_need`、`TrEvalInput`、`PWR_GLITCH_*`、`pwr_glitch_eligible/detect/recovered/step`、`PwrGlitchGate`、`cvchg_tick` 中的毛刺 gate（必须在 FAILSAFE/CV_ONLY/PID/TimerReset 之前）、`fallback_to_ufcs` 条件。
+- `rust/cvchg.rs`：`CvChgState`、`release_session`、`reset_plug_session`、`rearm_active_forces`、`force_external_clear_active`、`force_reset_nodes`、`eval_timer_reset_need`、`TrEvalInput`、`PWR_GLITCH_*`、`GLITCH_FALLBACK_*`、`pwr_glitch_eligible/detect/recovered/transient_sample/step`、`PwrGlitchGate`、`GlitchFallbackInput`、`glitch_fallback_wanted/allowed`、`start_timer_reset`/`step_timer_reset` 的 `tr_fallback_to_ufcs` 分支、`cvchg_tick` 中的毛刺 gate（必须在 FAILSAFE/CV_ONLY/PID/TimerReset 之前）、`!s.online` 分支的毛刺瞬态等待、`chgtype==0` 瞬态等待、第 7 节 SVOOC 毛刺回拉、`fallback_to_ufcs` 条件。
 - 已删三项涉及文件：`rust/cvchg.rs`、`rust/charge.rs`、`rust/adpf.rs`、`rust/state.rs`、`rust/cfg.rs`、`rust/policy.rs`、`rust/cmd.rs`、`rust/main.rs`、`module/etc/config.ini`、`module/customize.sh`、`module/webroot/app.js`、`module/webroot/index.html`。上游若重新加入这些代码，评估是否仍需删除。
 - 更新链接：`module/module.prop`、`update.json`、`README.md`、`tests/test_packaging.py`。
 
 ## 真机验证清单（每次发版后）
 1. 文件 sha256、`/proc/<daemon_pid>/exe` sha256 与构建产物一致；启动日志 `daemon start`、`cvchg.ko` 加载、`/dev/cvchg_ctl` 看门狗绑定正常。
 2. 插原装 120W 充电器，从 ≤55% 充到 80% 以上，等待 AaTempSpoof 自动伪插拔（`tempspoof.log` 出现 `执行伪插拔 … MMI断充 2000ms`）。
-3. `feather.log` 应出现 `检测到电源毛刺…` / `电源恢复…`，**不应**出现 `CV_UNLATCH`（毛刺窗口内）、`FAILSAFE vbat≥4550`、`TIMER_RESET (adapter_throttle)`、`协议切换 15 -> 11`、`交还原厂`；协议保持 UFCS，电流平滑恢复。
+3. `feather.log` 应出现 `检测到电源毛刺…` / `电源恢复…`（CC 与 CV 段均应出现，且不应出现 `PROTO_LOST`），**不应**出现 `CV_UNLATCH`（毛刺窗口内）、`FAILSAFE vbat≥4550`、`TIMER_RESET (adapter_throttle)`、`协议切换 15 -> 11`、`交还原厂`；协议保持 UFCS，电流平滑恢复。若重协商意外落到 `SVOOC(14)`，应看到 `毛刺后协议落到 SVOOC(14)，第 1/2 次受控重握手拉回 UFCS`，脉冲后协议回到 UFCS 且 `VOOC_DISABLE` 恢复 0；最多 2 次失败后交还原厂 SVOOC。
 4. 拔枪后 `检测到拔线，释放全部强控与钩子`，状态 `plugged=0 / cvchg_phase=unplugged`。
 5. 旧配置键 `cvchg_shell_inject` 等被忽略（`feather set ...` 返回 `unknown_key`）。

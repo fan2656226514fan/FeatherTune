@@ -908,6 +908,65 @@ class CvChgTests(unittest.TestCase):
         self.assertEqual(st_imbal["cvchg_vbat_diff_mv"], "80")
         self.assertLessEqual(int(st_imbal["cvchg_target_ma"]), 3500, f"imbalanced cells must start conservatively: {st_imbal}")
 
+    def _raw_sample(self, vbat_mv, ibat_ma, soc, temp01, online, chgtype, vbus_mv):
+        write_text(
+            self.fake.sys / "class/oplus_chg/battery/battery_log_content",
+            f"{vbat_mv},{ibat_ma},{soc},{soc},{temp01},{temp01},{online},{chgtype},{vbus_mv},3000\n",
+        )
+
+    def test_23_glitch_offline_transient_keeps_session_and_svoc_fallback(self):
+        """Pseudo-replug transient (!online / chgtype=0 while physically plugged) must not release the session, and SVOOC(14) right after a glitch is pulled back to UFCS via VOOC_DISABLE + mmi pulse."""
+        self.start_daemon()
+        self.cli("set", "cvchg_enable", "1")
+        time.sleep(0.2)
+        self.assertEqual(self.kv("status")["cvchg_engaged"], "1")
+        # CV 段 79%：满足毛刺触发与回拉安全门禁（soc<80、temp<=42℃、vbat<setpoint-50mV）
+        self.fake.set_sample(vbat_mv=4354, ibat_ma=-6480, soc=79, temp01=360, online=1, chgtype=15, vbus_mv=9175)
+        self.cli("apply")
+        st0 = self.kv("status")
+        target0 = st0["cvchg_target_ma"]
+        self.assertEqual(st0["cvchg_engaged"], "1")
+
+        # 1) 毛刺进入：vbus 9.1V -> 5.2V、ibat -> 1s 级电流
+        self.fake.set_sample(vbat_mv=4307, ibat_ma=-1085, soc=79, temp01=360, online=1, chgtype=15, vbus_mv=5244)
+        self.cli("apply")
+        log = (self.fake.data / "feather.log").read_text(encoding="utf-8")
+        self.assertIn("检测到电源毛刺", log)
+        st1 = self.kv("status")
+        self.assertEqual(st1["cvchg_engaged"], "1")
+        self.assertEqual(st1["cvchg_target_ma"], target0, "毛刺活跃期冻结目标电流，不升流")
+
+        # 2) 断充瞬态：battery_log 里 online=0 / type=0 / vbus=0，但物理 usb/online 仍为 1（真拔线才会是 0）
+        self._raw_sample(4307, 0, 79, 360, 0, 0, 0)
+        self.cli("apply")
+        self.cli("apply")
+        st_mid = self.kv("status")
+        self.assertEqual(st_mid["cvchg_engaged"], "1", "断充瞬态不得 release_session")
+        self.assertNotEqual(st_mid["cvchg_phase"], "unplugged")
+        self.assertNotIn("PROTO_LOST", (self.fake.data / "feather.log").read_text(encoding="utf-8"))
+
+        # 3) 重协商回落到 SVOOC(14)（物理在线）：毛刺 active 结束但保留宽限窗，触发受控回拉脉冲
+        self.fake.set_sample(vbat_mv=4307, ibat_ma=-2607, soc=79, temp01=360, online=1, chgtype=14, vbus_mv=9000)
+        self.cli("apply")
+        log = (self.fake.data / "feather.log").read_text(encoding="utf-8")
+        self.assertIn("毛刺后协议落到 SVOOC(14)，第 1/2 次受控重握手拉回 UFCS", log)
+        self.assertEqual(self.vot_active("VOOC_DISABLE"), "1", "回拉脉冲必须临时禁用 VOOC/SVOOC")
+        self.assertEqual(read_text(self.fake.sys / "class/oplus_chg/battery/mmi_charging_enable"), "0", "应发起 mmi=0 脉冲")
+        self.assertEqual(self.kv("status")["cvchg_engaged"], "1", "回拉期间保持会话不释放")
+
+        # 4) 脉冲结束后重协商回 UFCS：WaitRenego 判成功并保持接管
+        time.sleep(2.3)
+        self.cli("apply")  # 结束 PulseOff -> WaitRenego
+        self.fake.set_sample(vbat_mv=4307, ibat_ma=-3000, soc=79, temp01=360, online=1, chgtype=15, vbus_mv=9100)
+        self.cli("apply")  # WaitRenego 看到 UFCS -> renego_ok
+        self.cli("apply")
+        st_after = self.kv("status")
+        self.assertEqual(st_after["cvchg_engaged"], "1")
+        self.assertEqual(st_after["cvchg_proto"], "UFCS")
+        self.assertEqual(read_text(self.fake.sys / "class/oplus_chg/battery/mmi_charging_enable"), "1")
+        self.assertEqual(self.vot_active("VOOC_DISABLE"), "0", "回拉完成后应恢复 VOOC_DISABLE=0")
+        self.assertNotIn("PROTO_LOST", (self.fake.data / "feather.log").read_text(encoding="utf-8"))
+
     def test_22_peak_boost_config_and_status_fields(self):
         """cvchg_peak_boost defaults to 0, validates boolean values, and reports state in status/doctor."""
         self.start_daemon()

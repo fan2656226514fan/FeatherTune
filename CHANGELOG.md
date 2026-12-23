@@ -11,13 +11,14 @@
   - `eval_timer_reset_need()` 新增 `force_external_clear_ms`：最近 45s 内检测到外部清零时抑制依赖电流凹陷的 `adapter_throttle` / `cap_collapse_recover` / `post_thermal_recover` / `peak_burst_hold` 误判（`timeout180m` 保留）；
   - `fallback_to_ufcs` 重试放宽：最多 3 次、冷却 30s→20s、定时器重置冷却 120s→60s。
   - **电源毛刺容错（自动伪插拔断充瞬态）**：`cvchg_tick` 靠前新增毛刺状态机（`pwr_glitch_active/until_ms/log_ms/prev_vbus_mv/prev_ibat_ma`）。检测到 vbus 从 ≥7.0V 塌到 ≤6.5V 或 ibat 从 ≥1200mA 骤降到 ≤500mA 时进入毛刺活跃期：冻结功率上限重算、CV_ONLY（防 vbat 瞬降误解锁 CV_UNLATCH）、FAILSAFE 计数与压制、Timer Reset / peak / BUS_DROP / 满充终止与 PID/温度外环/HARD_RED/EMERG 输出，保持断充前 `cv_only` 与 `target_current` 不变，500ms 快速复查；vbus 回到 ≥7.0V 且 ibat ≥800mA 后进入 9s 恢复宽限窗，重置 PID 积分/微分与 FAILSAFE 计数，宽限内仍抑制 CV_UNLATCH/FAILSAFE/Timer Reset 等但放行 PID/HARD_RED/EMERG 的安全降流；宽限到期后一切恢复正常。真实拔枪/协议掉线/TimerReset 中不进入毛刺。
+  - **毛刺状态机抗断充瞬态抖动 + 断充不丢会话 + SVOOC 回拉**：`pwr_glitch_step(can_enter, hard_unplug)` 将「进入条件」与「毛刺保持」分离——一旦 active 或处于宽限窗，遇到 `!online`/`discharging`/`chgtype==0` 保持 active 并续期，仅 `wired_online()==false` 真拔线才清空；恢复必须 `online && chgtype∈{8,15} && vbus≥7000 && ibat≥800`；`!s.online` 分支与 `chgtype==0` 分支在毛刺/宽限窗内保持 `engaged` 与强控不 `release_session`/不打 `PROTO_LOST`，500ms 复查；新增 `glitch_fallback_wanted/allowed`（120s 毛刺窗、最多 2 次、20s 冷却与温度/SOC/电压/亮屏安全门禁）：毛刺后协商落到 SVOOC(14) 时以 `VOOC_DISABLE` + `mmi=0` 脉冲回拉 UFCS（`tr_fallback_to_ufcs` 让 `WaitRenego` 不把 SVOOC 当立即失败），失败冷却重试，次数用尽/超窗即放手交还原厂 SVOOC。
   - `rearm_active_forces()` 日志改为列出实际被复位的节点名：`cvchg: 检测到外部复位 COOL_DOWN 强控，重新补票 target=…mA (连续 N 次)`（实测被反复复位的是 `COOL_DOWN/force_active`；三节点仍全部必检并补票）。
 - **移除 3 项与 AaTempSpoof 重叠/冲突的边缘功能**：
   - `cvchg_shell_inject` / `cvchg_shell_val` 壳温注入（`rust/cvchg.rs`、`rust/adpf.rs` 的跳过分支、WebUI、`config.ini`、`customize.sh`）；
   - `charge_ctrl` 兼容充电限流及其 `charge_knee_soc` / `charge_temp_wall` / `charge_resume_temp` / `charge_curve`（`rust/charge.rs` 仅保留只读采样与电源状态；`main.rs` / `policy.rs` / `cmd.rs` / WebUI / `config.ini` 同步清理）；
   - `cvchg_bypass_buck`（`PLC_FORCE_BUCK` 强制 Buck 投票；保留 `plc_bypass_active()` 旁路让渡检测）。
   - 旧配置残留键在 `config.ini` 中会被静默忽略，`set` 返回 `err=unknown_key`。
-- **回归**：`rust/cvchg.rs` 新增外部清零抑制、毛刺状态机/门控/复位节点文案等单测（共 12 项 cvchg 单测）；`tests/test_policy_regressions.py` / `tests/test_cvchg_regressions.py` / `tests/run_tests_wsl.sh` 移除旧限流与壳温注入用例，改为断言旧键被拒绝且不写节点。
+- **回归**：`rust/cvchg.rs` 新增外部清零抑制、毛刺状态机/门控/复位节点文案、断充瞬态保持与 SVOOC 回拉门禁等单测（共 13 项 cvchg 单测，整套 `cargo test` 22 项）；`tests/test_cvchg_regressions.py` 新增端到端 `test_23_glitch_offline_transient_keeps_session_and_svoc_fallback`；`tests/test_policy_regressions.py` / `tests/test_cvchg_regressions.py` / `tests/run_tests_wsl.sh` 移除旧限流与壳温注入用例，改为断言旧键被拒绝且不写节点。
 
 ## v3.3.2 · 2026-12-21
 
