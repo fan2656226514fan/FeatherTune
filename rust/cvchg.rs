@@ -1257,6 +1257,17 @@ fn rearm_active_forces(now: u64, chgtype: i64, eff: &EffThresholds) {
         }
         return;
     }
+    // 仅 COOL_DOWN 被复位（实测 OPLUS 充电栈每 ~2s 复位它）：只是正常回收，不算"外部清零"。
+    // 静默补回 COOL_DOWN=0 强控即可，不更新 force_external_clear_ms、不告警、不切 2s 快巡，避免日志刷屏。
+    if cur_ok && fv_ok && !cool_ok {
+        if st().cv.force_external_clear_ms != 0
+            && now.saturating_sub(st().cv.force_external_clear_ms) > FORCE_CLEAR_ACTIVE_MS
+        {
+            st().cv.force_clear_streak = 0;
+        }
+        let _ = vot_force("COOL_DOWN", 0);
+        return;
+    }
     st().cv.force_external_clear_ms = now;
     st().cv.force_clear_streak = st().cv.force_clear_streak.saturating_add(1);
     // 日志限频：新一轮首次检测立即打印，之后每 30s 最多一条，避免 feather.log 被刷爆
@@ -1903,6 +1914,12 @@ fn calc_ufcs_init_target(
             };
             let ufcs_init = if init_pct > 0 { (cap * init_pct / 100).max(2000) } else { 2000 };
             tc = tc.max(ufcs_init);
+            // 高 SOC / 电压裕量偏小起步保护：按实测 IR 压升（~41mΩ）取保守 18mA/mV 限流，
+            // 避免高 SOC 直接插枪时大电流起步把 vbat 顶过 FAILSAFE 红线（低 SOC 裕量大时不生效）。
+            if s.soc >= 65 && margin < 400 {
+                let ir_safe = (margin.max(0) * 18).clamp(1200, 5600);
+                tc = tc.min(ir_safe);
+            }
         } else {
             tc = tc.max(2000);
         }
@@ -2879,6 +2896,12 @@ pub fn cvchg_tick(now_inst: Instant) {
         cv.failsafe_last_hit_ms = 0;
         cv.cv_unlock_hits = 0;
         crate::chglog::note_event("PWR_RECOVER");
+        // 恢复后立即重投一次全部强控并重写当前目标电流（不等下一次周期巡检），缩短重新握手后的爬坡空窗
+        let _ = apply_forces(&eff);
+        st().cv.last_written_ma = -1;
+        let rec_tgt = st().cv.target_current;
+        let _ = write_current(rec_tgt, s.chgtype, true);
+        st().cv.force_check_ms = now;
         logmsg(&format!(
             "cvchg: 电源恢复 vbus={}mV ibat={}mA -> 保持原目标 {}mA，容错宽限 {}s",
             s.vbus_mv,
