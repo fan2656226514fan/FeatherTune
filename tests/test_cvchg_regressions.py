@@ -442,21 +442,26 @@ class CvChgTests(unittest.TestCase):
         self.assertEqual(self.vot_active("VOOC_DISABLE"), "1")
         self.assertEqual(self.vot_active("PPS_DISABLE"), "0")
 
-    def test_10_legacy_charge_ctrl_defers_while_cvchg_engaged(self):
-        """When cvchg is engaged, legacy charge_ctrl does not fight over charging control."""
+    def test_10_removed_legacy_keys_rejected_while_cvchg_engaged(self):
+        """Removed charge_ctrl / shell_inject / bypass_buck keys are rejected and never touch votables."""
         self.start_daemon()
-        self.cli("set", "charge_ctrl", "1")
         self.cli("set", "cvchg_enable", "1")
         time.sleep(0.3)
         st = self.kv("status")
         self.assertEqual(st["cvchg_engaged"], "1")
-        self.assertEqual(st["chg_last_pct"], "-1")
+        self.assertNotIn("cfg_charge_ctrl", st)
+        self.assertNotIn("cfg_cvchg_shell_inject", st)
+        self.assertNotIn("cvchg_shell_on", st)
+        self.assertNotIn("chg_last_pct", st)
+        for key, val in (("charge_ctrl", "1"), ("cvchg_shell_inject", "1"), ("cvchg_bypass_buck", "1")):
+            r = subprocess.run([self.bin, "set", key, val], env=self.env, text=True, capture_output=True, timeout=5)
+            self.assertEqual(r.returncode, 1, f"{key}: {r.stdout}{r.stderr}")
+            self.assertIn("err=unknown_key", r.stdout, f"{key}: {r.stdout}")
 
     def test_11_pd_bypass_no_hooks_and_unplug_cleans_artifacts(self):
-        """PD(6) does not activate warm_hook or shell_inject; unplug clears protocol disables and hooks."""
+        """PD(6) does not activate warm_hook; unplug clears protocol disables and hooks."""
         self.start_daemon()
         self.cli("set", "cvchg_vooc_enable", "0")
-        self.cli("set", "cvchg_shell_inject", "1")
         # Plug in PD(6) charger
         self.fake.set_sample(vbat_mv=4100, ibat_ma=-2000, soc=50, temp01=360, online=1, chgtype=6, vbus_mv=9000)
         self.cli("set", "cvchg_enable", "1")
@@ -763,8 +768,8 @@ class CvChgTests(unittest.TestCase):
         self.assertEqual(st_rec["cvchg_setpoint_mv"], "4530")
         self.assertEqual(self.vot_val("FV_MAX"), "4535")
 
-    def test_18_normal_cv_phase_no_false_unlatch_and_shell_inject_and_qc2_label(self):
-        """Normal CV taper at 4510mV (without prior thermal derating) stays smoothly in cv_only; shell_back inject toggles/restores safely; type=11 reports QC2."""
+    def test_18_normal_cv_phase_no_false_unlatch_and_qc2_label(self):
+        """Normal CV taper at 4510mV (without prior thermal derating) stays smoothly in cv_only; shell_back emul_temp is never written; type=11 reports QC2."""
         self.start_daemon()
         self.cli("set", "cvchg_thermal_target", "480")
         self.fake.set_sample(vbat_mv=4531, ibat_ma=-6200, soc=74, temp01=385, online=1, chgtype=15, vbus_mv=9160)
@@ -780,18 +785,7 @@ class CvChgTests(unittest.TestCase):
         st_cv = self.kv("status")
         self.assertEqual(st_cv["cvchg_phase"], "cv_only", f"normal CV taper must stay latched at 4510mV: {st_cv}")
         self.assertEqual(read_text(self.fake.sys / "class/oplus_chg/battery/mmi_charging_enable"), "1")
-
-        # Enable shell_back injection while engaged & <50C -> writes 36000; disabling immediately clears back to 0
-        self.cli("set", "cvchg_shell_inject", "1")
-        self.cli("apply")
-        st_sh = self.kv("status")
-        self.assertEqual(st_sh["cfg_cvchg_shell_inject"], "1")
-        self.assertEqual(st_sh["cvchg_shell_on"], "1")
-        self.assertEqual(read_text(self.fake.sys / "class/thermal/thermal_zone66/emul_temp"), "36000")
-
-        self.cli("set", "cvchg_shell_inject", "0")
-        st_sh_off = self.kv("status")
-        self.assertEqual(st_sh_off["cvchg_shell_on"], "0")
+        # 壳温注入已移除：受控期间绝不写 shell_back emul_temp
         self.assertEqual(read_text(self.fake.sys / "class/thermal/thermal_zone66/emul_temp"), "0")
 
         # Protocol fallback to QC2 (charge_type=11) reports QC2 cleanly and yields control

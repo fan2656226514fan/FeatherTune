@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::cfg::*;
 use crate::state::st;
 use crate::util::*;
-use crate::{charge, fg, freq, hmbird, tune};
+use crate::{fg, freq, hmbird, tune};
 
 pub struct Spec {
     pub idle: (i32, i32),
@@ -253,7 +253,6 @@ pub fn restore_all() {
     tune::io_tune(false);
     tune::oplus_synergy_restore_all();
     crate::cvchg::cvchg_restore_all();
-    charge::charge_restore();
     let left = if crate::cvchg::is_failsafe_guard_active() {
         crate::journal::restore_where(|p| !p.contains("/CHG_DISABLE/"))
     } else {

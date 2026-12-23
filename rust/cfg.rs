@@ -13,7 +13,6 @@ enum Kind {
     Int(i64, i64),
     Enum(&'static [&'static str]),
     Csv(usize, i64, i64), // 逗号分隔的 n 个整数
-    Curve,
 }
 
 const KEYS: &[(&str, Kind)] = &[
@@ -38,11 +37,6 @@ const KEYS: &[(&str, Kind)] = &[
     ("io_tune", Kind::Bool),
     ("log_level", Kind::Int(0, 2)),
     ("daemon_pin", Kind::Bool),
-    ("charge_ctrl", Kind::Bool),
-    ("charge_knee_soc", Kind::Int(0, 100)),
-    ("charge_temp_wall", Kind::Int(35, 55)),
-    ("charge_resume_temp", Kind::Int(30, 50)),
-    ("charge_curve", Kind::Curve),
     ("battery_cells", Kind::Int(0, 4)),
     ("cvchg_enable", Kind::Bool),
     ("cvchg_thermal_target", Kind::Int(350, 490)),
@@ -63,9 +57,6 @@ const KEYS: &[(&str, Kind)] = &[
     ("cvchg_ufcs_enable", Kind::Bool),
     ("cvchg_vooc_enable", Kind::Bool),
     ("cvchg_pps_enable", Kind::Bool),
-    ("cvchg_bypass_buck", Kind::Bool),
-    ("cvchg_shell_inject", Kind::Bool),
-    ("cvchg_shell_val", Kind::Int(350, 450)),
     ("adpf_enable", Kind::Bool),
     ("adpf_target_fps", Kind::Int(0, 240)),
     ("adpf_uclamp_min_max", Kind::Int(128, 1024)),
@@ -118,23 +109,6 @@ pub fn validate(key: &str, val: &str) -> Result<(), &'static str> {
             let parts: Vec<&str> = val.split(',').collect();
             parts.len() == *n && parts.iter().all(|p| int_ok(p.trim(), *lo, *hi))
         }
-        Kind::Curve => {
-            let mut prev = i64::MIN;
-            let mut count = 0usize;
-            val.split(',').all(|t| match t.split_once(':') {
-                Some((a, b)) => {
-                    if let (Ok(ta), Ok(pb)) = (a.trim().parse::<i64>(), b.trim().parse::<i64>()) {
-                        let valid = (0..=90).contains(&ta) && (20..=100).contains(&pb) && ta > prev;
-                        prev = ta;
-                        count += 1;
-                        valid
-                    } else {
-                        false
-                    }
-                }
-                None => false,
-            }) && count > 0
-        }
     };
     if ok {
         Ok(())
@@ -150,9 +124,6 @@ fn clamp_cfg(c: &mut Cfg) {
     c.game_min_pct = c.game_min_pct.clamp(0, 90);
     c.log_level = c.log_level.clamp(0, 2);
     c.hmbird_frame = c.hmbird_frame.clamp(-1, 240);
-    c.charge_knee_soc = c.charge_knee_soc.clamp(0, 100);
-    c.charge_temp_wall = c.charge_temp_wall.clamp(35, 55);
-    c.charge_resume_temp = c.charge_resume_temp.clamp(30, (c.charge_temp_wall - 1).clamp(30, 50));
     c.battery_cells = c.battery_cells.clamp(0, 4);
     c.cvchg_enable = if c.cvchg_enable != 0 { 1 } else { 0 };
     c.cvchg_thermal_target = c.cvchg_thermal_target.clamp(350, 490);
@@ -182,9 +153,6 @@ fn clamp_cfg(c: &mut Cfg) {
     if c.cvchg_ufcs_enable == 0 && c.cvchg_vooc_enable == 0 && c.cvchg_pps_enable == 0 {
         c.cvchg_pps_enable = 1;
     }
-    c.cvchg_bypass_buck = if c.cvchg_bypass_buck != 0 { 1 } else { 0 };
-    c.cvchg_shell_inject = if c.cvchg_shell_inject != 0 { 1 } else { 0 };
-    c.cvchg_shell_val = c.cvchg_shell_val.clamp(350, 450);
     c.adpf_enable = if c.adpf_enable != 0 { 1 } else { 0 };
     c.adpf_target_fps = if c.adpf_target_fps <= 0 { 0 } else { c.adpf_target_fps.clamp(30, 240) };
     c.adpf_uclamp_min_max = c.adpf_uclamp_min_max.clamp(128, 1024);
@@ -253,11 +221,6 @@ pub fn cfg_load() -> bool {
                 "io_tune" => c.io_tune = b(0),
                 "log_level" => c.log_level = b(1),
                 "daemon_pin" => c.daemon_pin = b(1),
-                "charge_ctrl" => c.charge_ctrl = b(0),
-                "charge_knee_soc" => c.charge_knee_soc = b(67),
-                "charge_temp_wall" => c.charge_temp_wall = b(50),
-                "charge_resume_temp" => c.charge_resume_temp = b(45),
-                "charge_curve" => c.chg_curve = v.to_string(),
                 "battery_cells" => c.battery_cells = b(0),
                 "cvchg_enable" => c.cvchg_enable = b(0),
                 "cvchg_thermal_target" => c.cvchg_thermal_target = b(450),
@@ -278,9 +241,6 @@ pub fn cfg_load() -> bool {
                 "cvchg_ufcs_enable" => c.cvchg_ufcs_enable = b(1),
                 "cvchg_vooc_enable" => c.cvchg_vooc_enable = b(1),
                 "cvchg_pps_enable" => c.cvchg_pps_enable = b(1),
-                "cvchg_bypass_buck" => c.cvchg_bypass_buck = b(0),
-                "cvchg_shell_inject" => c.cvchg_shell_inject = b(0),
-                "cvchg_shell_val" => c.cvchg_shell_val = b(360),
                 "adpf_enable" => c.adpf_enable = b(1),
                 "adpf_target_fps" => c.adpf_target_fps = b(0),
                 "adpf_uclamp_min_max" => c.adpf_uclamp_min_max = b(640),
@@ -310,23 +270,6 @@ pub fn cfg_load() -> bool {
         }
     }
     clamp_cfg(&mut c);
-    // 曲线只保留升序、合法的点（v1.2.6 的 ",43:0" 尾巴会被丢弃）
-    let mut out = String::new();
-    let mut last_t = i64::MIN;
-    for tok in c.chg_curve.split(',') {
-        if let Some((a, b)) = tok.split_once(':') {
-            if let (Ok(t), Ok(p)) = (a.trim().parse::<i64>(), b.trim().parse::<i64>()) {
-                if t >= last_t && t <= 90 && (20..=100).contains(&p) {
-                    last_t = t;
-                    if !out.is_empty() {
-                        out.push(',');
-                    }
-                    out.push_str(&format!("{}:{}", t, p));
-                }
-            }
-        }
-    }
-    c.chg_curve = if out.is_empty() { Cfg::default().chg_curve } else { out };
     st().c = c;
     if was_loaded && st().daemon {
         st().rt.cfg_changed = true;

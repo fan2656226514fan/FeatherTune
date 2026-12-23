@@ -2,6 +2,23 @@
 
 版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，ADPF 主调度设计见 [ADPF_v3.md](docs/ADPF_v3.md)，v2 重构依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)。
 
+## v3.3.2 本地补丁 · 与 AaTempSpoof 共存（未发版）
+
+基于 v3.3.2（66e54ca）的本地定制补丁，未改版本号：
+
+- **规避外部温度伪装模块周期性清零 UFCS_CURR 强控的冲突**（`rust/cvchg.rs`）：
+  - `rearm_active_forces()` 新增外部清零追踪（`force_external_clear_ms` / `force_clear_streak` / `force_clear_log_ms`）：活跃期巡检 5s→2s，日志每 30s 限频一条，补票动作不变；
+  - `eval_timer_reset_need()` 新增 `force_external_clear_ms`：最近 45s 内检测到外部清零时抑制依赖电流凹陷的 `adapter_throttle` / `cap_collapse_recover` / `post_thermal_recover` / `peak_burst_hold` 误判（`timeout180m` 保留）；
+  - `fallback_to_ufcs` 重试放宽：最多 3 次、冷却 30s→20s、定时器重置冷却 120s→60s。
+  - **电源毛刺容错（自动伪插拔断充瞬态）**：`cvchg_tick` 靠前新增毛刺状态机（`pwr_glitch_active/until_ms/log_ms/prev_vbus_mv/prev_ibat_ma`）。检测到 vbus 从 ≥7.0V 塌到 ≤6.5V 或 ibat 从 ≥1200mA 骤降到 ≤500mA 时进入毛刺活跃期：冻结功率上限重算、CV_ONLY（防 vbat 瞬降误解锁 CV_UNLATCH）、FAILSAFE 计数与压制、Timer Reset / peak / BUS_DROP / 满充终止与 PID/温度外环/HARD_RED/EMERG 输出，保持断充前 `cv_only` 与 `target_current` 不变，500ms 快速复查；vbus 回到 ≥7.0V 且 ibat ≥800mA 后进入 9s 恢复宽限窗，重置 PID 积分/微分与 FAILSAFE 计数，宽限内仍抑制 CV_UNLATCH/FAILSAFE/Timer Reset 等但放行 PID/HARD_RED/EMERG 的安全降流；宽限到期后一切恢复正常。真实拔枪/协议掉线/TimerReset 中不进入毛刺。
+  - `rearm_active_forces()` 日志改为列出实际被复位的节点名：`cvchg: 检测到外部复位 COOL_DOWN 强控，重新补票 target=…mA (连续 N 次)`（实测被反复复位的是 `COOL_DOWN/force_active`；三节点仍全部必检并补票）。
+- **移除 3 项与 AaTempSpoof 重叠/冲突的边缘功能**：
+  - `cvchg_shell_inject` / `cvchg_shell_val` 壳温注入（`rust/cvchg.rs`、`rust/adpf.rs` 的跳过分支、WebUI、`config.ini`、`customize.sh`）；
+  - `charge_ctrl` 兼容充电限流及其 `charge_knee_soc` / `charge_temp_wall` / `charge_resume_temp` / `charge_curve`（`rust/charge.rs` 仅保留只读采样与电源状态；`main.rs` / `policy.rs` / `cmd.rs` / WebUI / `config.ini` 同步清理）；
+  - `cvchg_bypass_buck`（`PLC_FORCE_BUCK` 强制 Buck 投票；保留 `plc_bypass_active()` 旁路让渡检测）。
+  - 旧配置残留键在 `config.ini` 中会被静默忽略，`set` 返回 `err=unknown_key`。
+- **回归**：`rust/cvchg.rs` 新增外部清零抑制、毛刺状态机/门控/复位节点文案等单测（共 12 项 cvchg 单测）；`tests/test_policy_regressions.py` / `tests/test_cvchg_regressions.py` / `tests/run_tests_wsl.sh` 移除旧限流与壳温注入用例，改为断言旧键被拒绝且不写节点。
+
 ## v3.3.2 · 2026-12-21
 
 基于一加 15（ColorOS 17）实机 `/proc/oplus_freqreq_monitor/fqm_dump` 采样与 `oplus_bsp_game_opt.ko` 静态反汇编，新增 **只读 `freq_qos` 限频归因诊断** 与 **3 项默认关闭的 OPLUS 原厂内核按场景协同选项**（全部严格 Fail-Closed 记入 `.restore.journal`，切场景/息屏/停用/卸载/`SIGKILL` 崩溃均 100% 原子还原，非一加机型静默跳过）：

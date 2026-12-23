@@ -53,4 +53,4 @@ v3.0.0 编码完成后经独立研究子代理全量审计，检出的 **4 项 P
 ## 5. v3.2.0 深度审计加固补充
 
 - **修复 `apply_critical_min()` 单向棘轮锁高（P0-D1）**：旧实现遇 `cur_min >= want` 一律跳过，导致在 `game-adpf` 或持续活跃场景下，触摸/首帧 boost 到期或热裕量收紧后 `uclamp.min` 永远锁死在高位；v3.2.0 改为仅当外部高于 `want`（`prev_owned != Some(cur_min)`）时退让，若内核现值正是本模块前一次写入的 `owned_min` 且 `cur_min > want`，则主动平滑下调至 `want`（并封顶不超过当前 `cur_max`）。
-- **热裕量传感器与渲染线程完善**：`cpu_zones` 上限从 8 增至 24 并按编号排序（完整覆盖一加 15 的 4 颗超大核 `cpu-1-*` 温区）；开启 `cvchg_shell_inject` 时自动跳过 `shell_back` 防止温区互踩；`scan_threads()` 显式纳入主线程 `fg_pid`；移除过宽的 `"Worker"` 匹配并豁免 `RenderWorker`/`CompositorTile`。
+- **热裕量传感器与渲染线程完善**：`cpu_zones` 上限从 8 增至 24 并按编号排序（完整覆盖一加 15 的 4 颗超大核 `cpu-1-*` 温区）；`shell_back`/`shell_front`/`shell_frame` 全部按真实温区读取（壳温注入 `cvchg_shell_inject` 已随 v3.3.2 本地补丁移除）；`scan_threads()` 显式纳入主线程 `fg_pid`；移除过宽的 `"Worker"` 匹配并豁免 `RenderWorker`/`CompositorTile`。

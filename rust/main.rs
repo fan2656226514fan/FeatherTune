@@ -343,8 +343,6 @@ fn run_daemon() -> i32 {
             if plug_changed || cvchg::next_wake(now).map(|t| now >= t).unwrap_or(true) {
                 cvchg::cvchg_tick(now);
             }
-            let eff_chg = ps.charging || (st().chg.suspended && ps.plugged);
-            charge::charge_tick(eff_chg, st().rt.screen);
             chglog::tick_with_ps(&ps);
             cmd::state_write_with_ps(false, Some(&ps));
         }
@@ -416,13 +414,10 @@ fn housekeeping(tick: u64, now: Instant) -> bool {
         st().rt.last_status = ps.status.clone();
     }
     let charging_now = ps.charging;
-    let plugged_suspended = st().chg.suspended && ps.plugged;
-    let effective_charging = charging_now || plugged_suspended;
-    charge::charge_tick(effective_charging, st().rt.screen);
     chglog::tick_with_ps(&ps);
     if charging_now && !ps.net_dischg && tick % 5 == 0 {
         charge::power_sample(true, st().rt.screen);
-    } else if !effective_charging && st().chg.peak_w10 != 0 {
+    } else if !charging_now && st().chg.peak_w10 != 0 {
         charge::power_sample(false, st().rt.screen);
     }
     if tick % 10 == 0 && st().req_max.iter().any(|&v| v > 0) {

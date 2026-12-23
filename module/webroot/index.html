@@ -332,13 +332,6 @@
         </div>
         <label class="cos-switch"><input type="checkbox" data-key="cvchg_peak_boost" aria-label="120W 峰值短时维持"><i></i></label>
       </div>
-      <div class="list-row">
-        <div class="row-copy">
-          <span class="row-title">壳温 45℃ 墙保护（shell_back）</span>
-          <span class="row-sub" id="cvShellSub">默认关闭；目标 &gt;45℃ 时可选开启，防止机身壳温触发原厂限流（≥50℃/拔线/退出自动归零）</span>
-        </div>
-        <label class="cos-switch"><input type="checkbox" data-key="cvchg_shell_inject" aria-label="壳温 45℃ 墙保护"><i></i></label>
-      </div>
       <div class="slider-block">
         <div class="slider-top">
           <div>
@@ -351,23 +344,15 @@
       </div>
     </section>
 
-    <!-- 兼容限流卡片 -->
-    <div class="sec-hd"><span>兼容保护模式</span></div>
+    <!-- 充电读数卡片 -->
+    <div class="sec-hd"><span>充电读数</span></div>
     <section class="surface list-card">
       <div class="list-row">
         <div class="row-copy">
-          <span class="row-title">充电限流（兼容模式）</span>
-          <span class="row-sub" id="chgSub">只降不升，默认关闭；多协议闭环接管时自动让渡</span>
-        </div>
-        <label class="cos-switch"><input type="checkbox" data-key="charge_ctrl" aria-label="充电限流兼容模式"><i></i></label>
-      </div>
-      <div class="list-row">
-        <div class="row-copy">
-          <span class="row-title">当前限流与读数</span>
+          <span class="row-title">当前充电读数</span>
           <span class="row-sub" id="chgPowerSub">未在充电</span>
         </div>
         <div class="row-right-stack">
-          <span class="badge" id="chgState">已关闭</span>
           <span class="mini-num" id="chgPower">—</span>
         </div>
       </div>

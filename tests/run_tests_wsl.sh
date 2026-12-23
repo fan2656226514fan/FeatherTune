@@ -176,18 +176,14 @@ check "上一次开机的日志被丢弃不回放" 'echo "$out" | grep -q "^rest
 "$BIN" run & DPID=$!
 wait_eval 8 '[ "$(get profile)" = daily ]'
 
-echo "== 12. 充电限流（只降不升）=="
+echo "== 12. 充电采样（旧版兼容限流 charge_ctrl 已移除）=="
 PS="$FAKE/sys/class/power_supply/battery"
-"$BIN" set charge_ctrl 1 >/dev/null
 echo 50 > "$PS/capacity"; echo 500 > "$PS/temp"; echo Charging > "$PS/status"
-check "50℃ 到墙 → 75%" 'wait_eval 4 "[ \"\$(rd $PS/constant_charge_current_max)\" = 4500000 ]"' "$(rd $PS/constant_charge_current_max)"
-echo 540 > "$PS/temp"
-check "54℃ → 暂停充电" 'wait_eval 4 "[ \"\$(rd $PS/input_suspend)\" = 1 ]"' "$(rd $PS/input_suspend)"
-echo 440 > "$PS/temp"
-check "回落 → 恢复充电与满电流" 'wait_eval 4 "[ \"\$(rd $PS/input_suspend)\" = 0 ] && [ \"\$(rd $PS/constant_charge_current_max)\" = 6000000 ]"' "$(rd $PS/input_suspend)/$(rd $PS/constant_charge_current_max)"
-echo 520 > "$PS/temp"; sleep 2.5; echo Discharging > "$PS/status"
-check "停止充电 → 还原" 'wait_eval 4 "[ \"\$(rd $PS/constant_charge_current_max)\" = 6000000 ] && [ \"\$(rd $PS/input_suspend)\" = 0 ]"' "$(rd $PS/constant_charge_current_max)"
-"$BIN" set charge_ctrl 0 >/dev/null
+out=$("$BIN" set charge_ctrl 1)
+check "已移除的 charge_ctrl 键被拒绝为 unknown_key" 'echo "$out" | grep -q "^err=unknown_key"' "$out"
+sleep 1.5
+check "无 charge_ctrl 时限流节点不被触碰" '[ "$(rd $PS/constant_charge_current_max)" = 6000000 ] && [ "$(rd $PS/input_suspend)" = 0 ]' "$(rd $PS/constant_charge_current_max)/$(rd $PS/input_suspend)"
+echo Discharging > "$PS/status"
 P=$("$BIN" power)
 check "双电芯功率 37.5W" 'echo "$P" | grep -q "cells=2" && echo "$P" | grep -q "37.5W"' "$(echo "$P" | head -2)"
 

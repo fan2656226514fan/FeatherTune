@@ -948,18 +948,8 @@ fn update_thermal_headroom(now: u64, gap_ms: u64) -> i32 {
     st().adpf.thermal_last_ms = now;
     probe_thermal_zones();
 
-    // 当 cvchg 开启 shell_back 壳温注入时跳过该节点，防止假壳温致盲 ADPF 热裕量外环
-    let skip_shell_back = st().cv.shell_inject_on && !st().cv.shell_back_tz.is_empty();
-    let shell_back_temp = if skip_shell_back {
-        format!("{}/temp", st().cv.shell_back_tz)
-    } else {
-        String::new()
-    };
     let mut max_skin = 0i64;
     for p in st().adpf.shell_zones.clone() {
-        if skip_shell_back && p == shell_back_temp {
-            continue;
-        }
         let v = rdnum(&p);
         let mc = if (10..=120).contains(&v) { v * 1000 } else { v };
         if (15_000..=80_000).contains(&mc) && mc > max_skin {

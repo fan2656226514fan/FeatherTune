@@ -44,7 +44,7 @@ class Packaging(unittest.TestCase):
         import json
         v, c = build.version()
         prop = (ROOT / 'module/module.prop').read_text(encoding='utf-8')
-        self.assertIn('updateJson=https://raw.githubusercontent.com/mingzun09/FeatherTune/main/update.json', prop)
+        self.assertIn('updateJson=https://raw.githubusercontent.com/fan2656226514fan/FeatherTune/FeatherTune/FeatherTune/main/update.json', prop)
         upd = json.loads((ROOT / 'update.json').read_text(encoding='utf-8'))
         self.assertEqual(upd['version'], v)
         self.assertEqual(upd['versionCode'], int(c))

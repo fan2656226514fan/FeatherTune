@@ -113,10 +113,6 @@ pub fn core_status_with_ps(ps_opt: Option<&PowerState>) -> String {
     kv("charging", b(ps.charging).to_string());
     kv("cells", cells.to_string());
     kv("chg_status", ps.status);
-    kv("chg_gear", s.chg.gear.to_string());
-    kv("chg_node", if s.chg.cur.valid { chg_kind_name(s.chg.cur.kind).to_string() } else { "none".into() });
-    kv("chg_suspend", b(s.chg.suspended).to_string());
-    kv("chg_last_pct", s.chg.last_pct.to_string());
     kv("chglog_active", cl_act);
     kv("chglog_rows", cl_rows.to_string());
     kv("intensity", c.intensity.to_string());
@@ -130,7 +126,6 @@ pub fn core_status_with_ps(ps_opt: Option<&PowerState>) -> String {
     kv("cfg_kill_boost", c.kill_boost.to_string());
     kv("cfg_io", c.io_tune.to_string());
     kv("cfg_launch_boost", c.launch_boost.to_string());
-    kv("cfg_charge_ctrl", c.charge_ctrl.to_string());
     kv("cfg_game_mode", c.game_mode.clone());
     kv("cfg_log_level", c.log_level.to_string());
     kv("version", APP_VER.to_string());
@@ -331,8 +326,6 @@ fn cmd_doctor() -> String {
         }
     }
     o.push_str(&format!("battery={}% {} temp={} cells={}\n", battery_cap(), battery_status(), battery_temp(), battery_cells()));
-    charge_init();
-    o.push_str(&format!("charge ctrl={} node={} kind={} suspend_node={}\n", st().c.charge_ctrl, if st().chg.cur.valid { st().chg.cur.path.clone() } else { "-".into() }, chg_kind_name(st().chg.cur.kind), if st().chg.suspend.valid { st().chg.suspend.path.clone() } else { "-".into() }));
     o.push_str(&crate::adpf::doctor_lines());
     o.push_str(&crate::corealloc::doctor_lines());
     o.push_str(&crate::props::doctor_lines());
@@ -475,43 +468,21 @@ fn cmd_apps(args: &[&str], pre_pkgs: Option<&[String]>) -> String {
 }
 
 fn cmd_charge() -> String {
-    charge_init();
     let (mv, ma) = chg_read_power();
-    let cur_path = st().chg.cur.path.clone();
-    let cur_valid = st().chg.cur.valid;
-    let orig = if cur_valid {
-        journal::orig_of(&cur_path).or_else(|| rdline(&cur_path)).unwrap_or_default()
-    } else {
-        String::new()
-    };
     let cap = battery_cap();
     let temp = battery_temp();
     let status = battery_status();
     let pw10 = power_w10(mv, ma);
     let cells = battery_cells();
     let adap10 = adapter_power_w10();
-    let s = &*st();
-    let c = &s.chg;
+    let c = &st().chg;
     let mut o = format!(
-        "enabled={} active={} suspended={} gear={} last_pct={}\nnode={} kind={} orig={}\nsuspend_node={}\nsoc={} temp={} status={} knee={} wall={} resume={} curve={}\npower={:.1}W cells={} vbat={}mV ibat={:+}mA adapter={:.1}W peak={:.1}W on={:.1}W off={:.1}W\n",
-        s.c.charge_ctrl,
-        b(c.active),
-        b(c.suspended),
-        c.gear,
-        c.last_pct,
-        if c.cur.valid { c.cur.path.as_str() } else { "-" },
-        chg_kind_name(c.cur.kind),
-        orig,
-        if c.suspend.valid { c.suspend.path.as_str() } else { "-" },
+        "soc={} temp={} status={} cells={}\npower={:.1}W vbat={}mV ibat={:+}mA adapter={:.1}W peak={:.1}W on={:.1}W off={:.1}W\n",
         cap,
         temp,
         status,
-        s.c.charge_knee_soc,
-        s.c.charge_temp_wall,
-        s.c.charge_resume_temp,
-        s.c.chg_curve,
-        pw10 as f64 / 10.0,
         cells,
+        pw10 as f64 / 10.0,
         voltage_mv(mv),
         current_ma(ma),
         adap10 as f64 / 10.0,

@@ -62,6 +62,24 @@ const TIMER_RESET_VBAT_MARGIN: i64 = 50;
 const PEAK_BOOST_MAX: i32 = 3;
 const CELL_DIFF_SAFE_MV: i64 = 60;
 
+// 外部模块（如 AaTempSpoof）周期性清零 UFCS_CURR 强控投票时的自适应补票与抑制窗口
+const FORCE_REARM_INTERVAL_MS: u64 = 5000; // 正常巡检间隔
+const FORCE_REARM_FAST_MS: u64 = 2000; // 检测到外部清零期间的加速巡检间隔
+const FORCE_CLEAR_ACTIVE_MS: u64 = 30_000; // 外部清零「仍活跃」判定窗口（影响巡检间隔与 streak 复位）
+const FORCE_CLEAR_SUPPRESS_MS: u64 = 45_000; // 最近一次外部清零后抑制电流凹陷型 Timer Reset 的窗口
+const FORCE_CLEAR_LOG_MS: u64 = 30_000; // 「检测到外部清零」日志限频间隔
+
+// 电源毛刺（外部自动伪插拔 / 重协商瞬态）容错：断充脉冲造成 vbus 塌陷与电流骤降时冻结控制输出，
+// 电源恢复后保留一段宽限窗，防止断充期间 vbat 瞬降误解锁 CV_ONLY、恢复瞬间过冲误触 FAILSAFE。
+const PWR_GLITCH_SETTLE_MS: u64 = 9_000; // 电源恢复后的容错宽限时长
+const PWR_GLITCH_PREV_VBUS_MV: i64 = 7000; // 上一拍 vbus 参考门槛
+const PWR_GLITCH_LOW_VBUS_MV: i64 = 6500; // vbus 塌陷到此线以下即判毛刺
+const PWR_GLITCH_PREV_IBAT_MA: i64 = 1200; // 上一拍 ibat 参考门槛（防止正常 CV 尾段小电流误判）
+const PWR_GLITCH_LOW_IBAT_MA: i64 = 500; // ibat 骤降到几百 mA 即判毛刺（仅在上一拍仍 >=1200mA 时）
+const PWR_GLITCH_RECOVER_VBUS_MV: i64 = 7000; // 电源恢复判定：vbus 回到高压
+const PWR_GLITCH_RECOVER_IBAT_MA: i64 = 800; // 电源恢复判定：电流回到正常水平
+const PWR_GLITCH_TICK_MS: u64 = 500; // 毛刺活跃期的快速复查周期
+
 // ------------------------------------------------------------ 运行期状态 ----
 #[derive(Clone, Debug, Default)]
 pub struct DtSpecs {
@@ -120,7 +138,6 @@ pub struct CvChgState {
     pub nodes_checked: bool,
     pub nodes_ok: bool,
     pub head_cols: HashMap<String, usize>,
-    pub shell_back_tz: String,
 
     pub phase: String,
     pub engaged: bool,
@@ -218,7 +235,7 @@ pub struct CvChgState {
     pub fallback_cool_hits: i32,
     pub fallback_recover_tried: i32,
 
-    // 内核辅助模块 & 进程保活看门狗 & 壳温注入 & 周期自检
+    // 内核辅助模块 & 进程保活看门狗 & 周期自检
     pub ctl_fd: Option<fs::File>,
     pub kmod_attempts: u8,
     pub kmod_next_try_ms: u64,
@@ -231,17 +248,24 @@ pub struct CvChgState {
     pub pdo_hook_on: bool,
     pub ladder_dead: bool,
     pub ladder_mv_last: i64,
-    pub shell_inject_on: bool,
-    pub shell_inject_val_last: i64,
     pub health_check_ms: u64,
     pub force_check_ms: u64,
+    // 外部清零强控追踪：最近一次检测到 force_active 被外部清零的单调毫秒（0=从未/已复位）
+    pub force_external_clear_ms: u64,
+    pub force_clear_streak: u32,
+    pub force_clear_log_ms: u64,
+    // 电源毛刺容错：active=电源尚未回来；until_ms=恢复后宽限截止；prev=上一拍参考
+    pub pwr_glitch_active: bool,
+    pub pwr_glitch_until_ms: u64,
+    pub pwr_glitch_log_ms: u64,
+    pub pwr_prev_vbus_mv: i64,
+    pub pwr_prev_ibat_ma: i64,
 
     // 协议开关变更检测
     pub proto_synced: bool,
     pub last_ufcs_en: i32,
     pub last_vooc_en: i32,
     pub last_pps_en: i32,
-    pub last_bypass_buck: i32,
 
     // 采样缓存 & 下次调度时间
     pub last_sample: Sample,
@@ -427,62 +451,6 @@ fn clear_kernel_hooks() {
     cv.warm_hook_on = false;
     cv.pdo_hook_on = false;
     cv.ladder_mv_last = 0;
-}
-
-// ------------------------------------------------------------ shell_back 壳温注入 ----
-fn find_shell_back_tz() -> Option<String> {
-    if !st().cv.shell_back_tz.is_empty() && exists(&format!("{}/emul_temp", st().cv.shell_back_tz)) {
-        return Some(st().cv.shell_back_tz.clone());
-    }
-    let troot = format!("{}/class/thermal", st().p.sys);
-    for e in fs::read_dir(&troot).ok()?.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if !name.starts_with("thermal_zone") {
-            continue;
-        }
-        let tz = format!("{}/{}", troot, name);
-        if rdline(&format!("{}/type", tz)).as_deref() == Some("shell_back")
-            && exists(&format!("{}/emul_temp", tz))
-        {
-            st().cv.shell_back_tz = tz.clone();
-            return Some(tz);
-        }
-    }
-    None
-}
-
-fn shell_inject_set(val01: i64) -> bool {
-    if !(350..=450).contains(&val01) {
-        return false;
-    }
-    let Some(tz) = find_shell_back_tz() else { return false };
-    let emul = format!("{}/emul_temp", tz);
-    if !journal::record(&emul, "0") {
-        return false;
-    }
-    let mc = (val01 * 100).to_string();
-    if !write_node_chmod(&emul, &mc, false) {
-        journal::drop_where(|x| x == emul);
-        return false;
-    }
-    if rdline(&format!("{}/temp", tz)).as_deref() != Some(mc.as_str()) {
-        // 核验未生效时立即回滚 emul_temp=0 并清理 journal，防止残留孤儿注入
-        let _ = write_node_chmod(&emul, "0", false);
-        journal::drop_where(|x| x == emul);
-        return false;
-    }
-    true
-}
-
-fn shell_inject_clear() {
-    if let Some(tz) = find_shell_back_tz() {
-        let emul = format!("{}/emul_temp", tz);
-        if write_node_chmod(&emul, "0", false) {
-            journal::drop_where(|x| x == emul);
-        }
-    }
-    st().cv.shell_inject_on = false;
-    st().cv.shell_inject_val_last = 0;
 }
 
 // ------------------------------------------------------------ DT 硬件安全标定 ----
@@ -1126,14 +1094,10 @@ fn apply_protocol_switches() {
         let _ = set_disable_node("VOOC_DISABLE", !vooc);
     }
     let _ = set_disable_node("PPS_DISABLE", !pps);
-    if exists(&format!("{}/PLC_FORCE_BUCK/force_active", vot_root())) {
-        let _ = set_disable_node("PLC_FORCE_BUCK", st().c.cvchg_bypass_buck != 0);
-    }
     st().cv.proto_synced = true;
     st().cv.last_ufcs_en = st().c.cvchg_ufcs_enable;
     st().cv.last_vooc_en = st().c.cvchg_vooc_enable;
     st().cv.last_pps_en = st().c.cvchg_pps_enable;
-    st().cv.last_bypass_buck = st().c.cvchg_bypass_buck;
 }
 
 fn restore_vooc_temp_disable() {
@@ -1225,11 +1189,38 @@ fn write_current(val_ma_in: i64, chgtype: i64, force_wr: bool) -> bool {
     true
 }
 
+fn force_external_clear_active(now: u64, last_clear_ms: u64) -> bool {
+    last_clear_ms != 0 && now.saturating_sub(last_clear_ms) <= FORCE_CLEAR_ACTIVE_MS
+}
+
+/// 列出实际被复位的强控节点名（逗号连接）。三元组任一节点 force_active 被外部置 0 都视为外部复位；
+/// 实测外部温度伪装模块周期伪插拔时，OPLUS 充电栈真正反复复位的是 `COOL_DOWN/force_active`，
+/// `UFCS_CURR`/`FV_MAX` 通常保持为 1。此处只修正日志文案，三个节点仍全部必检，任一被复位即补票。
+fn force_reset_nodes(cur_ok: bool, cool_ok: bool, fv_ok: bool, cnode: &str) -> String {
+    let mut v: Vec<&str> = Vec::new();
+    if !cur_ok {
+        v.push(cnode);
+    }
+    if !cool_ok {
+        v.push("COOL_DOWN");
+    }
+    if !fv_ok {
+        v.push("FV_MAX");
+    }
+    v.join(",")
+}
+
 fn rearm_active_forces(now: u64, chgtype: i64, eff: &EffThresholds) {
     if !st().cv.engaged || st().cv.failsafe_latched || st().cv.high_temp_hold {
         return;
     }
-    if st().cv.force_check_ms != 0 && now.saturating_sub(st().cv.force_check_ms) < 5000 {
+    // 外部清零活跃期间加速巡检（5s -> 2s），压缩强控缺失造成的电流凹陷窗口；停止后自动回落 5s
+    let interval = if force_external_clear_active(now, st().cv.force_external_clear_ms) {
+        FORCE_REARM_FAST_MS
+    } else {
+        FORCE_REARM_INTERVAL_MS
+    };
+    if st().cv.force_check_ms != 0 && now.saturating_sub(st().cv.force_check_ms) < interval {
         return;
     }
     st().cv.force_check_ms = now;
@@ -1239,16 +1230,37 @@ fn rearm_active_forces(now: u64, chgtype: i64, eff: &EffThresholds) {
         _ => return,
     };
     let root = vot_root();
-    let ok = rdline(&format!("{}/{}/force_active", root, cnode)).as_deref() == Some("1")
-        && rdline(&format!("{}/COOL_DOWN/force_active", root)).as_deref() == Some("1")
-        && rdline(&format!("{}/FV_MAX/force_active", root)).as_deref() == Some("1");
-    if !ok {
-        logmsg(&format!("cvchg: 检测到外部清零 {} 强控，重新补票 target={}mA", cnode, st().cv.target_current));
-        let _ = apply_forces(eff);
-        st().cv.last_written_ma = -1;
-        let tgt = st().cv.target_current;
-        let _ = write_current(tgt, chgtype, true);
+    let cur_ok = rdline(&format!("{}/{}/force_active", root, cnode)).as_deref() == Some("1");
+    let cool_ok = rdline(&format!("{}/COOL_DOWN/force_active", root)).as_deref() == Some("1");
+    let fv_ok = rdline(&format!("{}/FV_MAX/force_active", root)).as_deref() == Some("1");
+    let ok = cur_ok && cool_ok && fv_ok;
+    if ok {
+        // 外部清零已停止且超过活跃窗口：复位连续计数，下次再出现时按新一轮首次检测处理
+        if st().cv.force_external_clear_ms != 0
+            && now.saturating_sub(st().cv.force_external_clear_ms) > FORCE_CLEAR_ACTIVE_MS
+        {
+            st().cv.force_clear_streak = 0;
+        }
+        return;
     }
+    st().cv.force_external_clear_ms = now;
+    st().cv.force_clear_streak = st().cv.force_clear_streak.saturating_add(1);
+    // 日志限频：新一轮首次检测立即打印，之后每 30s 最多一条，避免 feather.log 被刷爆
+    if st().cv.force_clear_streak == 1
+        || st().cv.force_clear_log_ms == 0
+        || now.saturating_sub(st().cv.force_clear_log_ms) >= FORCE_CLEAR_LOG_MS
+    {
+        st().cv.force_clear_log_ms = now;
+        let nodes = force_reset_nodes(cur_ok, cool_ok, fv_ok, cnode);
+        logmsg(&format!(
+            "cvchg: 检测到外部复位 {} 强控，重新补票 target={}mA (连续 {} 次)",
+            nodes, st().cv.target_current, st().cv.force_clear_streak
+        ));
+    }
+    let _ = apply_forces(eff);
+    st().cv.last_written_ma = -1;
+    let tgt = st().cv.target_current;
+    let _ = write_current(tgt, chgtype, true);
 }
 
 // ------------------------------------------------------------ 内核钩子同步 ----
@@ -1380,28 +1392,6 @@ fn sync_kernel_hooks(s: &Sample, eff: &EffThresholds) {
     } else {
         st().cv.pdo_hook_on = false;
     }
-
-    // 5. 可选 shell_back 壳温注入（默认关闭，严格限于 ENGAGED 受控期、非高温/非 failsafe）
-    let want_shell = st().cv.engaged
-        && proto_managed
-        && !st().cv.high_temp_hold
-        && !st().cv.plc_hold
-        && !st().cv.failsafe_latched
-        && !st().cv.done_full
-        && s.temp01 < max_t
-        && st().c.cvchg_shell_inject != 0;
-    let want_val = (st().c.cvchg_shell_val as i64).clamp(350, 450);
-    if want_shell {
-        if (!st().cv.shell_inject_on || st().cv.shell_inject_val_last != want_val)
-            && shell_inject_set(want_val)
-        {
-            st().cv.shell_inject_on = true;
-            st().cv.shell_inject_val_last = want_val;
-            logmsg(&format!("cvchg: shell_back 壳温注入={:.1}℃", want_val as f64 / 10.0));
-        }
-    } else if st().cv.shell_inject_on {
-        shell_inject_clear();
-    }
 }
 
 // ------------------------------------------------------------ 释放与全部还原 ----
@@ -1423,12 +1413,8 @@ fn release_session(mode: ReleaseMode) {
         }
         let _ = vot_clear(v);
     }
-    if mode == ReleaseMode::Full {
-        let _ = vot_clear("PLC_FORCE_BUCK");
-    }
-    // 3. 最后清零 4 处可逆内核钩子、壳温注入与临时 VOOC 禁用
+    // 3. 最后清零 4 处可逆内核钩子与临时 VOOC 禁用
     clear_kernel_hooks();
-    shell_inject_clear();
     restore_vooc_temp_disable();
 
     let cv = &mut st().cv;
@@ -1473,6 +1459,14 @@ fn release_session(mode: ReleaseMode) {
     cv.tr_until_ms = 0;
     cv.last_written_ma = -1;
     cv.force_check_ms = 0;
+    cv.force_external_clear_ms = 0;
+    cv.force_clear_streak = 0;
+    cv.force_clear_log_ms = 0;
+    cv.pwr_glitch_active = false;
+    cv.pwr_glitch_until_ms = 0;
+    cv.pwr_glitch_log_ms = 0;
+    cv.pwr_prev_vbus_mv = 0;
+    cv.pwr_prev_ibat_ma = 0;
     cv.last_fv_mv = 0;
     cv.tv_derate_mv = 0;
     cv.th_hist.clear();
@@ -1510,6 +1504,15 @@ fn reset_plug_session() {
     cv.fallback_since_ms = 0;
     cv.fallback_cool_hits = 0;
     cv.fallback_recover_tried = 0;
+    cv.force_check_ms = 0;
+    cv.force_external_clear_ms = 0;
+    cv.force_clear_streak = 0;
+    cv.force_clear_log_ms = 0;
+    cv.pwr_glitch_active = false;
+    cv.pwr_glitch_until_ms = 0;
+    cv.pwr_glitch_log_ms = 0;
+    cv.pwr_prev_vbus_mv = 0;
+    cv.pwr_prev_ibat_ma = 0;
     cv.tv_derate_mv = 0;
     cv.last_fv_mv = 0;
 }
@@ -1522,7 +1525,6 @@ fn has_any_active_artifact() -> bool {
         || cv.ladder_hook_on
         || cv.warm_hook_on
         || cv.pdo_hook_on
-        || cv.shell_inject_on
         || cv.failsafe_latched
         || cv.high_temp_hold
         || cv.plc_hold
@@ -1540,15 +1542,6 @@ fn has_any_active_artifact() -> bool {
 
 pub fn is_failsafe_guard_active() -> bool {
     st().cv.failsafe_latched
-}
-
-/// 供 charge.rs 判断 cvchg 是否正在主动接管或处于保护/重协商期，避免旧版 charge_ctrl 抢写节点
-pub fn is_managing() -> bool {
-    st().c.enable != 0
-        && st().c.cvchg_enable != 0
-        && (st().cv.engaged
-            || st().cv.failsafe_latched
-            || st().cv.tr_phase != TimerResetPhase::Idle)
 }
 
 /// 供守护进程停止、enable=0、restore 命令或 cvchg_enable=0 调用：
@@ -2378,7 +2371,6 @@ pub fn on_config_changed() {
         if st().c.cvchg_ufcs_enable != st().cv.last_ufcs_en
             || st().c.cvchg_vooc_enable != st().cv.last_vooc_en
             || st().c.cvchg_pps_enable != st().cv.last_pps_en
-            || st().c.cvchg_bypass_buck != st().cv.last_bypass_buck
         {
             apply_protocol_switches();
         }
@@ -2387,9 +2379,6 @@ pub fn on_config_changed() {
             if vot_force("FV_MAX", eff.fv_target) {
                 st().cv.last_fv_mv = eff.fv_target;
             }
-        }
-        if st().c.cvchg_shell_inject == 0 && st().cv.shell_inject_on {
-            shell_inject_clear();
         }
     }
 }
@@ -2462,6 +2451,106 @@ fn handle_unplug() {
     }
     st().cv.phase = "unplugged".into();
     st().cv.next_due = None;
+}
+
+// ------------------------------------------------------------ 电源毛刺容错 ----
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PwrGlitchEvent {
+    None,
+    Enter,
+    Recover,
+}
+
+/// 毛刺门控：
+/// - `active`：电源尚未回来（vbus 塌陷 / ibat 骤降仍在持续），冻结一切控制输出；
+/// - `grace`：电源已回来处于恢复宽限窗，允许 PID / HARD_RED / EMERG 的安全降流，
+///   但抑制 CV_UNLATCH、FAILSAFE 计数与压制、Timer Reset、peak 统计、BUS_DROP 与满充终止。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PwrGlitchGate {
+    active: bool,
+    grace: bool,
+}
+
+impl PwrGlitchGate {
+    fn evaluate(active: bool, until_ms: u64, now: u64) -> Self {
+        PwrGlitchGate { active, grace: until_ms != 0 && now < until_ms }
+    }
+    fn any(&self) -> bool {
+        self.active || self.grace
+    }
+    /// 毛刺活跃期冻结全部控制输出（PID 积分/微分、温度外环、HARD_RED/EMERG、write_current 升流）；宽限窗内不冻结
+    fn control_frozen(&self) -> bool {
+        self.active
+    }
+    /// 实时过压 FAILSAFE 判定是否生效：毛刺活跃期与恢复宽限窗内一律抑制（由 EMERG/HARD_RED/PID 降流收敛，宽限后照常捕获）
+    fn failsafe_enabled(&self) -> bool {
+        !self.any()
+    }
+    /// CV_ONLY 状态机（CV_UNLATCH / CV_ONLY latch）是否允许推进：活跃期与宽限窗内均冻结，保持断充前状态
+    fn cv_only_enabled(&self) -> bool {
+        !self.any()
+    }
+    /// Timer Reset / 峰值统计 / BUS_DROP / 满充终止 / 功率上限重算等统计判定是否允许推进
+    fn stats_enabled(&self) -> bool {
+        !self.any()
+    }
+}
+
+/// 仅真实接管 PPS/UFCS、有线在线、非放空、且不处于 Timer Reset 脉宽脉冲中才允许毛刺判定。
+/// 真实拔枪（s.online=false / wired_online=false）、协议掉线、正常充电均不会进入毛刺状态。
+fn pwr_glitch_eligible(engaged: bool, online: bool, discharging: bool, chgtype: i64, tr_idle: bool) -> bool {
+    engaged && online && !discharging && (chgtype == 8 || chgtype == 15) && tr_idle
+}
+
+/// 单拍毛刺触发判定（纯函数）：
+/// - 总线塌陷：上一拍 vbus >= 7000mV 且本拍 <= 6500mV（断充/重协商瞬态，高压直充掉回 5V 档）；
+/// - 电流骤降：上一拍 ibat >= 1200mA 且本拍 <= 500mA。
+/// 注意：不单凭 ibat 绝对值判定——正常 CV 尾段 ibat 会缓慢降到几百 mA 而 vbus 始终维持高压；
+/// 这里要求上一拍仍 >=1200mA 的阶跃式骤降，真实的温控降流 / 恒压缓慢降流都不满足该阶跃条件。
+fn pwr_glitch_detect(prev_vbus_mv: i64, prev_ibat_ma: i64, vbus_mv: i64, ibat_ma: i64) -> bool {
+    (prev_vbus_mv >= PWR_GLITCH_PREV_VBUS_MV && vbus_mv <= PWR_GLITCH_LOW_VBUS_MV)
+        || (prev_ibat_ma >= PWR_GLITCH_PREV_IBAT_MA && ibat_ma <= PWR_GLITCH_LOW_IBAT_MA)
+}
+
+/// 电源恢复判定：vbus 回到 >=7000mV 且 ibat 回到 >=800mA。
+fn pwr_glitch_recovered(vbus_mv: i64, ibat_ma: i64) -> bool {
+    vbus_mv >= PWR_GLITCH_RECOVER_VBUS_MV && ibat_ma >= PWR_GLITCH_RECOVER_IBAT_MA
+}
+
+/// 单拍电源毛刺状态机（纯函数，不读写全局状态）：
+/// 每拍都会刷新 prev_vbus/prev_ibat（无论是否接管）；不满足条件（真实拔枪/协议掉线/非接管/TimerReset 中）
+/// 时立即清空毛刺与宽限状态。返回 Enter 时调用方打印「检测到电源毛刺」日志；
+/// 返回 Recover 时调用方打印恢复日志并重置 PID 积分/微分与 FAILSAFE 计数。
+fn pwr_glitch_step(cv: &mut CvChgState, now: u64, s: &Sample, eligible: bool) -> PwrGlitchEvent {
+    let prev_vbus = cv.pwr_prev_vbus_mv;
+    let prev_ibat = cv.pwr_prev_ibat_ma;
+    cv.pwr_prev_vbus_mv = s.vbus_mv;
+    cv.pwr_prev_ibat_ma = s.ibat_ma;
+    if !eligible {
+        cv.pwr_glitch_active = false;
+        cv.pwr_glitch_until_ms = 0;
+        return PwrGlitchEvent::None;
+    }
+    if pwr_glitch_detect(prev_vbus, prev_ibat, s.vbus_mv, s.ibat_ma) {
+        let mut ev = PwrGlitchEvent::None;
+        if !cv.pwr_glitch_active {
+            ev = PwrGlitchEvent::Enter;
+            cv.pwr_glitch_log_ms = now;
+        }
+        cv.pwr_glitch_active = true;
+        cv.pwr_glitch_until_ms = now + PWR_GLITCH_SETTLE_MS;
+        return ev;
+    }
+    if cv.pwr_glitch_active {
+        // 电源尚未回来：每拍续期，避免宽限窗提前过期
+        cv.pwr_glitch_until_ms = now + PWR_GLITCH_SETTLE_MS;
+        if pwr_glitch_recovered(s.vbus_mv, s.ibat_ma) {
+            cv.pwr_glitch_active = false;
+            cv.pwr_glitch_log_ms = now;
+            return PwrGlitchEvent::Recover;
+        }
+    }
+    PwrGlitchEvent::None
 }
 
 pub fn cvchg_tick(now_inst: Instant) {
@@ -2591,22 +2680,67 @@ pub fn cvchg_tick(now_inst: Instant) {
         }
     }
 
-    if let Some(cap) = compute_cap(&s) {
-        st().cv.cap_current = cap;
-        st().cv.cap_valid = true;
-        if cap != st().cv.cap_logged {
-            logmsg(&format!("cvchg: 功率上限 proto={} power={}mW -> {}mA", s.chgtype, s.adapter_power_mw.min(s.cpa_power_mw), cap));
-            st().cv.cap_logged = cap;
+    // ---- 电源毛刺检测与容错宽限（必须在功率上限、FAILSAFE、CV_ONLY、PID、Timer Reset 判定之前）----
+    // 外部自动伪插拔 / 重协商会把 MMI 断充约 2s：vbus 从高压塌到 5V 档、ibat 骤降到几百 mA；
+    // 断充期间 vbat 瞬降容易误解锁 CV_ONLY，恢复瞬间电流又容易过冲触发 FAILSAFE 并被强压到 910mA。
+    let glitch_eligible = pwr_glitch_eligible(
+        st().cv.engaged,
+        s.online,
+        s.discharging,
+        s.chgtype,
+        st().cv.tr_phase == TimerResetPhase::Idle,
+    );
+    let glitch_ev = pwr_glitch_step(&mut st().cv, now, &s, glitch_eligible);
+    if glitch_ev == PwrGlitchEvent::Enter {
+        crate::chglog::note_event("PWR_GLITCH");
+        logmsg(&format!(
+            "cvchg: 检测到电源毛刺(断充/重协商瞬态) vbus={}mV ibat={}mA -> 进入容错宽限",
+            s.vbus_mv, s.ibat_ma
+        ));
+    }
+    let pwr_guard = PwrGlitchGate::evaluate(st().cv.pwr_glitch_active, st().cv.pwr_glitch_until_ms, now);
+
+    // 毛刺/宽限期间冻结功率上限重算：伪插拔时 adapter_power 可能瞬时塌陷或缺失，
+    // 若照常更新会把 cap_valid 置 false 或把目标压低，导致 release_session 丢掉整个接管会话。
+    if pwr_guard.stats_enabled() {
+        if let Some(cap) = compute_cap(&s) {
+            st().cv.cap_current = cap;
+            st().cv.cap_valid = true;
+            if cap != st().cv.cap_logged {
+                logmsg(&format!("cvchg: 功率上限 proto={} power={}mW -> {}mA", s.chgtype, s.adapter_power_mw.min(s.cpa_power_mw), cap));
+                st().cv.cap_logged = cap;
+            }
+        } else {
+            st().cv.cap_current = 0;
+            st().cv.cap_valid = false;
         }
-    } else {
-        st().cv.cap_current = 0;
-        st().cv.cap_valid = false;
     }
 
     let tv_derate = if s.online { update_tv_derate(s.temp01) } else { st().cv.tv_derate_mv };
     let eff = compute_eff_thresholds(s.chgtype, tv_derate);
     st().cv.last_eff = eff;
     update_gauge_freshness(&s, now);
+
+    if glitch_ev == PwrGlitchEvent::Recover {
+        // 电源回来：保持断充前的 cv_only 与 target_current 不变（不瞬间放流），清 PID 积分/微分与 FAILSAFE 计数；
+        // 之后 9s 宽限窗内仍抑制 CV_UNLATCH 与 FAILSAFE 计数，只允许 PID / HARD_RED / EMERG 的安全降流。
+        let cv = &mut st().cv;
+        cv.pid_integral = 0;
+        cv.pid_last_error = eff.setpoint - s.vbat_mv;
+        cv.pid_last_ms = now;
+        cv.failsafe_hits = 0;
+        cv.failsafe_since_ms = 0;
+        cv.failsafe_last_hit_ms = 0;
+        cv.cv_unlock_hits = 0;
+        crate::chglog::note_event("PWR_RECOVER");
+        logmsg(&format!(
+            "cvchg: 电源恢复 vbus={}mV ibat={}mA -> 保持原目标 {}mA，容错宽限 {}s",
+            s.vbus_mv,
+            s.ibat_ma,
+            cv.target_current,
+            PWR_GLITCH_SETTLE_MS / 1000
+        ));
+    }
 
     // 60s 周期核查内核钩子健康
     if now.saturating_sub(st().cv.health_check_ms) >= 60_000 {
@@ -2708,7 +2842,10 @@ pub fn cvchg_tick(now_inst: Instant) {
         return;
     }
 
-    if st().cv.engaged && s.vbat_mv >= eff.failsafe {
+    // 毛刺/宽限窗内跳过实时 OVER-VOLT FAILSAFE 的计数与压制（防断充恢复瞬间过冲被误压到 derate_floor=910mA 并累计锁存）；
+    // 宽限内过压的安全收敛交给后续 EMERG / HARD_RED / PID 降流方向；真实持续过压会在宽限窗结束后按原逻辑立即被捕获。
+    // 走 else 分支也会把残留的 failsafe_hits 清零，避免跨毛刺累计。
+    if pwr_guard.failsafe_enabled() && st().cv.engaged && s.vbat_mv >= eff.failsafe {
         let mut fs_tgt = if s.chgtype == 8 {
             if st().cv.failsafe_hits == 0 || st().cv.gauge_fresh {
                 if !s.discharging && s.ibat_ma > 0 { s.ibat_ma - 600 } else { st().c.cvchg_derate_floor as i64 }
@@ -2793,7 +2930,6 @@ pub fn cvchg_tick(now_inst: Instant) {
             st().cv.high_temp_logged = true;
         } else {
             clear_kernel_hooks();
-            shell_inject_clear();
         }
         st().cv.high_temp_hold = true;
         update_phase_label();
@@ -2811,7 +2947,6 @@ pub fn cvchg_tick(now_inst: Instant) {
                 release_session(ReleaseMode::Full);
             } else {
                 clear_kernel_hooks();
-                shell_inject_clear();
             }
             update_phase_label();
             st().cv.next_due = Some(now_inst + Duration::from_secs(5));
@@ -2971,7 +3106,7 @@ pub fn cvchg_tick(now_inst: Instant) {
             st().cv.fallback_cool_hits = 0;
         }
         // 若本次插线会话原本运行 UFCS，因中途异常或 45℃ 准入限制退档到 QC2/QC3/PD/DCP，
-        // 当电池降温至 <=42.0℃ 且电芯电压留有足够安全裕量（< setpoint-50mV）时，自动发起一次受控重握手恢复 UFCS（最多 2 次）
+        // 当电池降温至 <=42.0℃ 且电芯电压留有足够安全裕量（< setpoint-50mV）时，自动发起受控重握手恢复 UFCS（最多 3 次）
         let can_recover_ufcs = is_fallback_slow
             && st().cv.session_fast_proto == 15
             && st().c.cvchg_timer_reset != 0
@@ -2981,14 +3116,14 @@ pub fn cvchg_tick(now_inst: Instant) {
             && !st().cv.failsafe_latched
             && !st().cv.done_full
             && st().cv.drop_count < MAX_REENGAGE
-            && st().cv.fallback_recover_tried < 2
+            && st().cv.fallback_recover_tried < 3
             && st().cv.timer_reset_count < TIMER_RESET_MAX
             && s.temp01 <= (th_target_now - 20).min(420)
             && s.soc < TIMER_RESET_SOC
             && s.vbat_mv < eff.setpoint - 50
             && screen_settled(now_inst)
-            && now.saturating_sub(st().cv.fallback_since_ms) >= 30_000
-            && (st().cv.last_timer_reset_ms == 0 || now.saturating_sub(st().cv.last_timer_reset_ms) >= 120_000);
+            && now.saturating_sub(st().cv.fallback_since_ms) >= 20_000
+            && (st().cv.last_timer_reset_ms == 0 || now.saturating_sub(st().cv.last_timer_reset_ms) >= 60_000);
         if can_recover_ufcs {
             st().cv.fallback_cool_hits += 1;
             if st().cv.fallback_cool_hits >= 3 {
@@ -3113,7 +3248,13 @@ pub fn cvchg_tick(now_inst: Instant) {
         sync_kernel_hooks(&s, &eff);
     }
 
-    update_cv_only(&s, &eff);
+    if !pwr_guard.cv_only_enabled() {
+        // 毛刺 / 宽限窗内冻结 CV_ONLY 状态机：断充期间 vbat 瞬降不累计 cv_unlock_hits、不 CV_UNLATCH，
+        // 也不再新 latch cv_only；保持断充前的 cv_only 状态。
+        st().cv.cv_unlock_hits = 0;
+    } else {
+        update_cv_only(&s, &eff);
+    }
     rearm_active_forces(now, s.chgtype, &eff);
 
     // 温压耦合实时同步 FV_MAX（温度跨过 45/47/48.5℃ 或降温滞回恢复时平滑更新浮充电压上限）
@@ -3126,7 +3267,9 @@ pub fn cvchg_tick(now_inst: Instant) {
     }
 
     // 跳过接管/重协商后前 45s 冷启动冲峰，仅记录真实稳态平台峰值，杜绝把 75~82W 正常稳态误判为适配器降档
-    if s.chgtype == 15
+    // 毛刺 / 宽限窗内 ibat 会塌陷，跳过峰值采样与 Timer Reset 收益评估（避免把断充瞬态当成降档或无效重协商）
+    if pwr_guard.stats_enabled()
+        && s.chgtype == 15
         && !s.discharging
         && v_high_ok(&s)
         && now >= st().cv.tr_peak_ready_ms
@@ -3138,7 +3281,7 @@ pub fn cvchg_tick(now_inst: Instant) {
     // 重协商后评估收益：
     // - 120W 峰值续接（18s 窗口）：若适配器过热未能回到 >=9800mA，1 次即收束本轮峰值续接（不影响常规降档自愈）；
     // - 常规降档自愈（45s 窗口）：连续 2 次稳态无显著增益（< +600mA）自动熔断。
-    if st().cv.tr_eval_due_ms != 0 && now >= st().cv.tr_eval_due_ms {
+    if pwr_guard.stats_enabled() && st().cv.tr_eval_due_ms != 0 && now >= st().cv.tr_eval_due_ms {
         st().cv.tr_eval_due_ms = 0;
         let pre = st().cv.tr_pre_ibat;
         if st().cv.tr_eval_is_peak_boost {
@@ -3168,7 +3311,9 @@ pub fn cvchg_tick(now_inst: Instant) {
     }
 
     // 9. 按需 UFCS Timer Reset（严格门禁：<43.5℃ 防撞 45℃ 内核准入墙、电压 <eff.stop 恒压优先、亮灭屏 15s 静默期、相对暴跌 8 拍防抖）
+    // 毛刺 / 宽限窗内不判定、不累计拍数，避免外部断充造成的电流凹陷误触发重协商。
     if st().c.cvchg_timer_reset != 0
+        && pwr_guard.stats_enabled()
         && !st().cv.cv_only
         && !s.discharging
         && s.chgtype == 15
@@ -3198,6 +3343,7 @@ pub fn cvchg_tick(now_inst: Instant) {
             peak_boost_count: st().cv.peak_boost_count,
             screen_on: st().rt.screen,
             screen_settled: screen_settled(now_inst),
+            force_external_clear_ms: st().cv.force_external_clear_ms,
         };
         if let Some((why, need_hits)) = eval_timer_reset_need(&inp) {
             st().cv.throttle_hits += 1;
@@ -3216,6 +3362,17 @@ pub fn cvchg_tick(now_inst: Instant) {
 
     if v_high_ok(&s) {
         st().cv.saw_high_v = true;
+    }
+
+    if pwr_guard.control_frozen() {
+        // 毛刺活跃（电源尚未回来）：冻结 PID 积分/微分、温度外环、HARD_RED / EMERG 与 write_current 升流，
+        // 保持断充前的 cv_only 与 target_current；仅保留遥测与钩子同步，500ms 后快速复查电源是否恢复。
+        st().cv.throttle_hits = 0;
+        st().cv.drop_lo_since_ms = 0;
+        st().cv.term_hits = 0;
+        update_phase_label();
+        st().cv.next_due = Some(now_inst + Duration::from_millis(PWR_GLITCH_TICK_MS));
+        return;
     }
 
     // 10. 速度型 PI 温控闭环步进
@@ -3260,7 +3417,10 @@ pub fn cvchg_tick(now_inst: Instant) {
 
     // 12. BUS_DROP 3.5s 时间防抖检测
     let mut drop_now = false;
-    if st().cv.renegotiate_until_ms == 0 || now >= st().cv.renegotiate_until_ms {
+    if !pwr_guard.stats_enabled() {
+        // 毛刺 / 宽限窗内 vbus 塌到 5V 档属于外部断充瞬态，不计 BUS_DROP（否则 3.5s 就会误判掉压并释放会话）
+        st().cv.drop_lo_since_ms = 0;
+    } else if st().cv.renegotiate_until_ms == 0 || now >= st().cv.renegotiate_until_ms {
         st().cv.renegotiate_until_ms = 0;
         let check_drop = (!st().cv.cv_only && st().cv.target_current > 1200)
             || (st().cv.cv_only && st().cv.target_current > 2000);
@@ -3300,8 +3460,10 @@ pub fn cvchg_tick(now_inst: Instant) {
         return;
     }
 
-    // 13. 满充终止
-    if s.soc >= TERM_SOC && !s.discharging && s.ibat_ma <= TERM_CURR {
+    // 13. 满充终止（毛刺 / 宽限窗内 ibat 会被断充压低，不累计终止拍数）
+    if !pwr_guard.stats_enabled() {
+        st().cv.term_hits = 0;
+    } else if s.soc >= TERM_SOC && !s.discharging && s.ibat_ma <= TERM_CURR {
         st().cv.term_hits += 1;
         if st().cv.term_hits >= TERM_COUNT {
             crate::chglog::note_event("TERMINATE");
@@ -3410,6 +3572,8 @@ struct TrEvalInput {
     peak_boost_count: i32,
     screen_on: bool,
     screen_settled: bool,
+    /// 最近一次检测到外部模块清零 force_active 的单调毫秒时间戳（0=无）
+    force_external_clear_ms: u64,
 }
 
 /// 纯函数判定是否需要 UFCS Timer Reset，返回 `Some((原因, 所需连续拍数))`。
@@ -3417,7 +3581,9 @@ struct TrEvalInput {
 ///   1. 温度 >= 43.5℃ 绝不中断 UFCS（避免重进 oplus_ufcs_switch_run_flow 撞上 45℃ 准入墙跌至 18W QC2）；
 ///   2. 电芯电压 >= eff_stop（约 4.50V）绝不重握手（恒压阶段严格遵循电压曲线，不制造冷启动过压尖峰）；
 ///   3. 亮灭屏切换 15s 内静默，连续 2 次重协商稳态无增益（< +600mA）即熔断；
-///   4. 仅在相对占比深度塌陷（熄屏 <=68%/72%，亮屏 <=58%/62%）且绝对缺口 >=2200mA 时才判定适配器降档。
+///   4. 仅在相对占比深度塌陷（熄屏 <=68%/72%，亮屏 <=58%/62%）且绝对缺口 >=2200mA 时才判定适配器降档；
+///   5. 最近 45s 内检测到外部模块清零 force_active 时，抑制一切依赖电流凹陷的判定（保留 timeout180m），
+///      防止外部补票凹陷被误判为适配器降档而重协商掉到 QC2 慢协议。
 fn eval_timer_reset_need(inp: &TrEvalInput) -> Option<(&'static str, i32)> {
     if inp.vbat_mv >= inp.eff_stop
         || inp.soc > 82
@@ -3434,6 +3600,13 @@ fn eval_timer_reset_need(inp: &TrEvalInput) -> Option<(&'static str, i32)> {
     }
     if inp.elapsed >= 10_800_000 {
         return Some(("timeout180m", 1));
+    }
+    // 外部模块（如 AaTempSpoof）周期性清零 UFCS_CURR 强控投票时，电流会短暂凹陷而不是适配器真实降档；
+    // 窗口内抑制所有依赖电流骤降的 Timer Reset 判定，避免误触发重协商掉到 QC2 慢协议。timeout180m 不受影响。
+    if inp.force_external_clear_ms != 0
+        && inp.now.saturating_sub(inp.force_external_clear_ms) <= FORCE_CLEAR_SUPPRESS_MS
+    {
+        return None;
     }
 
     // 降温后恢复通道：兼容「温控降流后电流锁死低档」与「协议功率上限塌陷（如 120W -> 55W）」
@@ -3526,13 +3699,12 @@ pub fn status_lines() -> String {
         && cv.cap_current >= 10_000
         && cv.last_sample.ibat_ma >= cv.cap_current * 92 / 100;
     format!(
-        "cfg_cvchg_enable={}\ncfg_cvchg_thermal_target={}\ncfg_cvchg_kmod_enable={}\ncfg_cvchg_timer_reset={}\ncfg_cvchg_peak_boost={}\ncfg_cvchg_shell_inject={}\ncvchg_phase={}\ncvchg_engaged={}\ncvchg_proto={}\ncvchg_target_ma={}\ncvchg_ceiling_ma={}\ncvchg_cap_ma={}\ncvchg_setpoint_mv={}\ncvchg_failsafe_mv={}\ncvchg_tv_derate_mv={}\ncvchg_vbat_diff_mv={}\ncvchg_th_pred={}\ncvchg_kmod={}\ncvchg_nodes_ok={}\ncvchg_kmod_err={}\ncvchg_hooks={}{}{}{}\ncvchg_shell_on={}\ncvchg_tr_count={}\ncvchg_peak_boost_cnt={}\ncvchg_peak_active={}\ncvchg_plc={}\ncvchg_drops={}\n",
+        "cfg_cvchg_enable={}\ncfg_cvchg_thermal_target={}\ncfg_cvchg_kmod_enable={}\ncfg_cvchg_timer_reset={}\ncfg_cvchg_peak_boost={}\ncvchg_phase={}\ncvchg_engaged={}\ncvchg_proto={}\ncvchg_target_ma={}\ncvchg_ceiling_ma={}\ncvchg_cap_ma={}\ncvchg_setpoint_mv={}\ncvchg_failsafe_mv={}\ncvchg_tv_derate_mv={}\ncvchg_vbat_diff_mv={}\ncvchg_th_pred={}\ncvchg_kmod={}\ncvchg_nodes_ok={}\ncvchg_kmod_err={}\ncvchg_hooks={}{}{}{}\ncvchg_tr_count={}\ncvchg_peak_boost_cnt={}\ncvchg_peak_active={}\ncvchg_plc={}\ncvchg_drops={}\n",
         c.cvchg_enable,
         c.cvchg_thermal_target,
         c.cvchg_kmod_enable,
         c.cvchg_timer_reset,
         c.cvchg_peak_boost,
-        c.cvchg_shell_inject,
         phase,
         cv.engaged as i32,
         proto_name(cv.last_sample.chgtype),
@@ -3551,7 +3723,6 @@ pub fn status_lines() -> String {
         cv.full_hook_on as i32,
         cv.warm_hook_on as i32,
         cv.pdo_hook_on as i32,
-        cv.shell_inject_on as i32,
         cv.timer_reset_count,
         cv.peak_boost_count,
         peak_active as i32,
@@ -3570,7 +3741,7 @@ pub fn doctor_lines() -> String {
     let (plc_on, plc_code) = plc_bypass_active();
     let mut o = String::new();
     o.push_str(&format!(
-        "cvchg enable={} nodes_ok={} kmod_en={} kmod_loaded={} ko_exists={} phase={} tv_derate={}mV tr_cnt={} peak_boost={}(cnt={}) shell={}\n",
+        "cvchg enable={} nodes_ok={} kmod_en={} kmod_loaded={} ko_exists={} phase={} tv_derate={}mV tr_cnt={} peak_boost={}(cnt={})\n",
         st().c.cvchg_enable,
         ok as i32,
         st().c.cvchg_kmod_enable,
@@ -3581,7 +3752,6 @@ pub fn doctor_lines() -> String {
         st().cv.timer_reset_count,
         st().c.cvchg_peak_boost,
         st().cv.peak_boost_count,
-        st().cv.shell_inject_on as i32
     ));
     if !st().cv.kmod_last_err.is_empty() {
         o.push_str(&format!("cvchg kmod_err={}\n", st().cv.kmod_last_err));
@@ -3637,7 +3807,219 @@ mod tests {
             peak_boost_count: 0,
             screen_on: false,
             screen_settled: true,
+            force_external_clear_ms: 0,
         }
+    }
+
+    #[test]
+    fn external_force_clear_suppresses_dip_based_timer_reset_only_within_window() {
+        // 基线：适配器真实降档（电流骤降）→ 判定 adapter_throttle
+        let mut inp = base_tr_input();
+        inp.ibat_ma = 5000;
+        inp.adapter_peak_ibat = 9100;
+        assert_eq!(eval_timer_reset_need(&inp), Some(("adapter_throttle", 8)));
+
+        // 外部清零活跃窗口内（最近 5s 刚清过）→ 抑制，不触发 TIMER_RESET
+        inp.force_external_clear_ms = inp.now - 5_000;
+        assert_eq!(eval_timer_reset_need(&inp), None);
+
+        // 窗口边缘（44s < 45s）仍抑制
+        inp.force_external_clear_ms = inp.now - 44_000;
+        assert_eq!(eval_timer_reset_need(&inp), None);
+
+        // 超过抑制窗口后恢复 adapter_throttle 真实降档判定
+        inp.force_external_clear_ms = inp.now - FORCE_CLEAR_SUPPRESS_MS - 1;
+        assert_eq!(eval_timer_reset_need(&inp), Some(("adapter_throttle", 8)));
+
+        // 依赖电流凹陷的恢复通道同样在窗口内被抑制
+        let mut cap = base_tr_input();
+        cap.elapsed = 65_000;
+        cap.cap_current = 5000;
+        cap.target_current = 5000;
+        cap.ceiling = 5000;
+        cap.ibat_ma = 2100;
+        cap.temp01 = 420;
+        assert_eq!(eval_timer_reset_need(&cap), Some(("cap_collapse_recover", 5)));
+        cap.force_external_clear_ms = cap.now - 10_000;
+        assert_eq!(eval_timer_reset_need(&cap), None);
+        let mut stuck = base_tr_input();
+        stuck.elapsed = 80_000;
+        stuck.thermal_drop_ms = 1;
+        stuck.target_current = 6000;
+        stuck.ceiling = 6000;
+        stuck.ibat_ma = 3000;
+        stuck.temp01 = 410;
+        assert_eq!(eval_timer_reset_need(&stuck), Some(("post_thermal_recover", 5)));
+        stuck.force_external_clear_ms = stuck.now - 10_000;
+        assert_eq!(eval_timer_reset_need(&stuck), None);
+
+        // timeout180m 属于硬超时兜底，不受外部清零窗口抑制
+        let mut to = base_tr_input();
+        to.elapsed = 10_800_000;
+        to.force_external_clear_ms = to.now - 1_000;
+        assert_eq!(eval_timer_reset_need(&to), Some(("timeout180m", 1)));
+    }
+
+    fn glitch_sample(vbus_mv: i64, ibat_ma: i64, online: bool, chgtype: i64) -> Sample {
+        Sample {
+            vbat_mv: 4354,
+            vbat_diff_mv: 2,
+            ibat_ma,
+            online,
+            chgtype,
+            vbus_mv,
+            discharging: !online && ibat_ma == 0,
+            temp01: 360,
+            soc: 82,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pwr_glitch_state_machine_enters_holds_recovers_and_expires_grace() {
+        let mut cv = CvChgState::default();
+        // 正常 UFCS 高压直充首拍：只记录参考值，不进入毛刺
+        let s0 = glitch_sample(9100, 4505, true, 15);
+        assert_eq!(pwr_glitch_step(&mut cv, 1_000, &s0, true), PwrGlitchEvent::None);
+        assert!(!cv.pwr_glitch_active);
+        assert_eq!((cv.pwr_prev_vbus_mv, cv.pwr_prev_ibat_ma), (9100, 4505));
+        // 参考值更新后，正常 UA 波动/持续电流都应保持非毛刺
+        let s_norm = glitch_sample(9050, 3200, true, 15);
+        assert_eq!(pwr_glitch_step(&mut cv, 2_000, &s_norm, true), PwrGlitchEvent::None);
+        assert!(!cv.pwr_glitch_active);
+
+        // 伪插拔断充：vbus 9.1V -> 5.2V、ibat -> 几百 mA：进入毛刺（每次进入只产生一次 Enter）
+        let s_dip = glitch_sample(5193, 1085, true, 15);
+        assert!(pwr_glitch_detect(9050, 3200, 5193, 1085));
+        assert_eq!(pwr_glitch_step(&mut cv, 3_000, &s_dip, true), PwrGlitchEvent::Enter);
+        assert!(cv.pwr_glitch_active);
+        assert_eq!(cv.pwr_glitch_until_ms, 3_000 + PWR_GLITCH_SETTLE_MS);
+
+        // 毛刺持续（仍处低总线）：不重复 Enter，每拍续期
+        let s_dip2 = glitch_sample(5150, 420, true, 15);
+        assert_eq!(pwr_glitch_step(&mut cv, 5_000, &s_dip2, true), PwrGlitchEvent::None);
+        assert!(cv.pwr_glitch_active);
+        assert_eq!(cv.pwr_glitch_until_ms, 5_000 + PWR_GLITCH_SETTLE_MS);
+
+        // 仅 vbus 恢复但 ibat 仍 <800mA：电源未真正回来，保持 active 并续期
+        let s_half = glitch_sample(9050, 700, true, 15);
+        assert_eq!(pwr_glitch_step(&mut cv, 6_000, &s_half, true), PwrGlitchEvent::None);
+        assert!(cv.pwr_glitch_active);
+        assert_eq!(cv.pwr_glitch_until_ms, 6_000 + PWR_GLITCH_SETTLE_MS);
+
+        // 电源回来（vbus>=7000 且 ibat>=800）：退出 active，进入 9s 恢复宽限
+        let s_rec = glitch_sample(9050, 3200, true, 15);
+        assert_eq!(pwr_glitch_step(&mut cv, 7_000, &s_rec, true), PwrGlitchEvent::Recover);
+        assert!(!cv.pwr_glitch_active);
+        assert_eq!(cv.pwr_glitch_until_ms, 7_000 + PWR_GLITCH_SETTLE_MS);
+        // 恢复后再来一次塌陷（宽限窗内）应立即重新进入毛刺
+        let s_dip3 = glitch_sample(5200, 300, true, 15);
+        assert_eq!(pwr_glitch_step(&mut cv, 8_000, &s_rec, true), PwrGlitchEvent::None);
+        assert_eq!(pwr_glitch_step(&mut cv, 9_000, &s_dip3, true), PwrGlitchEvent::Enter);
+        assert!(cv.pwr_glitch_active);
+        assert_eq!(cv.pwr_glitch_until_ms, 9_000 + PWR_GLITCH_SETTLE_MS);
+    }
+
+    #[test]
+    fn pwr_glitch_ignores_real_unplug_non_managed_and_normal_cv_tail() {
+        // 真实拔枪：online=false / 放电 / 协议掉 0，即使 vbus/ibat 归零也不进入毛刺
+        let mut cv = CvChgState::default();
+        let s0 = glitch_sample(9100, 4505, true, 15);
+        assert_eq!(pwr_glitch_step(&mut cv, 1_000, &s0, true), PwrGlitchEvent::None);
+        let unplugged = glitch_sample(0, 0, false, 0);
+        assert!(!pwr_glitch_eligible(true, unplugged.online, unplugged.discharging, unplugged.chgtype, true));
+        assert_eq!(pwr_glitch_step(&mut cv, 2_000, &unplugged, false), PwrGlitchEvent::None);
+        assert!(!cv.pwr_glitch_active);
+        assert_eq!(cv.pwr_glitch_until_ms, 0);
+        assert_eq!((cv.pwr_prev_vbus_mv, cv.pwr_prev_ibat_ma), (0, 0));
+
+        // 正常 CV 尾段：ibat 缓慢降到几百 mA 而 vbus 保持高压，不触发
+        assert!(!pwr_glitch_detect(9100, 900, 9100, 300));
+        assert!(!pwr_glitch_detect(9100, 4505, 8950, 4300)); // 温控/恒压小幅降流不满足 vbus 塌陷
+        // 电流骤降仅在上一拍仍 >=1200mA 时才算阶跃；且需 <=500mA
+        assert!(pwr_glitch_detect(9100, 1200, 9100, 500));
+        assert!(pwr_glitch_detect(7100, 4500, 6500, 3000)); // 仅 vbus 塌陷也触发
+        assert!(!pwr_glitch_detect(9100, 1199, 9100, 500));
+        assert!(!pwr_glitch_detect(9100, 4505, 9100, 501));
+
+        // Timer Reset 脉宽/等待中不判毛刺；PD/SVOOC/未接管/放电都不判；PPS 与 UFCS 允许
+        assert!(!pwr_glitch_eligible(true, true, false, 15, false));
+        assert!(!pwr_glitch_eligible(false, true, false, 15, true));
+        assert!(!pwr_glitch_eligible(true, true, false, 11, true));
+        assert!(!pwr_glitch_eligible(true, true, false, 14, true));
+        assert!(!pwr_glitch_eligible(true, true, true, 15, true));
+        assert!(!pwr_glitch_eligible(true, false, false, 15, true));
+        assert!(pwr_glitch_eligible(true, true, false, 8, true));
+        assert!(pwr_glitch_eligible(true, true, false, 15, true));
+
+        // 已在毛刺中遇到真实拔枪：立即清空毛刺与宽限，不残留
+        let mut cv2 = CvChgState::default();
+        let a = glitch_sample(9100, 4505, true, 15);
+        let b = glitch_sample(5193, 1085, true, 15);
+        let _ = pwr_glitch_step(&mut cv2, 1_000, &a, true);
+        assert_eq!(pwr_glitch_step(&mut cv2, 2_000, &b, true), PwrGlitchEvent::Enter);
+        assert_eq!(pwr_glitch_step(&mut cv2, 3_000, &unplugged, false), PwrGlitchEvent::None);
+        assert!(!cv2.pwr_glitch_active);
+        assert_eq!(cv2.pwr_glitch_until_ms, 0);
+    }
+
+    #[test]
+    fn pwr_glitch_grace_suppresses_unlatch_failsafe_and_timer_reset_until_expiry() {
+        let now = 300_000;
+        let mut cv = CvChgState::default();
+        cv.engaged = true;
+        cv.cv_only = true;
+        cv.target_current = 4400;
+        cv.failsafe_hits = 2;
+
+        // 断充塌陷 → Enter：毛刺活跃期门控冻结全部控制输出，保持 cv_only 与 target 原值
+        let prev = glitch_sample(9100, 4505, true, 15);
+        let dip = glitch_sample(5193, 1085, true, 15);
+        assert_eq!(pwr_glitch_step(&mut cv, now, &prev, true), PwrGlitchEvent::None);
+        assert_eq!(pwr_glitch_step(&mut cv, now + 2_000, &dip, true), PwrGlitchEvent::Enter);
+        let g_active = PwrGlitchGate::evaluate(cv.pwr_glitch_active, cv.pwr_glitch_until_ms, now + 2_500);
+        assert!(g_active.any());
+        assert!(g_active.control_frozen(), "活跃期冻结 PID/温度外环/HARD_RED/EMERG/write_current");
+        assert!(!g_active.failsafe_enabled(), "活跃期抑制 FAILSAFE 计数与压制");
+        assert!(!g_active.cv_only_enabled(), "活跃期抑制 CV_UNLATCH/CV_ONLY latch");
+        assert!(!g_active.stats_enabled(), "活跃期抑制 Timer Reset/peak/BUS_DROP/满充终止");
+        assert!(cv.cv_only && cv.target_current == 4400);
+
+        // 若没有门控，断充塌陷数据会被 eval_timer_reset_need 判成 adapter_throttle（说明门控必要）
+        let mut inp = base_tr_input();
+        inp.ibat_ma = 2000;
+        inp.adapter_peak_ibat = 10904;
+        assert_eq!(eval_timer_reset_need(&inp), Some(("adapter_throttle", 8)));
+
+        // 电源恢复 → Recover：保持 cv_only/target，进入宽限窗（不冻结控制，允许安全降流方向）
+        let rec = glitch_sample(9050, 3200, true, 15);
+        assert_eq!(pwr_glitch_step(&mut cv, now + 4_000, &rec, true), PwrGlitchEvent::Recover);
+        assert!(!cv.pwr_glitch_active);
+        assert!(cv.cv_only, "恢复瞬间仍保持 cv_only，不解锁放流");
+        assert_eq!(cv.target_current, 4400, "恢复瞬间保持断充前 target，不瞬间放流");
+        let g_grace = PwrGlitchGate::evaluate(cv.pwr_glitch_active, cv.pwr_glitch_until_ms, now + 4_100);
+        assert!(g_grace.any() && !g_grace.control_frozen());
+        assert!(!g_grace.failsafe_enabled(), "宽限窗内恢复瞬间过冲 4568mV 不计 FAILSAFE");
+        assert!(!g_grace.cv_only_enabled(), "宽限窗内防 CV_UNLATCH");
+        assert!(!g_grace.stats_enabled(), "宽限窗内抑制 Timer Reset/peak/BUS_DROP");
+
+        // 宽限期满前 1ms 仍抑制；到达 until 后 FAILSAFE / CV_ONLY / Timer Reset 逻辑全部恢复
+        let until = cv.pwr_glitch_until_ms;
+        assert_eq!(until, now + 4_000 + PWR_GLITCH_SETTLE_MS);
+        let g_last = PwrGlitchGate::evaluate(false, until, until - 1);
+        assert!(!g_last.failsafe_enabled() && !g_last.cv_only_enabled() && !g_last.stats_enabled());
+        let g_after = PwrGlitchGate::evaluate(false, until, until);
+        assert!(g_after.failsafe_enabled() && g_after.cv_only_enabled() && g_after.stats_enabled() && !g_after.control_frozen());
+    }
+
+    #[test]
+    fn force_reset_nodes_lists_only_actually_reset_votables() {
+        assert_eq!(force_reset_nodes(true, true, true, "UFCS_CURR"), "");
+        // 实测外部温度伪装模块伪插拔时真正被复位的是 COOL_DOWN/force_active
+        assert_eq!(force_reset_nodes(true, false, true, "UFCS_CURR"), "COOL_DOWN");
+        assert_eq!(force_reset_nodes(false, false, true, "UFCS_CURR"), "UFCS_CURR,COOL_DOWN");
+        assert_eq!(force_reset_nodes(false, false, false, "PPS_CURR"), "PPS_CURR,COOL_DOWN,FV_MAX");
+        assert_eq!(force_reset_nodes(true, true, false, "PPS_CURR"), "FV_MAX");
     }
 
     #[test]

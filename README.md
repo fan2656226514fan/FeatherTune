@@ -56,7 +56,7 @@ flowchart LR
         K1["cpufreq freq_qos (护栏)<br/>scaling_max/min_freq<br/>(释放写 cpuinfo_max/min)"]
         K2["隔离 cpuset + sched_setaffinity<br/>/dev/cpuset/feathertune · cgroup uclamp.max"]
         K3["hmbird_II (默认交还)<br/>显式规则走 prefer_cpu/cluster 协同"]
-        K4["oplus-votable / cvchg.ko (可逆)<br/>UFCS/PPS 闭环 · 4 钩子默认全 0<br/>兼容限流 charge_ctrl"]
+        K4["oplus-votable / cvchg.ko (可逆)<br/>UFCS/PPS 闭环 · 4 钩子默认全 0"]
     end
 
     E1 --> POL & ADPF
@@ -179,7 +179,7 @@ v3.3 新增与 ADPF 正交互补的 **纯 Rust 三层核心分配双引擎**（�
 - **硬件拓扑**：运行时自动探测 cpufreq policy、频点表、核心容量与屏幕刷新率，不硬编码机型
 
 ### 安装步骤
-1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v3.3.2.zip`（已装 `v2.1.2+` 可直接在 ROOT 管理器内在线更新），刷入并重启。
+1. 从 [Releases](https://github.com/fan2656226514fan/FeatherTune/FeatherTune/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v3.3.2.zip`（已装 `v2.1.2+` 可直接在 ROOT 管理器内在线更新），刷入并重启。
    - 覆盖升级会无损保留用户配置，逐键补全缺失配置项（含 `corealloc.conf`）并合并新版游戏名单。
 2. **打开 WebUI**：
    - **KernelSU / SukiSU / APatch**：直接在模块列表点击「WebUI」。

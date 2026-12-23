@@ -32,14 +32,14 @@ const MOCK_STATE = {
   cfg_thread_opt: '1', cfg_screen_off: '1', cfg_kill_boost: '0', cfg_touch_aware: '1',
   cfg_io: '0', cfg_launch_boost: '1', cfg_adpf_enable: '1',
   cfg_cvchg_enable: '1', cfg_cvchg_kmod_enable: '1', cfg_cvchg_thermal_target: '450',
-  cfg_cvchg_timer_reset: '1', cfg_cvchg_peak_boost: '0', cfg_cvchg_shell_inject: '0',
+  cfg_cvchg_timer_reset: '1', cfg_cvchg_peak_boost: '0',
   cvchg_phase: 'engaged', cvchg_engaged: '1', cvchg_proto: 'UFCS',
   cvchg_target_ma: '10900', cvchg_ceiling_ma: '10900', cvchg_cap_ma: '10900', cvchg_setpoint_mv: '4530',
-  cvchg_tv_derate_mv: '0', cvchg_vbat_diff_mv: '2', cvchg_shell_on: '0', cvchg_tr_count: '0',
+  cvchg_tv_derate_mv: '0', cvchg_vbat_diff_mv: '2', cvchg_tr_count: '0',
   cvchg_peak_boost_cnt: '0', cvchg_peak_active: '0',
   cvchg_th_pred: '412', cvchg_kmod: '1', cvchg_nodes_ok: '1', cvchg_hooks: '1011',
   charging: '1', cells: '2', chg_mv: '4280', chg_ma: '6750', chg_w: '578', chg_in_w: '612',
-  chg_peak: '764', chg_peak_on: '612', chg_peak_off: '764', chg_node: 'hidl',
+  chg_peak: '764', chg_peak_on: '612', chg_peak_off: '764',
   chglog_active: 'chg_20261216_170000.csv', chglog_rows: '42',
   adpf_active: '1', adpf_mode: 'daily', adpf_uclamp_min: '0', adpf_worker_max: '512',
   adpf_jank: 'light', adpf_headroom: '96', adpf_crit_tids: '4', adpf_work_tids: '6',
@@ -781,10 +781,9 @@ function render() {
     auto_game: state.cfg_auto_game, thread_opt: state.cfg_thread_opt,
     screen_off_saver: state.cfg_screen_off, kill_boost: state.cfg_kill_boost,
     launch_boost: state.cfg_launch_boost, io_tune: state.cfg_io,
-    touch_aware: state.cfg_touch_aware, charge_ctrl: state.cfg_charge_ctrl,
+    touch_aware: state.cfg_touch_aware,
     cvchg_enable: state.cfg_cvchg_enable, cvchg_kmod_enable: state.cfg_cvchg_kmod_enable,
     cvchg_timer_reset: state.cfg_cvchg_timer_reset, cvchg_peak_boost: state.cfg_cvchg_peak_boost,
-    cvchg_shell_inject: state.cfg_cvchg_shell_inject,
     prop_sf_adpf: state.cfg_prop_sf_adpf, prop_hwui_hint: state.cfg_prop_hwui_hint,
     prop_adreno_no_aff: state.cfg_prop_adreno_no_aff,
     core_alloc: state.cfg_core_alloc, core_alloc_cpuset: state.cfg_core_alloc_cpuset,
@@ -984,15 +983,6 @@ function render() {
           ? '已开启，但需同时打开「UFCS 掉档自动重协商」才可续接峰值'
           : `已开启 · 120W 熄屏短时维持（<41.5℃ / <60% / <4.39V，本轮 ${pkCnt}/3 次${peakAct ? ' · 满载冲刺中' : ''}）`);
     }
-    if ($('#cvShellSub')) {
-      const shCfg = state.cfg_cvchg_shell_inject === '1';
-      const shLive = state.cvchg_shell_on === '1';
-      setText($('#cvShellSub'), shLive
-        ? 'shell_back 壳温注入生效中（受控期防 45℃ 壳温限流，≥50℃/拔线自动归零）'
-        : shCfg
-          ? '已开启，将在 UFCS/PPS 接管且电池 <50℃ 时按需介入（真实电芯温度绝不伪造）'
-          : '默认关闭；目标 >45℃ 时可选开启，防止机身壳温触发原厂限流（≥50℃/拔线/退出自动归零）');
-    }
     if ($('#cvSub')) {
       const tgtMa = parseInt(state.cvchg_target_ma || '0', 10);
       const predT = parseInt(state.cvchg_th_pred || '0', 10);
@@ -1010,22 +1000,7 @@ function render() {
     }
   }
 
-  // 兼容限流状态
-  const chgEl = $('#chgState');
-  if (chgEl) {
-    const en = state.cfg_charge_ctrl === '1';
-    const cvEng = state.cvchg_engaged === '1';
-    const susp = state.chg_suspend === '1';
-    const pct = parseInt(state.chg_last_pct || '-1', 10);
-    const node = state.chg_node || 'none';
-    setText(chgEl, cvEng ? '已让渡闭环' : !en ? '已关闭' : susp ? '高温暂停' : pct > 0 && pct < 100 ? `限流 ${pct}%` : '不限流');
-    chgEl.classList.toggle('on', en && !cvEng && (susp || (pct > 0 && pct < 100)));
-    setText($('#chgSub'), cvEng ? '多协议恒压闭环接管中，兼容限流自动让渡'
-      : !en ? '只降不升，默认关闭；多协议闭环接管时自动让渡'
-      : node === 'none' ? '未找到可写限流节点（仅温控保护有效）'
-      : susp ? '电池过热已暂停输入，降温后自动恢复'
-      : '满速段不干预；达自定义温控墙降流，回落至恢复温度即恢复 100%');
-  }
+  // 充电读数（只读）
   const pEl = $('#chgPower');
   if (pEl) {
     const pk = parseInt(state.chg_peak || '0', 10);
@@ -2663,10 +2638,8 @@ $('#btnRestart')?.addEventListener('click', async () => {
 function isChargingControlActive() {
   const ph = state.cvchg_phase || '';
   const cvActive = state.cvchg_engaged === '1' || ph === 'engaged' || ph === 'cv_only' || ph === 'failsafe';
-  const chgPct = parseInt(state.chg_last_pct || '-1', 10);
-  const legacyActive = state.chg_suspend === '1' || (chgPct >= 0 && chgPct < 100);
   const pluggedKmod = state.charging === '1' && state.cvchg_kmod === '1';
-  return cvActive || legacyActive || pluggedKmod;
+  return cvActive || pluggedKmod;
 }
 function openRestoreSheet(chargingActive) {
   const sheet = $('#restoreSheet');

@@ -120,11 +120,6 @@ pub struct Cfg {
     pub io_tune: i32,
     pub log_level: i32,
     pub daemon_pin: i32,
-    pub charge_ctrl: i32,
-    pub charge_knee_soc: i32,
-    pub charge_temp_wall: i32,
-    pub charge_resume_temp: i32,
-    pub chg_curve: String,
     pub battery_cells: i32,
     // 多协议恒压充电加速与速度型 PI 温控闭环（默认关闭，仅 UFCS/PPS 接管，SVOOC 交还原厂）
     pub cvchg_enable: i32,
@@ -146,9 +141,6 @@ pub struct Cfg {
     pub cvchg_ufcs_enable: i32,
     pub cvchg_vooc_enable: i32,
     pub cvchg_pps_enable: i32,
-    pub cvchg_bypass_buck: i32,
-    pub cvchg_shell_inject: i32,
-    pub cvchg_shell_val: i32,
     // Google ADPF 范式主调度闭环（per-task sched_setattr uclamp + 非对称 PID + 热裕量）
     pub adpf_enable: i32,
     pub adpf_target_fps: i32,
@@ -196,11 +188,6 @@ impl Default for Cfg {
             io_tune: 0,
             log_level: 1,
             daemon_pin: 1,
-            charge_ctrl: 0,
-            charge_knee_soc: 67,
-            charge_temp_wall: 50,
-            charge_resume_temp: 45,
-            chg_curve: "36:100,38:88,40:78,42:66,44:55,50:50".into(),
             battery_cells: 0,
             cvchg_enable: 0,
             cvchg_thermal_target: 450,
@@ -221,9 +208,6 @@ impl Default for Cfg {
             cvchg_ufcs_enable: 1,
             cvchg_vooc_enable: 1,
             cvchg_pps_enable: 1,
-            cvchg_bypass_buck: 0,
-            cvchg_shell_inject: 0,
-            cvchg_shell_val: 360,
             adpf_enable: 1,
             adpf_target_fps: 0,
             adpf_uclamp_min_max: 640,
@@ -377,25 +361,8 @@ pub struct EventState {
     pub ok: bool,
 }
 
-#[derive(Clone, Default)]
-pub struct ChgNode {
-    pub path: String,
-    pub valid: bool,
-    pub kind: i32, // 0=µA 1=mA 2=charger v2 current_now（息屏 HIDL 限流）
-}
-
 #[derive(Default)]
 pub struct ChargeState {
-    pub cur: ChgNode,
-    pub suspend: ChgNode,
-    pub ready: bool,
-    pub active: bool,
-    pub suspended: bool,
-    pub last_pct: i32,
-    pub gear: i32,
-    pub orig_cur: i64,
-    pub base_ma: i64,
-    pub v2_written: i64,
     pub peak_w10: i64,
     pub peak_on_w10: i64,
     pub peak_off_w10: i64,
@@ -486,7 +453,7 @@ impl State {
             input: InputState::default(),
             ev: EventState { ino_fd: -1, wd_topapp: -1, wd_data: -1, wd_mod: -1, wd_bright: -1, ..Default::default() },
             uev: crate::uevent::UeventState::fresh(),
-            chg: ChargeState { last_pct: -1, ..Default::default() },
+            chg: ChargeState::default(),
             chglog: crate::chglog::ChgLogState::default(),
             cv: crate::cvchg::CvChgState { last_written_ma: -1, gauge_last_ibat: -1, ..Default::default() },
             adpf: crate::adpf::AdpfState::fresh(),

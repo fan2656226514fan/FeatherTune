@@ -209,40 +209,32 @@ class PolicyRegressions(unittest.TestCase):
         self.assertIn("ok=deleted:", self.cmd("app del com.test.app"))
         self.assertEqual(self.status().get("profile"), "daily")
 
-    def test_charge_suspend_does_not_oscillate_when_status_changes(self):
+    def test_removed_charge_ctrl_and_shell_keys_are_ignored(self):
         ps = self.fake / "sys/class/power_supply/battery"
         usb = self.fake / "sys/class/power_supply/usb"
         self.fg(1111, 5555)
         self.start("daily")
-        self.cmd("set charge_ctrl 1")
+        # 旧配置残留键（charge_ctrl / shell_inject / bypass_buck 等）：set 必须返回 unknown_key
+        for key, val in (("charge_ctrl", "1"), ("charge_knee_soc", "67"), ("charge_temp_wall", "50"),
+                         ("charge_resume_temp", "45"), ("charge_curve", "36:100,50:50"),
+                         ("cvchg_shell_inject", "1"), ("cvchg_shell_val", "360"), ("cvchg_bypass_buck", "1")):
+            self.assertIn("err=unknown_key", self.cmd(f"set {key} {val}"), key)
+        # 直接把旧键塞回 config.ini：守护进程重新加载时必须静默忽略，不崩溃且不写任何充电节点
+        with (self.data / "config.ini").open("a") as f:
+            f.write("\ncharge_ctrl=1\ncharge_knee_soc=67\ncharge_temp_wall=50\ncharge_resume_temp=45\n"
+                    "charge_curve=36:100,50:50\ncvchg_shell_inject=1\ncvchg_shell_val=360\ncvchg_bypass_buck=1\n")
         (usb / "online").write_text("1\n")
-        (ps / "capacity").write_text("50\n")
-        (ps / "temp").write_text("540\n")
-        (ps / "status").write_text("Charging\n")
-        wait_for(lambda: (ps / "input_suspend").read_text().strip() == "1", 4, "input_suspend=1")
-        # 模拟驱动在 input_suspend=1 后把 battery/status 改为 Not charging（线未拔）
-        (ps / "status").write_text("Not charging\n")
-        time.sleep(2.3)
-        self.assertEqual((ps / "input_suspend").read_text().strip(), "1", "线未拔且温度未降，不能振荡解除暂停")
-        self.assertEqual(self.status().get("chg_suspend"), "1")
-        # 拔线（usb/online=0）后必须立刻还原
-        (usb / "online").write_text("0\n")
-        wait_for(lambda: (ps / "input_suspend").read_text().strip() == "0", 4, "unplug restores suspend")
-        self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "6000000")
-
-    def test_charge_tick_respects_enable_zero(self):
-        ps = self.fake / "sys/class/power_supply/battery"
-        self.fg(1111, 5555)
-        self.start("daily")
-        self.cmd("set charge_ctrl 1")
-        (ps / "capacity").write_text("50\n")
+        (ps / "capacity").write_text("80\n")
         (ps / "temp").write_text("500\n")
         (ps / "status").write_text("Charging\n")
-        wait_for(lambda: (ps / "constant_charge_current_max").read_text().strip() == "4500000", 4, "75% limit")
-        self.assertIn("ok=restored", self.cmd("restore"))
-        self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "6000000")
         time.sleep(2.3)
-        self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "6000000", "enable=0 时不能再次限流")
+        self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "6000000")
+        self.assertEqual((ps / "input_suspend").read_text().strip(), "0")
+        st = self.status()
+        self.assertNotIn("chg_suspend", st)
+        self.assertNotIn("chg_last_pct", st)
+        self.assertNotIn("cfg_charge_ctrl", st)
+        self.assertEqual(st.get("profile"), "daily")
 
     def test_screen_off_drops_caps_even_with_screen_off_saver_zero(self):
         self.fg(1111, 5555)
@@ -415,49 +407,28 @@ class PolicyRegressions(unittest.TestCase):
         usb = self.fake / "sys/class/power_supply/usb"
         self.fg(1111, 5555)
         self.start("daily")
-        self.cmd("set charge_ctrl 1")
         (usb / "online").write_text("1\n")
         (ps / "capacity").write_text("50\n")
         (ps / "temp").write_text("500\n")
         (ps / "status").write_text("Charging\n")
         wait_for(lambda: self.caps()[0] == "2611200", 4, "daily cap")
-        wait_for(lambda: (ps / "constant_charge_current_max").read_text().strip() == "4500000", 4, "charge limit active")
 
-        # 仅还原调度：CPU/uclamp 必须立即放开并持续保持 sched_off，但充电控制不被打断
+        # 仅还原调度：CPU/uclamp 必须立即放开并持续保持 sched_off，且不写任何充电限流节点
         self.assertIn("ok=restored_sched", self.cmd("restore-sched"))
         self.assertEqual(self.status().get("profile"), "sched_off")
         self.assertEqual(self.caps(), ("3628800", "4608000"))
         self.assertEqual(self.uclamp("background"), "max")
-        self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "4500000")
+        self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "6000000")
 
         time.sleep(2.2)
         self.assertEqual(self.status().get("profile"), "sched_off", "周期 tick 不应擅自重新接管已暂停的调度")
         self.assertEqual(self.caps(), ("3628800", "4608000"))
-        self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "4500000")
+        self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "6000000")
 
         # 一键恢复启用 -> 立即回到 daily
         self.cmd("set enable 1")
         wait_for(lambda: self.status().get("profile") == "daily", 3, "daily resumed")
         wait_for(lambda: self.caps()[0] == "2611200", 3, "daily cap resumed")
-
-    def test_legacy_charge_ctrl_49c_to_43c_restores_full_power(self):
-        ps = self.fake / "sys/class/power_supply/battery"
-        usb = self.fake / "sys/class/power_supply/usb"
-        self.fg(1111, 5555)
-        self.start("daily")
-        self.cmd("set charge_ctrl 1")
-        self.cmd("set charge_temp_wall 49")
-        self.cmd("set charge_resume_temp 45")
-        (usb / "online").write_text("1\n")
-        (ps / "capacity").write_text("80\n")
-        (ps / "temp").write_text("490\n")
-        (ps / "status").write_text("Charging\n")
-        wait_for(lambda: int(self.status().get("chg_last_pct", "100")) < 100, 4, "49C throttled")
-
-        # 降温回 43°C（<= charge_resume_temp=45）：应直接恢复 100%，不被 42:66 温控曲线卡死
-        (ps / "temp").write_text("430\n")
-        wait_for(lambda: self.status().get("chg_last_pct") == "100", 4, "43C recovers to 100%")
-        self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "6000000")
 
     def test_ephemeral_props_boot_toggle_restore_and_uninstall(self):
         """Memory-only resetprop -n lifecycle: boot-props adoption, orig restore, -d unset delete, SIGKILL journal-restore, never -p/persist.*."""

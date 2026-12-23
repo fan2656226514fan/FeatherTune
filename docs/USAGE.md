@@ -22,7 +22,8 @@
 | `kill_boost` | 0 | 关闭厂商触控加速（不推荐） |
 | `game_mode` | official | `adpf` / `light` / `aggressive` 为可选接管或 A/B 实验项 |
 | `cvchg_enable` | 0 | 多协议（UFCS/PPS）恒压加速与速度型 PI 温控闭环（开启后按需加载 `cvchg.ko`） |
-| `charge_ctrl` | 0 | 兼容充电限流（只降不升，`cvchg` 接管时自动让渡） |
+
+> 充电采样（`charge.rs`）为只读；旧版兼容限流（`charge_ctrl`、`charge_knee_soc`、`charge_temp_wall`、`charge_resume_temp`、`charge_curve`）、壳温注入（`cvchg_shell_inject`/`cvchg_shell_val`）与旁路强制 Buck（`cvchg_bypass_buck`）已移除：`config.ini` 中残留的旧键会被静默忽略，`set` 这些键返回 `err=unknown_key`。
 
 应用级策略写在 `apps.conf`（WebUI「应用」页维护）：命中包名的应用脱离场景判定。
 

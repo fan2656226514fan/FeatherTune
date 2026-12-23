@@ -83,8 +83,7 @@ if [ -f "$CONF" ]; then
     cvchg_setpoint=0 cvchg_pps_setpoint=0 cvchg_cap_max=0 cvchg_pps_cap_max=5000 \
     cvchg_derate_floor=910 cvchg_kmod_enable=1 cvchg_ladder_hook=1 cvchg_full_hook=0 \
     cvchg_warm_hook=1 cvchg_pdo_hook=1 cvchg_timer_reset=1 cvchg_peak_boost=0 cvchg_ufcs_enable=1 \
-    cvchg_vooc_enable=1 cvchg_pps_enable=1 cvchg_bypass_buck=0 \
-    cvchg_shell_inject=0 cvchg_shell_val=360
+    cvchg_vooc_enable=1 cvchg_pps_enable=1
   do
     k=${kv%%=*}
     has_key "$k" || cv_missing="${cv_missing}${kv}
