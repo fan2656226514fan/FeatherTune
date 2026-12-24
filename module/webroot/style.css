@@ -1558,7 +1558,7 @@
     left: 50%;
     bottom: calc(12px + env(safe-area-inset-bottom));
     transform: translateX(-50%) translateZ(0);
-    width: min(calc(100% - 24px), 352px);
+    width: min(calc(100% - 24px), 300px);
     display: grid;
     grid-template-columns: repeat(4, 1fr);
     padding: 5px;
