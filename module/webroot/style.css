@@ -1552,15 +1552,15 @@
   .cos-btn.ghost { background: var(--surface-tint); color: var(--text); }
   .cos-btn:active { transform: scale(0.98); opacity: 0.9; }
 
-  /* ---- ColorOS 17 悬浮液态玻璃底栏（独立固定合成层，滚动 0 重绘） ---- */
+  /* ---- ColorOS 17 悬浮液态玻璃底栏（4 栏，整体缩窄居中，图标间距与原 5 栏等宽格一致） ---- */
   .floating-dock {
     position: fixed;
     left: 50%;
     bottom: calc(12px + env(safe-area-inset-bottom));
     transform: translateX(-50%) translateZ(0);
-    width: min(calc(100% - 24px), 452px);
+    width: min(calc(100% - 24px), 352px);
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: repeat(4, 1fr);
     padding: 5px;
     border-radius: var(--r-pill);
     background: var(--dock-bg);
@@ -1575,7 +1575,7 @@
     top: 5px;
     bottom: 5px;
     left: 5px;
-    width: calc((100% - 10px) / 5);
+    width: calc((100% - 10px) / 4);
     border-radius: var(--r-pill);
     background: var(--accent-soft);
     transform: translateX(calc(var(--dock-idx) * 100%));
