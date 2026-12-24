@@ -4,8 +4,8 @@
 //  v3.2 架构解耦：
 //    * 所有 socket accept、慢客户端 HTTP 读/写（Slowloris 250ms/500ms）、静态文件、
 //      /rules、/log、/icon、以及耗时 10s 的 `pm list packages -3`（/apps）全部在独立
-//      服务线程与有界工作线程（MAX_WORKERS=8）中执行，实时调度/ADPF/cvchg 200ms 过压
-//      保护主循环实现零阻塞、零抖动，且服务线程永不直接接触主线程 State；
+//      服务线程与有界工作线程（MAX_WORKERS=8）中执行，实时调度/ADPF/核心分配
+//      主循环实现零阻塞、零抖动，且服务线程永不直接接触主线程 State；
 //    * 修正 Linux AArch64 O_NOFOLLOW=0x8000（原 0x20000 仅适用于 x86_64），
 //      动态匹配 FEATHER_HTTP_PORT 生成 CSP，UNIX socket 改为循环读至换行或 EOF。
 // ============================================================================
@@ -370,7 +370,7 @@ fn dispatch_to_main(ctx: &ServerCtx, cmd: String, pm_pkgs: Option<Vec<String>>) 
     rrx.recv_timeout(REPLY_TIMEOUT).unwrap_or_else(|_| "err=timeout\n".into())
 }
 
-/// 在工作线程预取 `pm list packages -3`（最长 10s），绝不阻塞实时调度/控充主线程
+/// 在工作线程预取 `pm list packages -3`（最长 10s），绝不阻塞实时调度主线程
 fn fetch_pm_packages() -> Vec<String> {
     let mut pkgs = Vec::new();
     if let Some((t, 0)) = run_argv(&["pm", "list", "packages", "-3"], 10000, 1024 * 1024) {
@@ -700,14 +700,6 @@ fn http_handle_bg(stream: TcpStream, ctx: &ServerCtx) {
             (Some(p), Some(id)) if pkg_ok(&p) => format!("corealloc preset {} {}", p, id),
             _ => return text(&mut s, "400 Bad Request", "err=bad_query\n"),
         },
-        "/charge" => "charge".into(),
-        "/chglog" => "chglog list".into(),
-        "/chglog/read" => format!("chglog read {}", q(query, "f").unwrap_or_else(|| "latest".into())),
-        "/chglog/del" => match q(query, "f") {
-            Some(f) if crate::chglog::validate_csv_name(&f) => format!("chglog del {}", f),
-            _ => return text(&mut s, "400 Bad Request", "err=bad_file\n"),
-        },
-        "/power" => "power".into(),
         "/boost" => "boost".into(),
         "/masks" => "masks".into(),
         "/games" => "pkg list".into(),

@@ -9,7 +9,7 @@ use std::fs;
 use std::time::Instant;
 
 use crate::cfg::*;
-use crate::charge::*;
+use crate::power::*;
 use crate::state::{st, APP_VC, APP_VER};
 use crate::topo::*;
 use crate::util::*;
@@ -23,13 +23,9 @@ fn pol_max(idx: isize) -> i64 {
     pol(idx).map(|p| p.max).unwrap_or(0)
 }
 
-/// 核心状态（WebUI 依赖这些键名；先收集外部派生读数再只读借用 st()，彻底消除重叠 &mut 别名 UB）
-pub fn core_status_with_ps(ps_opt: Option<&PowerState>) -> String {
+/// 核心状态（WebUI 依赖这些键名）
+pub fn core_status() -> String {
     let (ip, ipr, pol_n) = (st().idx_perf, st().idx_prime, st().pol.len());
-    let ps = match ps_opt {
-        Some(p) => p.clone(),
-        None => read_power_state(),
-    };
     let cap_p = freq::cap_khz(ip);
     let cap_pr = freq::cap_khz(ipr);
     let max_p = pol_max(ip);
@@ -42,13 +38,10 @@ pub fn core_status_with_ps(ps_opt: Option<&PowerState>) -> String {
         hmbird::live()
     };
     let uclamp_act = tune::uclamp_touched();
-    let cells = battery_cells();
-    let (cl_act, cl_rows) = crate::chglog::active_status();
     let adpf_s = crate::adpf::status_lines();
     let ca_s = crate::corealloc::status_lines();
     let props_s = crate::props::status_lines();
     let oplus_s = tune::oplus_status_lines();
-    let cvchg_s = crate::cvchg::status_lines();
 
     let s = &*st();
     let profile = if s.daemon {
@@ -99,22 +92,6 @@ pub fn core_status_with_ps(ps_opt: Option<&PowerState>) -> String {
     kv("uevent", b(s.uev.ok).to_string());
     kv("fg_source", s.fg.source.to_string());
     kv("journal", s.journal.len().to_string());
-    kv("chg_mv", ps.vbat_mv.to_string());
-    kv("chg_ma", ps.ibat_ma.to_string());
-    kv("chg_w", ps.chg_w10.to_string());
-    kv("chg_in_w", ps.in_w10.to_string());
-    kv("chg_dischg_w", ps.dischg_w10.to_string());
-    kv("chg_net_dischg", b(ps.net_dischg).to_string());
-    kv("chg_proto", ps.proto);
-    kv("chg_peak", s.chg.peak_w10.to_string());
-    kv("chg_peak_on", s.chg.peak_on_w10.to_string());
-    kv("chg_peak_off", s.chg.peak_off_w10.to_string());
-    kv("plugged", b(ps.plugged).to_string());
-    kv("charging", b(ps.charging).to_string());
-    kv("cells", cells.to_string());
-    kv("chg_status", ps.status);
-    kv("chglog_active", cl_act);
-    kv("chglog_rows", cl_rows.to_string());
     kv("intensity", c.intensity.to_string());
     kv("cfg_enable", c.enable.to_string());
     kv("cfg_mode", c.mode.clone());
@@ -133,21 +110,11 @@ pub fn core_status_with_ps(ps_opt: Option<&PowerState>) -> String {
     o.push_str(&ca_s);
     o.push_str(&props_s);
     o.push_str(&oplus_s);
-    o.push_str(&cvchg_s);
     o
-}
-
-pub fn core_status() -> String {
-    core_status_with_ps(None)
 }
 
 fn volatile(line: &str) -> bool {
     [
-        "chg_mv=",
-        "chg_ma=",
-        "chg_w=",
-        "chg_in_w=",
-        "chg_dischg_w=",
         "temp=",
         "uptime=",
         "updated=",
@@ -166,20 +133,14 @@ fn volatile(line: &str) -> bool {
         "oplus_bouncing_node=",
         "oplus_gameopt_node=",
         "oplus_skipaff_node=",
-        "cvchg_target_ma=",
-        "cvchg_ceiling_ma=",
-        "cvchg_th_pred=",
-        "cvchg_vbat_diff_mv=",
-        "cvchg_peak_active=",
-        "chglog_rows=",
     ]
     .iter()
     .any(|k| line.starts_with(k))
 }
 
-/// 只有内容（去掉易变字段）变化，或距上次写入超过 60 秒时才落盘；支持复用本拍 PowerState
-pub fn state_write_with_ps(force: bool, ps_opt: Option<&PowerState>) {
-    let mut s = core_status_with_ps(ps_opt);
+/// 只有内容（去掉易变字段）变化，或距上次写入超过 60 秒时才落盘
+pub fn state_write(force: bool) {
+    let mut s = core_status();
     let sig = s.lines().filter(|l| !volatile(l)).fold(0xcbf29ce484222325u64, |h, l| {
         l.bytes().fold(h, |h, c| (h ^ c as u64).wrapping_mul(0x100000001b3))
     });
@@ -193,10 +154,6 @@ pub fn state_write_with_ps(force: bool, ps_opt: Option<&PowerState>) {
         st().rt.state_sig = sig;
         st().rt.state_written = Some(now);
     }
-}
-
-pub fn state_write(force: bool) {
-    state_write_with_ps(force, None);
 }
 
 pub fn write_stopped_state(profile: &str) {
@@ -325,12 +282,11 @@ fn cmd_doctor() -> String {
             o.push_str(&format!("selftest {}={}\n", n, if hmbird::selftest(n, v, me) { "ok" } else { "FAIL" }));
         }
     }
-    o.push_str(&format!("battery={}% {} temp={} cells={}\n", battery_cap(), battery_status(), battery_temp(), battery_cells()));
+    o.push_str(&format!("battery={}% {} temp={}\n", battery_cap(), battery_status(), battery_temp()));
     o.push_str(&crate::adpf::doctor_lines());
     o.push_str(&crate::corealloc::doctor_lines());
     o.push_str(&crate::props::doctor_lines());
     o.push_str(&tune::oplus_doctor_lines());
-    o.push_str(&crate::cvchg::doctor_lines());
     let pid = rdnum(&st().p.pid);
     o.push_str(&format!("daemon pid={} alive={}\n", pid.max(0), b(pid_alive(pid))));
     o
@@ -467,64 +423,6 @@ fn cmd_apps(args: &[&str], pre_pkgs: Option<&[String]>) -> String {
     out
 }
 
-fn cmd_charge() -> String {
-    let (mv, ma) = chg_read_power();
-    let cap = battery_cap();
-    let temp = battery_temp();
-    let status = battery_status();
-    let pw10 = power_w10(mv, ma);
-    let cells = battery_cells();
-    let adap10 = adapter_power_w10();
-    let c = &st().chg;
-    let mut o = format!(
-        "soc={} temp={} status={} cells={}\npower={:.1}W vbat={}mV ibat={:+}mA adapter={:.1}W peak={:.1}W on={:.1}W off={:.1}W\n",
-        cap,
-        temp,
-        status,
-        cells,
-        pw10 as f64 / 10.0,
-        voltage_mv(mv),
-        current_ma(ma),
-        adap10 as f64 / 10.0,
-        c.peak_w10 as f64 / 10.0,
-        c.peak_on_w10 as f64 / 10.0,
-        c.peak_off_w10 as f64 / 10.0
-    );
-    o.push_str(&crate::cvchg::doctor_lines());
-    o
-}
-
-fn cmd_power() -> String {
-    let (mv, ma) = chg_read_power();
-    let w10 = power_w10(mv, ma);
-    let mut out = format!(
-        "soc={} temp={} status={} cells={}\nbattery: vbat={}mV ibat={:+}mA → {}.{}W\n",
-        battery_cap(),
-        battery_temp(),
-        battery_status(),
-        battery_cells(),
-        voltage_mv(mv),
-        current_ma(ma),
-        w10 / 10,
-        w10 % 10
-    );
-    let dir = format!("{}/class/power_supply", st().p.sys);
-    let mut names: Vec<String> = fs::read_dir(&dir).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
-    names.sort();
-    for n in names.iter().take(12) {
-        let mut line = String::new();
-        for a in ["online", "status", "type", "voltage_now", "voltage_max", "current_now", "current_max", "capacity", "temp"] {
-            if let Some(v) = rdline(&format!("{}/{}/{}", dir, n, a)) {
-                line.push_str(&format!("{}={} ", a, v));
-            }
-        }
-        if !line.is_empty() {
-            out.push_str(&format!("{}: {}\n", n, line.trim_end()));
-        }
-    }
-    out
-}
-
 fn cmd_boost() -> String {
     let mut out = String::new();
     let walt = format!("{}/sys/walt", st().p.proc_);
@@ -548,13 +446,11 @@ fn apply_now() -> String {
         return "ok=saved daemon=down\n".into();
     }
     st().rt.cfg_changed = true;
-    crate::cvchg::on_config_changed();
     let now = Instant::now();
     policy::evaluate(now, true);
     crate::props::sync(false);
     crate::adpf::tick(now);
     crate::corealloc::tick(now);
-    crate::cvchg::cvchg_tick(now);
     state_write(true);
     format!("applied={} perf={} prime={}\n", st().rt.cur, freq::cap_khz(st().idx_perf), freq::cap_khz(st().idx_prime))
 }
@@ -709,17 +605,6 @@ pub fn run_cmd_with_pkgs(line: &str, pre_pkgs: Option<&[String]>) -> String {
             },
             _ => "err=usage\n".into(),
         },
-        "charge" => cmd_charge(),
-        "chglog" => match args.get(1).copied().unwrap_or("list") {
-            "list" => crate::chglog::cmd_list(),
-            "read" => crate::chglog::cmd_read(args.get(2).copied().unwrap_or("latest")),
-            "del" | "delete" => match args.get(2).copied() {
-                Some(f) => crate::chglog::cmd_delete(f),
-                None => "err=bad_file\n".into(),
-            },
-            _ => "err=usage\n".into(),
-        },
-        "power" => cmd_power(),
         "boost" => cmd_boost(),
         "masks" => masks_lines(),
         "journal" => {

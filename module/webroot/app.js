@@ -7,7 +7,6 @@
      3. 通用 KSU / SukiSU / APatch 单次合并 ksu.exec 首屏 + 异步升级高速 HTTP
    性能优化：
      - DOM 差量更新（setText/setClass/setStyleVar），3s 轮询 0 无效回流
-     - 双缓冲 High-DPI <canvas> + rAF 合并绘制，120Hz 滑查单帧 < 0.3ms
      - 长列表分片渲染（scheduler.yield 回退）+ content-visibility: auto
      - 全程零 innerHTML，严格匹配 CSP 与 DOM XSS 防护
    ========================================================================== */
@@ -31,16 +30,6 @@ const MOCK_STATE = {
   cfg_enable: '1', cfg_mode: 'auto', cfg_intensity: '50', cfg_auto_game: '1',
   cfg_thread_opt: '1', cfg_screen_off: '1', cfg_kill_boost: '0', cfg_touch_aware: '1',
   cfg_io: '0', cfg_launch_boost: '1', cfg_adpf_enable: '1',
-  cfg_cvchg_enable: '1', cfg_cvchg_kmod_enable: '1', cfg_cvchg_thermal_target: '450',
-  cfg_cvchg_timer_reset: '1', cfg_cvchg_peak_boost: '0',
-  cvchg_phase: 'engaged', cvchg_engaged: '1', cvchg_proto: 'UFCS',
-  cvchg_target_ma: '10900', cvchg_ceiling_ma: '10900', cvchg_cap_ma: '10900', cvchg_setpoint_mv: '4530',
-  cvchg_tv_derate_mv: '0', cvchg_vbat_diff_mv: '2', cvchg_tr_count: '0',
-  cvchg_peak_boost_cnt: '0', cvchg_peak_active: '0',
-  cvchg_th_pred: '412', cvchg_kmod: '1', cvchg_nodes_ok: '1', cvchg_hooks: '1011',
-  charging: '1', cells: '2', chg_mv: '4280', chg_ma: '6750', chg_w: '578', chg_in_w: '612',
-  chg_peak: '764', chg_peak_on: '612', chg_peak_off: '764',
-  chglog_active: 'chg_20261216_170000.csv', chglog_rows: '42',
   adpf_active: '1', adpf_mode: 'daily', adpf_uclamp_min: '0', adpf_worker_max: '512',
   adpf_jank: 'light', adpf_headroom: '96', adpf_crit_tids: '4', adpf_work_tids: '6',
   cfg_core_alloc: '0', cfg_core_alloc_cpuset: '1', cfg_core_alloc_game_yield: '1',
@@ -69,7 +58,7 @@ let refreshInFlight = false;
 let refreshQueued = false;
 let mutateGen = 0;
 let lastProbeReason = '';
-const sliderDragging = { intensity: false, cvThermal: false };
+const sliderDragging = { intensity: false };
 
 /* ------------------------------------------------------------------ 通道 1 */
 let execCallbackCounter = 0;
@@ -89,7 +78,7 @@ function isReadOnlyCmd(cmd) {
   return cmd === 'status' || cmd === 'doctor' || cmd === 'adpf' || cmd === 'rules'
     || cmd === 'corealloc' || cmd === 'corealloc status' || cmd === 'corealloc rules' || cmd === 'corealloc presets' || cmd.startsWith('corealloc app ')
     || cmd === 'labels' || cmd === 'apps' || cmd === 'version' || cmd.startsWith('apprule ')
-    || cmd.startsWith('log') || cmd === 'chglog list' || cmd.startsWith('chglog read');
+    || cmd.startsWith('log');
 }
 function shellQuote(value) {
   return "'" + String(value).replace(/'/g, "'\"'\"'") + "'";
@@ -214,9 +203,6 @@ function httpMap(cmd) {
   if (cmd === 'rules')  return '/rules';
   if (cmd === 'restore') return '/restore';
   if (cmd === 'restore-sched') return '/restore-sched';
-  if (cmd === 'chglog list') return '/chglog';
-  if (cmd.startsWith('chglog read ')) return '/chglog/read?f=' + q(cmd.slice(12).trim());
-  if (cmd.startsWith('chglog del '))  return '/chglog/del?f=' + q(cmd.slice(11).trim());
   if (cmd === 'apps') return '/apps';
   if (cmd === 'labels') return '/labels';
   if (cmd.startsWith('apprule ')) return '/apprule?p=' + q(cmd.slice(8).trim());
@@ -239,7 +225,7 @@ async function api(cmd) {
   if (TRANSPORT === 'http') {
     const m = httpMap(cmd);
     if (!m) return hasKsuExec() ? execApi(cmd) : null;
-    const slow = m.startsWith('/apps') || m.startsWith('/doctor') || m.startsWith('/log') || m.startsWith('/chglog');
+    const slow = m.startsWith('/apps') || m.startsWith('/doctor') || m.startsWith('/log');
     const r = await httpGet(m, slow ? 8000 : 1600);
     if ((r === null || /^err=(unauthorized|http_403)/m.test(r)) && hasKsuExec() && isReadOnlyCmd(cmd)) {
       if (r && /^err=(unauthorized|http_403)/m.test(r)) { WEB_TOKEN = ''; KSU_HTTP = false; }
@@ -456,17 +442,6 @@ function fmtClock(tsSec, withDate) {
   const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
   return withDate ? `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hm}` : hm;
 }
-function fmtCsvFileLabel(bn) {
-  const m = /^chg_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})/.exec(bn || '');
-  if (!m) return bn || '未知会话';
-  return `${m[2]}-${m[3]} ${m[4]}:${m[5]}`;
-}
-const PROTO_MAP = {
-  '0': '标准充电', '1': 'SDP', '2': 'DCP', '3': 'CDP', '4': 'ACA', '5': 'Type-C',
-  '6': 'PD', '7': 'PD-DRP', '8': 'PPS', '9': 'PD-SDP', '10': 'OCP',
-  '11': 'QC2', '12': 'QC3', '13': 'VOOC', '14': 'SVOOC', '15': 'UFCS',
-  UFCS: 'UFCS', PPS: 'PPS', SVOOC: 'SVOOC', VOOC: 'VOOC', PD: 'PD', QC2: 'QC2', QC3: 'QC3', DCP: 'DCP', SDP: 'SDP'
-};
 const PROFILE_CN = {
   daily: '均衡', battery: '省电', game: '游戏', perf: '满速', sleep: '熄屏',
   camera: '相机', custom: '自定义', sched_off: '调度暂停', off: '已停用', stopped: '已停止', starting: '启动中'
@@ -486,10 +461,6 @@ function applyTheme(mode) {
   const meta = document.querySelector('meta[name="color-scheme"]');
   if (meta) meta.setAttribute('content', mode === 'light' ? 'light' : mode === 'dark' ? 'dark' : 'light dark');
   try { localStorage.setItem('ft-theme', mode); } catch (e) {}
-  if (chgDetail && chgDetail.points.length) {
-    chgBaseDirty = true;
-    scheduleChartDraw();
-  }
 }
 function syncSliderTrack(el) {
   if (!el || !el.style || typeof el.style.setProperty !== 'function') return;
@@ -544,7 +515,6 @@ async function refresh() {
       state = { ...MOCK_STATE };
       hasLoadedOnce = true;
       render();
-      if (activeTab === 'charge' && !chgLoaded) loadDemoChargeCurve();
       return;
     }
     if (!TRANSPORT) {
@@ -608,7 +578,6 @@ async function refresh() {
     showBlocker(false);
     state = parseKV(txt);
     render();
-    maybeRefreshLiveCurve();
   } finally {
     refreshInFlight = false;
     if (refreshQueued) {
@@ -618,33 +587,6 @@ async function refresh() {
   }
 }
 
-function updateChargeCloud() {
-  const w10 = parseInt(state.chg_w || '0', 10);
-  const dw10 = parseInt(state.chg_dischg_w || '0', 10);
-  const wStr = (w10 / 10).toFixed(1);
-  const dwStr = (dw10 / 10).toFixed(1);
-  const isPlugged = state.plugged === '1' || state.charging === '1' || state.cvchg_engaged === '1';
-  const isChg = state.charging === '1' || state.cvchg_engaged === '1';
-  const isNetDischg = isPlugged && state.chg_net_dischg === '1';
-  const liveProto = (state.cvchg_proto && state.cvchg_proto !== '-')
-    ? state.cvchg_proto
-    : (state.chg_proto || (isChg ? '充电中' : (isPlugged ? '已插线' : '')));
-  const chgCloud = $('#chargeCloud');
-  if (chgCloud) {
-    const showCloud = isChg && activeTab !== 'charge';
-    chgCloud.classList.toggle('hidden', !showCloud);
-    if (showCloud) {
-      const proto = PROTO_MAP[liveProto] || liveProto || '充电中';
-      const rows = parseInt(state.chglog_rows || '0', 10);
-      const tStr = state.temp ? `${state.temp}℃` : '';
-      const pwrPart = isNetDischg
-        ? `${proto} 慢充${dw10 > 0 ? ' · 净耗 ' + dwStr + 'W' : ''}`
-        : `${proto} ${wStr}W`;
-      setText($('#chargeCloudText'), `${pwrPart}${tStr ? ' · ' + tStr : ''}${rows > 0 ? ' · 已录 ' + rows + ' 点' : ''} · 查看曲线`);
-    }
-  }
-  return { w10, dw10, wStr, dwStr, isPlugged, isChg, isNetDischg, liveProto };
-}
 
 function render() {
   const p = state.profile || state.mode || 'daily';
@@ -664,7 +606,7 @@ function render() {
     sleep:   '熄屏节能 · 亮屏或电源键即刻退出',
     camera:  '相机场景 · 保留满频与厂商影像调度',
     custom:  '单应用独立白名单策略生效中',
-    sched_off: '调度已暂停 · 当前充电会话继续受保护',
+    sched_off: '调度已暂停 · 已还原全部调度改动',
     off:     '全部参数已还原 · 点右上胶囊一键恢复',
     stopped: '守护进程未运行'
   };
@@ -681,17 +623,14 @@ function render() {
   const rchip = $('#resumeChip');
   if (rchip) {
     rchip.classList.toggle('hidden', !(running && needResume));
-    const rtxt = schedPaused ? '调度已暂停（充电保留中）· 点此恢复调度' : '模块已停用 · 点此一键恢复启用';
+    const rtxt = schedPaused ? '调度已暂停 · 点此恢复调度' : '模块已停用 · 点此一键恢复启用';
     setText($('#resumeChipText') || rchip, rtxt);
   }
-
-  // 充电流体云胶囊（基于内核 uevent + power_supply 三态真源：未插电 / 充电中 / 电脑USB慢充净耗）
-  const { w10, dw10, wStr, dwStr, isPlugged, isChg, isNetDischg, liveProto } = updateChargeCloud();
 
   setText($('#restartTitle'), disabled ? '恢复启用并重启' : (schedPaused ? '恢复调度并重启' : '重启守护进程'));
   setText($('#restartSub'), disabled
     ? '模块当前已停用，点击立即恢复启用并重启守护进程'
-    : (schedPaused ? '仅暂停了调度（充电保留中），点击恢复调度或重启守护进程' : '改动异常或已停用时一键重启并恢复启用'));
+    : (schedPaused ? '仅暂停了调度，点击恢复调度或重启守护进程' : '改动异常或已停用时一键重启并恢复启用'));
 
   const model = state.market || state.model || state.device || '未知机型';
   const andr = state.android || '';
@@ -712,23 +651,10 @@ function render() {
   setText($('#govText'), (!gf || gp === gf) ? gp : `${gf}/${gp}`);
   setText($('#heroAdpfMini'), state.cfg_adpf_enable === '0' ? '传统上限' : (state.adpf_active === '1' ? `ADPF · ${state.adpf_headroom || 100}%` : 'ADPF 待命'));
 
-  // 2×2 Bento 瓷砖更新（带电量条流式充电脉冲状态）
+  // 2×2 Bento 瓷砖更新
   const battNum = parseInt(state.battery || '0', 10);
   setText($('#mBattery'), state.battery ? state.battery + '%' : '—');
   setWidth($('#bentoBattBar'), battNum);
-  const tileBatt = $('#tileChargeJump');
-  if (tileBatt && tileBatt.dataset) {
-    tileBatt.dataset.charging = !isChg ? '0' : (isNetDischg || w10 < 50 ? 'slow' : '1');
-  }
-  const bw = $('#bentoWatt');
-  if (bw) {
-    const bwTxt = isChg
-      ? (isNetDischg ? `${PROTO_MAP[liveProto] || 'USB'} 慢充` : `${wStr}W`)
-      : (isPlugged ? (state.chg_status === 'Full' ? '已充满' : '已插线') : '未充电');
-    setText(bw, bwTxt);
-    bw.classList.toggle('on', isChg && !isNetDischg);
-    bw.classList.toggle('warm', isNetDischg);
-  }
 
   const tempNum = parseInt(state.temp || '0', 10);
   setText($('#mTemp'), state.temp ? state.temp + '°C' : '—');
@@ -741,7 +667,6 @@ function render() {
     btTag.classList.toggle('warm', tempNum >= 40 && tempNum < 45);
     btTag.classList.toggle('on', tempNum > 0 && tempNum < 40);
   }
-  setText($('#bentoCells'), `${parseInt(state.cells || '2', 10)}S 电芯`);
 
   const fg = state.fg || '';
   setText($('#mFg'), (fg && labelsMap[fg]) ? labelsMap[fg] : (fg || '—'));
@@ -782,8 +707,6 @@ function render() {
     screen_off_saver: state.cfg_screen_off, kill_boost: state.cfg_kill_boost,
     launch_boost: state.cfg_launch_boost, io_tune: state.cfg_io,
     touch_aware: state.cfg_touch_aware,
-    cvchg_enable: state.cfg_cvchg_enable, cvchg_kmod_enable: state.cfg_cvchg_kmod_enable,
-    cvchg_timer_reset: state.cfg_cvchg_timer_reset, cvchg_peak_boost: state.cfg_cvchg_peak_boost,
     prop_sf_adpf: state.cfg_prop_sf_adpf, prop_hwui_hint: state.cfg_prop_hwui_hint,
     prop_adreno_no_aff: state.cfg_prop_adreno_no_aff,
     core_alloc: state.cfg_core_alloc, core_alloc_cpuset: state.cfg_core_alloc_cpuset,
@@ -894,125 +817,6 @@ function render() {
     setText($('#adpfSub'), summary);
   }
 
-  // 充电 Hero（带液态光波背景、流式电量进度条与电脑 USB 慢充/净耗精确区分）
-  const cells = parseInt(state.cells || '2', 10);
-  const rawMv = parseInt(state.chg_mv || '0', 10);
-  const mv = rawMv > 20000 ? Math.round(rawMv / 1000) : rawMv;
-  const rawMa = parseInt(state.chg_ma || '0', 10);
-  const ma = Math.abs(rawMa) > 20000 ? Math.round(rawMa / 1000) : rawMa;
-  const chgHero = $('#chgHero');
-  const isSlowMode = isChg && (isNetDischg || w10 < 50);
-  if (chgHero && chgHero.dataset) {
-    chgHero.dataset.active = isChg ? '1' : '0';
-    chgHero.dataset.mode = !isChg ? 'idle' : (isSlowMode ? 'slow' : 'fast');
-  }
-  const inW10 = parseInt(state.chg_in_w || '0', 10);
-  const peakAct = state.cvchg_peak_active === '1';
-  const diffMv = parseInt(state.cvchg_vbat_diff_mv || '0', 10);
-  setWidth($('#chgSocRail'), battNum);
-  setText($('#chgHeroEyebrow'), isNetDischg ? '已连接供电 · 慢充净消耗' : '实时充电功率（电池包）');
-  setText($('#chgPowerBig'), isChg && !isNetDischg ? wStr : '0.0');
-  setText($('#chgModeHint'), isChg
-    ? (isNetDischg
-      ? `外接 ${PROTO_MAP[liveProto] || liveProto || 'USB'} 已连 · 当前整机耗电高于输入${dw10 > 0 ? '（净耗 ' + dwStr + 'W）' : ''}${inW10 > 0 ? ' · 端口 ' + (inW10 / 10).toFixed(1) + 'W' : ''}，不记入充电功率曲线`
-      : `${PROTO_MAP[liveProto] || liveProto || '标准'} ${peakAct ? '120W 满载冲刺' : '正在充入'}${inW10 >= w10 && inW10 > 0 ? ' · 端口输入 ' + (inW10 / 10).toFixed(1) + 'W' : ''} · ${state.uevent === '1' ? '内核 uevent 实时监听' : 'sysfs 实时监听'}`)
-    : (isPlugged
-      ? (state.chg_status === 'Full' ? '已插线 · 电池已充满' : '已插线 · 暂停充电或旁路供电中')
-      : '未连接外接电源'));
-  setText($('#chgVolt'), mv > 0 ? (mv / 1000).toFixed(3) + 'V' : '—');
-  setText($('#chgAmp'), isChg && !isNetDischg && ma !== 0 ? Math.abs(ma) + 'mA' : (isNetDischg ? '净放电' : '—'));
-  setText($('#chgTempLive'), state.temp ? state.temp + '℃' : '—');
-  const ceilMa = parseInt(state.cvchg_ceiling_ma || '0', 10);
-  setText($('#chgCeilLive'), ceilMa > 0 ? ceilMa + 'mA' : `${cells}S`);
-  const protoEl = $('#chgProtoPill');
-  const protoLabel = isChg
-    ? (isNetDischg ? `${PROTO_MAP[liveProto] || liveProto || 'USB'} 慢充` : (PROTO_MAP[liveProto] || liveProto || '充电中'))
-    : (isPlugged ? (state.chg_status === 'Full' ? '已充满' : `${PROTO_MAP[liveProto] || '已插线'}`) : '未插线');
-  setText(protoEl, protoLabel);
-  if (protoEl) {
-    protoEl.classList.toggle('slow', isSlowMode);
-    protoEl.classList.toggle('idle', !isChg);
-  }
-
-  const cvEl = $('#cvState');
-  if (cvEl) {
-    const CV_PHASE_CN = {
-      off: '已关闭', unplugged: '未插线', idle: '待命', engaged: '闭环接管',
-      cv_only: '恒压段', bypass: '旁路让渡', high_temp: '高温交还',
-      failsafe: '过压锁存', done_full: '满充交还', drop_latched: '掉压熔断',
-      unsupported: '不支持'
-    };
-    const ph = state.cvchg_phase || (state.cfg_cvchg_enable === '1' ? 'idle' : 'off');
-    const en = state.cfg_cvchg_enable === '1';
-    setText(cvEl, CV_PHASE_CN[ph] || ph);
-    cvEl.classList.toggle('on', ph === 'engaged' || ph === 'cv_only');
-    const thTgt = parseInt(state.cfg_cvchg_thermal_target || '450', 10);
-    const cvSlider = $('#cvThermal');
-    if (cvSlider && !sliderDragging.cvThermal && document.activeElement !== cvSlider) {
-      cvSlider.value = thTgt;
-      syncSliderTrack(cvSlider);
-      setText($('#cvThVal'), (thTgt / 10).toFixed(1) + '℃');
-    }
-    const kmodOn = state.cvchg_kmod === '1';
-    const kmodEn = state.cfg_cvchg_kmod_enable === '1';
-    const nodesOk = state.cvchg_nodes_ok !== '0';
-    const kmodErr = (state.cvchg_kmod_err || '').trim();
-    if ($('#cvKmodSub')) {
-      setText($('#cvKmodSub'), kmodOn
-        ? `cvchg.ko 已就绪 · 钩子 ${state.cvchg_hooks || '0000'} (阶/满/温/PDO)${en ? '' : ' · 闭环未开，拔线后卸载'}`
-        : !kmodEn ? '内核协同已关闭（纯用户态模式，PPS 上限 ≤4480mV）'
-        : !nodesOk ? '当前固件缺少一加充电节点，未加载'
-        : kmodErr ? `cvchg.ko 加载失败（已退纯用户态）：${kmodErr}`
-        : en ? 'cvchg.ko 未加载（等待按需加载或已退纯用户态）'
-        : '开启闭环控充时按需加载（4 钩子默认全 0 + 看门狗保活）');
-    }
-    if ($('#cvTrSub')) {
-      const trOn = state.cfg_cvchg_timer_reset !== '0';
-      const trCnt = parseInt(state.cvchg_tr_count || '0', 10);
-      setText($('#cvTrSub'), trOn
-        ? `仅在 <43.5℃ 且电压安全时针对真掉档/退档至 QC2 重握手${trCnt > 0 ? ' · 本次已触发 ' + trCnt + ' 次' : ''}`
-        : '已关闭（全程不主动断开重协商，杜绝任何重握手脉冲）');
-    }
-    if ($('#cvPeakSub')) {
-      const pkCfg = state.cfg_cvchg_peak_boost === '1';
-      const trOn = state.cfg_cvchg_timer_reset !== '0';
-      const pkCnt = parseInt(state.cvchg_peak_boost_cnt || '0', 10);
-      setText($('#cvPeakSub'), !pkCfg
-        ? '默认关闭；仅 120W UFCS 熄屏、<41.5℃、<60% 电量、<4.39V 且双芯均衡时续接峰值（限 3 次，过热自动收束）'
-        : !trOn
-          ? '已开启，但需同时打开「UFCS 掉档自动重协商」才可续接峰值'
-          : `已开启 · 120W 熄屏短时维持（<41.5℃ / <60% / <4.39V，本轮 ${pkCnt}/3 次${peakAct ? ' · 满载冲刺中' : ''}）`);
-    }
-    if ($('#cvSub')) {
-      const tgtMa = parseInt(state.cvchg_target_ma || '0', 10);
-      const predT = parseInt(state.cvchg_th_pred || '0', 10);
-      const spMv = parseInt(state.cvchg_setpoint_mv || '0', 10);
-      const tvDer = parseInt(state.cvchg_tv_derate_mv || '0', 10);
-      setText($('#cvSub'), !en
-        ? 'UFCS/PPS 恒压加速 + 速度型 PI 闭环控温（SVOOC 与旁路自动交还原厂，≥50℃ 强退）'
-        : (ph === 'engaged' || ph === 'cv_only')
-          ? `${state.cvchg_proto || '快充'} 目标 ${tgtMa}mA · 温限 ${ceilMa}mA · 恒压 ${spMv}mV${tvDer > 0 ? ' (-' + tvDer + 'mV 温压保护)' : ''}${diffMv >= 15 ? ' · 芯差 ' + diffMv + 'mV' : ''}${predT > 0 ? ' · 预测 ' + (predT / 10).toFixed(1) + '℃' : ''}`
-          : ph === 'bypass' ? '当前为原厂 SVOOC / PD 或旁路充电，已自动让渡原厂'
-          : ph === 'high_temp' ? '温度 ≥50℃ 已安全交还原厂，降至 ≤48℃ 自动恢复'
-          : ph === 'failsafe' ? '电芯电压触红线，已锁存 CHG_DISABLE=1 保护直至拔线/回落'
-          : ph === 'unsupported' ? '当前设备缺少 oplus-votable 节点，无法接管'
-          : '已启用，插上 UFCS / PPS 充电器自动接管闭环');
-    }
-  }
-
-  // 充电读数（只读）
-  const pEl = $('#chgPower');
-  if (pEl) {
-    const pk = parseInt(state.chg_peak || '0', 10);
-    const pkOn = parseInt(state.chg_peak_on || '0', 10);
-    const pkOff = parseInt(state.chg_peak_off || '0', 10);
-    const pkTxt = pk > 0 ? ` · 峰值 ${(pk / 10).toFixed(1)}W（亮 ${(pkOn / 10).toFixed(1)} / 熄 ${(pkOff / 10).toFixed(1)}）` : '';
-    setText(pEl, isChg ? `${wStr}W` : '—');
-    setText($('#chgPowerSub'), isChg
-      ? `${(mv / 1000).toFixed(2)}V×${cells}S · ${(Math.abs(ma) / 1000).toFixed(2)}A${pkTxt}`
-      : (mv > 0 ? `${(mv / 1000).toFixed(2)}V×${cells}S · 未充电` : '未在充电'));
-  }
-
   // 模式分段器 & Hero 快捷模式条同步
   const cfgMode = state.cfg_mode || state.mode || 'auto';
   const modeBtns = $$('#modeSeg button');
@@ -1097,654 +901,13 @@ function renderSceneTable(iv, curProfile, gameMode) {
   replaceDom(host, frag);
 }
 
-/* ------------------------------------------------------ 120Hz 充电曲线中心 */
-const CHG_SERIES_META = [
-  { key: 'power',   label: '功率', unit: 'W',  css: '--accent', fallback: '#0066ff', dec: 1 },
-  { key: 'current', label: '电流', unit: 'mA', css: '--cyan',   fallback: '#00a8c6', dec: 0 },
-  { key: 'temp',    label: '温度', unit: '℃',  css: '--orange', fallback: '#ff8a00', dec: 1 },
-  { key: 'soc',     label: 'SOC',  unit: '%',  css: '--violet', fallback: '#7c3aed', dec: 0 },
-  { key: 'vbat',    label: '电压', unit: 'V',  css: '--green',  fallback: '#00b36b', dec: 3 }
-];
-const NOTE_EVENT_MAP = {
-  BUS_DROP:          '掉 5V 释放',
-  HARD_RED:          '硬红线降流',
-  EMERG:             '急降保护',
-  FAILSAFE:          'FAILSAFE 过压锁存',
-  CV_ONLY:           '进入 CV 恒压段',
-  TIMER_DONE:        'Timer Reset 完成',
-  PEAK_HOLD:         '120W 峰值续接',
-  HIGH_TEMP_RELEASE: '高温交还原厂',
-  TERMINATE:         '满充终止',
-  'RE-ENGAGE':       '重新接管',
-  ENGAGE:            '开始接管'
-};
-
-let chgSessions = [];        // [{ file, rows, active }]
-let chgCurrentFile = '';
-let chgDetail = null;        // { file, kv, points }
-let chgLoaded = false;
-let chgLoading = false;
-let chgFileReqSeq = 0;
-let chgLastRowSeen = -1;
-let chgLastLivePull = 0;
-let chgSeriesOn = { power: true, current: true, temp: true, soc: false, vbat: false };
-let chgScrubIdx = null;
-let chgScrubbing = false;
-let chgPlot = null;          // { W, H, padL, padR, padT, padB, active, px, ys, rect }
-let chgBaseCanvas = null;
-let chgBaseDirty = true;
-let chgRafId = 0;
-let chgChartVisible = true;
-
-function readCssColor(varName, fallback) {
-  try {
-    if (typeof getComputedStyle === 'function') {
-      const v = getComputedStyle(document.documentElement).getPropertyValue(varName).trim();
-      if (v) return v;
-    }
-  } catch (e) {}
-  return fallback;
-}
-function withAlpha(color, alpha) {
-  const s = String(color || '').trim();
-  const hex = /^#([0-9a-f]{6})$/i.exec(s);
-  if (hex) {
-    const n = parseInt(hex[1], 16);
-    return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${alpha})`;
-  }
-  const rgb = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(s);
-  if (rgb) return `rgba(${rgb[1]},${rgb[2]},${rgb[3]},${alpha})`;
-  return `rgba(0,102,255,${alpha})`;
-}
 function replaceDom(host, frag) {
   if (!host) return;
   if (typeof host.replaceChildren === 'function') host.replaceChildren(frag);
   else { host.textContent = ''; host.appendChild(frag); }
 }
-function niceCeil(v, steps) {
-  for (let i = 0; i < steps.length; i++) if (v <= steps[i]) return steps[i];
-  const m = steps[steps.length - 1];
-  return Math.ceil(v / m) * m;
-}
-function getPointVal(pt, key) {
-  if (key === 'power') return pt.power;
-  if (key === 'current') return pt.ibat;
-  if (key === 'temp') return pt.temp;
-  if (key === 'soc') return pt.soc;
-  return pt.vbat / 1000;
-}
-function tempBucketDomain(points) {
-  let lo = Infinity, hi = -Infinity;
-  for (let i = 0; i < points.length; i++) {
-    const v = points[i].temp;
-    if (v < lo) lo = v;
-    if (v > hi) hi = v;
-  }
-  if (!isFinite(lo) || !isFinite(hi)) return { lo: 20, hi: 60 };
-  const a = Math.floor(lo / 10) * 10;
-  let b = Math.ceil(hi / 10) * 10;
-  if (b - a < 20) b = a + 20;
-  return { lo: a, hi: b };
-}
-function parseChgCsvPayload(raw) {
-  const parts = String(raw || '').split(/\r?\n---BEGIN---(?:\r?\n|$)/);
-  const kv = parseKV(parts[0] || '');
-  const body = (parts[1] || '').trim();
-  const cells = Math.max(1, parseInt(kv.CELL_SERIES || state.cells || '2', 10) || 2);
-  const points = [];
-  if (body) {
-    const lines = body.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i++) {
-      const c = lines[i].split(',');
-      if (c.length < 9) continue;
-      const ts = parseFloat(c[0]);
-      const soc = parseInt(c[1], 10);
-      const vb = parseInt(c[2], 10);
-      if (!isFinite(ts) || !isFinite(soc) || !(vb > 0)) continue;
-      const ib = Math.abs(parseInt(c[3], 10) || 0);
-      points.push({
-        ts,
-        soc,
-        vbat: vb,
-        ibat: ib,
-        temp: (parseFloat(c[4]) || 0) / 10,
-        vbus: parseInt(c[5], 10) || 0,
-        chgtype: (c[6] || '').trim(),
-        target: parseInt(c[7], 10) || 0,
-        note: c.slice(8).join(',').trim(),
-        power: (cells * vb * ib) / 1000000
-      });
-    }
-  }
-  return { kv, points };
-}
-function parseChgList(raw) {
-  const out = [];
-  String(raw || '').split(/\r?\n/).forEach((ln) => {
-    if (!ln.startsWith('CSV=')) return;
-    const [file, rows, active] = ln.slice(4).split('|');
-    if (file) out.push({ file: file.trim(), rows: parseInt(rows || '0', 10) || 0, active: active === '1' });
-  });
-  return out;
-}
-
-function loadDemoChargeCurve() {
-  const nowS = Math.floor(Date.now() / 1000);
-  const pts = [];
-  for (let i = 0; i < 60; i++) {
-    const p = i / 59;
-    const soc = Math.round(24 + p * 64);
-    const temp = 31.5 + Math.sin(p * Math.PI * 0.85) * 12.2 + (p > 0.7 ? -2.4 * (p - 0.7) / 0.3 : 0);
-    const vbat = Math.round(3940 + p * 575);
-    const ibat = Math.round(p < 0.35 ? 8600 - p * 2200 : p < 0.75 ? 7800 - (p - 0.35) * 8500 : 4400 - (p - 0.75) * 9500);
-    const power = (2 * vbat * ibat) / 1000000;
-    const note = i === 0 ? 'ENGAGE' : i === 46 ? 'CV_ONLY' : 'PID';
-    pts.push({ ts: nowS - (59 - i) * 28, soc, vbat, ibat, temp, vbus: 10800, chgtype: '15', target: ibat + 100, note, power });
-  }
-  chgSessions = [{ file: 'chg_20261216_170000.csv', rows: 60, active: true }];
-  chgCurrentFile = chgSessions[0].file;
-  chgDetail = {
-    file: chgCurrentFile,
-    kv: {
-      RESULT: 'ok', FILE: chgCurrentFile, ACTIVE: '1', CELL_SERIES: '2', ROWS: '60',
-      DURATION_S: '1652', START_SOC: '24', END_SOC: '88',
-      PEAK_W: '76.4', MIN_W: '18.2', PEAK_MA: '8600', MIN_MA: '2025',
-      PEAK_T: '43.7', MIN_T: '31.5', MIN_VBAT_MV: '3940', MAX_VBAT_MV: '4515', PEAK_VBUS_MV: '10800',
-      CHARGE_AH: '4.618', CHARGE_WH: '39.42', EST_FCC_AH: '7.22',
-      PROTECT_HITS: '0', CV_ONLY_SOC: '74', TIMER_DONE: '0', PROTO: '15', BAD_ROWS: '0'
-    },
-    points: pts
-  };
-  chgLoaded = true;
-  chgScrubIdx = null;
-  chgBaseDirty = true;
-  renderChgMeta();
-  scheduleChartDraw();
-}
-
-async function loadChgSessions(autoLoadFirst = true) {
-  if (TRANSPORT === 'demo') { loadDemoChargeCurve(); return; }
-  if (chgLoading) return;
-  chgLoading = true;
-  try {
-    const raw = await api('chglog list');
-    if (!raw || /^err=/m.test(raw)) {
-      if (!chgDetail) renderChgEmpty('读取充电记录列表失败，点击刷新重试');
-      return;
-    }
-    chgSessions = parseChgList(raw);
-    if (!chgSessions.length) {
-      chgCurrentFile = '';
-      chgDetail = null;
-      chgLoaded = true;
-      renderChgEmpty();
-      return;
-    }
-    const stillExists = chgSessions.some((s) => s.file === chgCurrentFile);
-    if (!stillExists) chgCurrentFile = chgSessions[0].file;
-    if (autoLoadFirst && chgCurrentFile) {
-      await loadChgFile(chgCurrentFile);
-    } else {
-      renderChgSessionBtn();
-    }
-    chgLoaded = true;
-  } finally {
-    chgLoading = false;
-  }
-}
-
-async function loadChgFile(filename) {
-  if (!filename) { renderChgEmpty(); return; }
-  const seq = ++chgFileReqSeq;
-  const raw = await api(`chglog read ${filename}`);
-  if (seq !== chgFileReqSeq) return;
-  if (!raw || /^err=/m.test(raw)) {
-    renderChgEmpty('读取充电记录失败');
-    return;
-  }
-  const { kv, points } = parseChgCsvPayload(raw);
-  if (kv.RESULT === 'empty') {
-    renderChgEmpty();
-    return;
-  }
-  chgCurrentFile = kv.FILE || filename;
-  chgDetail = { file: chgCurrentFile, kv, points };
-  chgLastRowSeen = parseInt(state.chglog_rows || '0', 10);
-  chgLastLivePull = Date.now();
-  if (chgScrubIdx !== null && chgScrubIdx >= points.length) chgScrubIdx = null;
-  chgBaseDirty = true;
-  renderChgMeta();
-  scheduleChartDraw();
-}
-
-function maybeRefreshLiveCurve() {
-  if (activeTab !== 'charge' || chgScrubbing || chgLoading || TRANSPORT === 'demo') return;
-  const actFile = state.chglog_active || '';
-  const rows = parseInt(state.chglog_rows || '0', 10);
-  if (!chgLoaded) {
-    loadChgSessions(true);
-    return;
-  }
-  if (!actFile || rows <= 0) return;
-  const hasActInList = chgSessions.some((s) => s.file === actFile);
-  const isViewingLive = !chgCurrentFile || chgCurrentFile === actFile;
-  if (!hasActInList) {
-    // 正在浏览历史记录期间新接入充电：静默刷新会话下拉列表而不强行切走当前历史视图
-    loadChgSessions(isViewingLive);
-  } else if (isViewingLive && rows !== chgLastRowSeen && Date.now() - chgLastLivePull >= 4500) {
-    loadChgSessions(true);
-  }
-}
-
-function renderChgSessionBtn() {
-  const rec = chgSessions.find((s) => s.file === chgCurrentFile);
-  if (!rec) {
-    setText($('#chgSessionLabel'), '暂无记录');
-    if ($('#btnChgDelete')) $('#btnChgDelete').disabled = true;
-    return;
-  }
-  setText($('#chgSessionLabel'), `${rec.active ? '实时 · ' : ''}${fmtCsvFileLabel(rec.file)} (${rec.rows})`);
-  if ($('#btnChgDelete')) $('#btnChgDelete').disabled = !!rec.active;
-}
-
-function renderChgEmpty(msg) {
-  chgPlot = null;
-  chgScrubIdx = null;
-  renderChgSessionBtn();
-  const emptyEl = $('#chgCanvasEmpty');
-  if (emptyEl) {
-    setText(emptyEl, msg || '插上充电器后将自动记录实时充电曲线');
-    emptyEl.classList.remove('hidden');
-  }
-  const canvas = $('#chgCanvas');
-  if (canvas && typeof canvas.getContext === 'function') {
-    const ctx = canvas.getContext('2d');
-    if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
-  }
-  const stats = $('#csvStats');
-  if (stats) replaceDom(stats, dom('span', '', '暂无采样记录'));
-  const grid = $('#csvDetailGrid');
-  if (grid) grid.textContent = '';
-  renderScrubReadout();
-}
-
-function createKpiCell(label, value, sub) {
-  const cell = dom('div', 'kpi-cell');
-  cell.appendChild(dom('span', '', label));
-  cell.appendChild(dom('b', '', value));
-  if (sub) cell.appendChild(dom('small', '', sub));
-  return cell;
-}
-
-function renderChgMeta() {
-  renderChgSessionBtn();
-  const detail = chgDetail;
-  if (!detail || !detail.points.length) {
-    renderChgEmpty('当前会话正在等待首个采样点…');
-    return;
-  }
-  const kv = detail.kv || {};
-  const pts = detail.points;
-  const proto = PROTO_MAP[kv.PROTO] || (kv.PROTO || '标准充电');
-
-  const stats = $('#csvStats');
-  if (stats) {
-    const frag = document.createDocumentFragment();
-    [
-      `样本 ${kv.ROWS || pts.length} 点`,
-      `峰值 ${kv.PEAK_W || '0.0'}W`,
-      `峰温 ${kv.PEAK_T || '0.0'}℃`,
-      `${proto}${parseInt(kv.TIMER_DONE || '0', 10) > 0 ? ' · TR ' + kv.TIMER_DONE : ''}`
-    ].forEach((t) => frag.appendChild(dom('span', '', t)));
-    replaceDom(stats, frag);
-  }
-
-  const grid = $('#csvDetailGrid');
-  if (grid) {
-    const durS = parseInt(kv.DURATION_S || '0', 10) || 0;
-    const sSoc = parseInt(kv.START_SOC ?? pts[0].soc, 10) || 0;
-    const eSoc = parseInt(kv.END_SOC ?? pts[pts.length - 1].soc, 10) || 0;
-    const dSoc = eSoc - sSoc;
-    const minV = ((parseInt(kv.MIN_VBAT_MV || '0', 10) || 0) / 1000).toFixed(3);
-    const maxV = ((parseInt(kv.MAX_VBAT_MV || '0', 10) || 0) / 1000).toFixed(3);
-    const pkVbus = ((parseInt(kv.PEAK_VBUS_MV || '0', 10) || 0) / 1000).toFixed(1);
-    const fccRaw = kv.EST_FCC_AH || 'NA';
-    const fccVal = fccRaw !== 'NA' ? `~${fccRaw} Ah` : '样本不足';
-    const cvSoc = kv.CV_ONLY_SOC && kv.CV_ONLY_SOC !== 'NA' ? `${kv.CV_ONLY_SOC}%` : '未触发';
-    const frag = document.createDocumentFragment();
-    frag.appendChild(createKpiCell('充电耗时 · 协议', `${fmtDuration(durS)} · ${proto}`, `有效样本 ${kv.ROWS || pts.length} 点`));
-    frag.appendChild(createKpiCell('电量变化', `${sSoc}% → ${eSoc}%`, `净充入 ${dSoc >= 0 ? '+' : ''}${dSoc}%`));
-    frag.appendChild(createKpiCell('估算充入电量', `${kv.CHARGE_AH || '0.000'} Ah`, `${kv.CHARGE_WH || '0.00'} Wh（梯形积分）`));
-    frag.appendChild(createKpiCell('峰值功率 / 电流', `${kv.PEAK_W || '0.0'}W · ${kv.PEAK_MA || 0}mA`, `最低 ${kv.MIN_W || '0.0'}W · ${kv.MIN_MA || 0}mA`));
-    frag.appendChild(createKpiCell('温区与单芯电压', `${kv.MIN_T || '0.0'}~${kv.PEAK_T || '0.0'}℃`, `${minV}~${maxV}V · VBUS≤${pkVbus}V`));
-    frag.appendChild(createKpiCell('等效容量与事件', fccVal, `保护 ${kv.PROTECT_HITS || 0} · TR ${kv.TIMER_DONE || 0} · CV ${cvSoc}`));
-    replaceDom(grid, frag);
-  }
-  renderScrubReadout();
-}
-
-function renderScrubReadout() {
-  const box = $('#csvDetailReadout');
-  const noteEl = $('#roNote');
-  if (!chgDetail || !chgDetail.points.length || chgScrubIdx === null || chgScrubIdx < 0 || chgScrubIdx >= chgDetail.points.length) {
-    if (box) box.classList.remove('active');
-    setText($('#roTime'), '按住图表左右滑动查看任意时刻数据');
-    if (noteEl) noteEl.classList.add('hidden');
-    ['#roPower', '#roIbat', '#roVbat', '#roTemp', '#roVbus', '#roTarget'].forEach((id) => setText($(id), '—'));
-    return;
-  }
-  const pt = chgDetail.points[chgScrubIdx];
-  if (box) box.classList.add('active');
-  const pName = PROTO_MAP[pt.chgtype] || (pt.chgtype || '标准');
-  setText($('#roTime'), `${fmtClock(pt.ts, false)} · SOC ${pt.soc}% · ${pName}`);
-  const friendly = pt.note && pt.note !== 'PID' ? (NOTE_EVENT_MAP[pt.note] || pt.note) : '';
-  if (noteEl) {
-    noteEl.classList.toggle('hidden', !friendly);
-    if (friendly) setText(noteEl, friendly);
-  }
-  setText($('#roPower'), pt.power.toFixed(1) + 'W');
-  setText($('#roIbat'), pt.ibat + 'mA');
-  setText($('#roVbat'), (pt.vbat / 1000).toFixed(3) + 'V');
-  setText($('#roTemp'), pt.temp.toFixed(1) + '℃');
-  setText($('#roVbus'), (pt.vbus / 1000).toFixed(2) + 'V');
-  setText($('#roTarget'), pt.target > 0 ? pt.target + 'mA' : '原厂');
-}
-
-function rebuildChartBase(cssW, cssH, dpr) {
-  const detail = chgDetail;
-  if (!detail || !detail.points.length) { chgPlot = null; return; }
-  const points = detail.points;
-  const kv = detail.kv || {};
-  const active = CHG_SERIES_META.filter((m) => chgSeriesOn[m.key]).map((m) => ({
-    ...m, color: readCssColor(m.css, m.fallback)
-  }));
-  if (!active.length) {
-    const m0 = CHG_SERIES_META[0];
-    active.push({ ...m0, color: readCssColor(m0.css, m0.fallback) });
-  }
-
-  const padL = 32, padR = 12, padT = 24, padB = 22;
-  const plotW = Math.max(40, cssW - padL - padR);
-  const plotH = Math.max(40, cssH - padT - padB);
-
-  let maxP = 0, maxI = 0;
-  for (let i = 0; i < points.length; i++) {
-    if (points[i].power > maxP) maxP = points[i].power;
-    if (points[i].ibat > maxI) maxI = points[i].ibat;
-  }
-  maxP = Math.max(maxP, parseFloat(kv.PEAK_W || '0') || 0, 10);
-  const axP = niceCeil(maxP * 1.08, [20, 30, 40, 60, 80, 100, 120, 150, 200]);
-  const domains = {
-    power: { lo: 0, hi: axP },
-    temp: tempBucketDomain(points),
-    soc: { lo: 0, hi: 100 },
-    vbat: { lo: 2.8, hi: 5.0 },
-    current: { lo: 0, hi: niceCeil(Math.max(1000, maxI * 1.06), [2000, 4000, 6000, 8000, 10000, 12000, 14000]) }
-  };
-
-  const t0 = points[0].ts, t1 = points[points.length - 1].ts;
-  const useTs = points.length > 1 && t1 > t0 && t0 > 0;
-  const px = new Array(points.length);
-  const ys = {};
-  active.forEach((m) => { ys[m.key] = new Array(points.length); });
-
-  for (let i = 0; i < points.length; i++) {
-    const pt = points[i];
-    const rx = points.length === 1 ? 0.5 : (useTs ? (pt.ts - t0) / (t1 - t0) : i / (points.length - 1));
-    px[i] = padL + Math.max(0, Math.min(1, rx)) * plotW;
-    for (let j = 0; j < active.length; j++) {
-      const m = active[j];
-      const d = domains[m.key];
-      const ry = Math.max(0, Math.min(1, (getPointVal(pt, m.key) - d.lo) / (d.hi - d.lo || 1)));
-      ys[m.key][i] = cssH - padB - ry * plotH;
-    }
-  }
-  chgPlot = { W: cssW, H: cssH, padL, padR, padT, padB, active, px, ys, rect: null };
-
-  if (!chgBaseCanvas) chgBaseCanvas = document.createElement('canvas');
-  chgBaseCanvas.width = Math.round(cssW * dpr);
-  chgBaseCanvas.height = Math.round(cssH * dpr);
-  const ctx = chgBaseCanvas.getContext('2d');
-  if (!ctx) return;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, cssW, cssH);
-
-  const lineCol = readCssColor('--line', 'rgba(128,128,128,0.16)');
-  const muteCol = readCssColor('--mute', '#8e96a8');
-
-  // 水平网格与动态左轴（优先功率；若关闭功率则自动采用首个启用指标的真实量程）
-  const leftAxis = active[0];
-  const leftDom = domains[leftAxis.key];
-  const fmtAxisTick = (v) => {
-    if (leftAxis.key === 'current') return v >= 1000 ? (v / 1000).toFixed(v % 1000 === 0 ? 0 : 1) + 'k' : String(Math.round(v));
-    if (leftAxis.key === 'vbat') return v.toFixed(1);
-    return String(Math.round(v));
-  };
-  ctx.strokeStyle = lineCol;
-  ctx.lineWidth = 1;
-  ctx.font = '600 9.5px system-ui, -apple-system, sans-serif';
-  ctx.fillStyle = muteCol;
-  for (let g = 0; g <= 4; g++) {
-    const gy = Math.round(padT + (g / 4) * plotH) + 0.5;
-    ctx.beginPath();
-    ctx.moveTo(padL, gy);
-    ctx.lineTo(cssW - padR, gy);
-    ctx.stroke();
-    const tickVal = leftDom.lo + (leftDom.hi - leftDom.lo) * (4 - g) / 4;
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(fmtAxisTick(tickVal), padL - 5, gy);
-  }
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'top';
-  ctx.fillText(`${leftAxis.label} ${leftAxis.unit}`, 6, 6);
-
-  // 功率柔光面积填充（ColorOS 17 流光层次）
-  if (chgSeriesOn.power && ys.power && points.length > 1) {
-    const pCol = active.find((a) => a.key === 'power')?.color || '#0066ff';
-    const grad = ctx.createLinearGradient(0, padT, 0, cssH - padB);
-    grad.addColorStop(0, withAlpha(pCol, 0.22));
-    grad.addColorStop(1, withAlpha(pCol, 0.01));
-    ctx.beginPath();
-    ctx.moveTo(px[0], cssH - padB);
-    for (let i = 0; i < points.length; i++) ctx.lineTo(px[i], ys.power[i]);
-    ctx.lineTo(px[points.length - 1], cssH - padB);
-    ctx.closePath();
-    ctx.fillStyle = grad;
-    ctx.fill();
-  }
-
-  // 多指标折线（单点会话显式绘制可见圆点）
-  ctx.lineJoin = 'round';
-  ctx.lineCap = 'round';
-  active.forEach((m) => {
-    const arr = ys[m.key];
-    if (points.length === 1) {
-      ctx.beginPath();
-      ctx.arc(px[0], arr[0], 3.5, 0, Math.PI * 2);
-      ctx.fillStyle = m.color;
-      ctx.fill();
-      return;
-    }
-    ctx.beginPath();
-    ctx.strokeStyle = m.color;
-    ctx.lineWidth = m.key === 'power' ? 2.1 : 1.45;
-    for (let i = 0; i < points.length; i++) {
-      if (i === 0) ctx.moveTo(px[i], arr[i]);
-      else ctx.lineTo(px[i], arr[i]);
-    }
-    ctx.stroke();
-  });
-
-  // 极值点标注（简易防重叠顺移）
-  const placed = [];
-  ctx.font = '700 8.5px system-ui, -apple-system, sans-serif';
-  active.forEach((m) => {
-    let hiIdx = -1, loIdx = -1, hiV = -Infinity, loV = Infinity;
-    for (let i = 0; i < points.length; i++) {
-      const v = getPointVal(points[i], m.key);
-      if (v > hiV) { hiV = v; hiIdx = i; }
-      if (v < loV) { loV = v; loIdx = i; }
-    }
-    const drawTag = (idx, isMax) => {
-      if (idx < 0) return;
-      const xx = px[idx], yy = ys[m.key][idx];
-      const v = getPointVal(points[idx], m.key);
-      const txt = m.key === 'power' ? v.toFixed(1) + 'W'
-        : m.key === 'current' ? Math.round(v) + 'mA'
-        : m.key === 'temp' ? v.toFixed(1) + '℃'
-        : m.key === 'soc' ? Math.round(v) + '%'
-        : v.toFixed(3) + 'V';
-      ctx.beginPath();
-      ctx.arc(xx, yy, 2.7, 0, Math.PI * 2);
-      ctx.fillStyle = m.color;
-      ctx.fill();
-      const tx = Math.max(padL + 22, Math.min(cssW - padR - 22, xx));
-      let ty = isMax ? yy - 9 : yy + 10;
-      for (let a = 0; a < 4; a++) {
-        if (!placed.some((p) => Math.abs(p.y - ty) < 10 && Math.abs(p.x - tx) < 46)) break;
-        ty += isMax ? -10 : 10;
-      }
-      ty = Math.max(padT + 5, Math.min(cssH - padB - 4, ty));
-      placed.push({ x: tx, y: ty });
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(txt, tx, ty);
-    };
-    drawTag(hiIdx, true);
-    if (loIdx !== hiIdx && points.length > 3) drawTag(loIdx, false);
-  });
-
-  // X 轴时间刻度（仅 RTC 墙钟做 HH:MM 精简；非 RTC 相对秒保留完整时长不被截断）
-  const xShort = (t1 - t0) < 120;
-  const fmtX = (ts) => {
-    const s = fmtClock(ts, false);
-    if (Number(ts) < 1000000000) return s;
-    return xShort ? s : s.slice(0, 5);
-  };
-  ctx.fillStyle = muteCol;
-  ctx.font = '500 9.5px system-ui, -apple-system, sans-serif';
-  ctx.textBaseline = 'bottom';
-  if (points.length === 1) {
-    ctx.textAlign = 'center';
-    ctx.fillText(fmtX(t0), padL + plotW / 2, cssH - 4);
-  } else {
-    ctx.textAlign = 'left';
-    ctx.fillText(fmtX(t0), padL, cssH - 4);
-    if (points.length > 2) {
-      const midTs = useTs ? (t0 + (t1 - t0) * 0.5) : points[Math.floor(points.length / 2)].ts;
-      ctx.textAlign = 'center';
-      ctx.fillText(fmtX(midTs), padL + plotW / 2, cssH - 4);
-    }
-    ctx.textAlign = 'right';
-    ctx.fillText(fmtX(t1), cssW - padR, cssH - 4);
-  }
-
-  const noteParts = [];
-  const prefix = (k, txt) => (leftAxis.key === k ? '左轴 ' + txt : txt);
-  if (chgSeriesOn.power) noteParts.push(prefix('power', `功率 0–${axP}W`));
-  if (chgSeriesOn.current) noteParts.push(prefix('current', `电流 0–${Math.round(domains.current.hi)}mA`));
-  if (chgSeriesOn.temp) noteParts.push(prefix('temp', `温度 ${domains.temp.lo}–${domains.temp.hi}℃`));
-  if (chgSeriesOn.soc) noteParts.push(prefix('soc', 'SOC 0–100%'));
-  if (chgSeriesOn.vbat) noteParts.push(prefix('vbat', '单芯电压 2.8–5.0V'));
-  setText($('#csvAxisNote'), '量程：' + noteParts.join(' · '));
-  chgBaseDirty = false;
-}
-
-function drawChartNow() {
-  chgRafId = 0;
-  if (!chgChartVisible || activeTab !== 'charge') return;
-  const canvas = $('#chgCanvas');
-  const wrap = $('#chgCanvasWrap');
-  const emptyEl = $('#chgCanvasEmpty');
-  if (!canvas || !wrap || typeof canvas.getContext !== 'function') return;
-  if (!chgDetail || !chgDetail.points.length) {
-    if (emptyEl) emptyEl.classList.remove('hidden');
-    return;
-  }
-  if (emptyEl) emptyEl.classList.add('hidden');
-
-  const cssW = Math.max(240, wrap.clientWidth || 340);
-  const cssH = Math.max(160, wrap.clientHeight || 214);
-  const dpr = Math.min(3, (typeof window !== 'undefined' && window.devicePixelRatio) || 1);
-  const targetW = Math.round(cssW * dpr);
-  const targetH = Math.round(cssH * dpr);
-  if (canvas.width !== targetW || canvas.height !== targetH) {
-    canvas.width = targetW;
-    canvas.height = targetH;
-    chgBaseDirty = true;
-  }
-  if (chgBaseDirty || !chgBaseCanvas || !chgPlot) {
-    rebuildChartBase(cssW, cssH, dpr);
-  }
-  const ctx = canvas.getContext('2d');
-  if (!ctx || !chgBaseCanvas) return;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, cssW, cssH);
-  ctx.drawImage(chgBaseCanvas, 0, 0, cssW, cssH);
-
-  // 高刷交互十字线 + 激活节点（仅单次位图合成 + 1 竖线 + <=5 圆点）
-  if (chgPlot && chgScrubIdx !== null && chgScrubIdx >= 0 && chgScrubIdx < chgPlot.px.length) {
-    const xv = chgPlot.px[chgScrubIdx];
-    ctx.save();
-    ctx.strokeStyle = readCssColor('--sub', '#667085');
-    ctx.lineWidth = 1.2;
-    ctx.setLineDash([3, 3]);
-    ctx.beginPath();
-    ctx.moveTo(xv, chgPlot.padT);
-    ctx.lineTo(xv, chgPlot.H - chgPlot.padB);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    const surf = readCssColor('--surface', '#ffffff');
-    chgPlot.active.forEach((m) => {
-      const yv = chgPlot.ys[m.key][chgScrubIdx];
-      if (yv === undefined) return;
-      ctx.beginPath();
-      ctx.arc(xv, yv, 4.3, 0, Math.PI * 2);
-      ctx.fillStyle = m.color;
-      ctx.fill();
-      ctx.lineWidth = 1.8;
-      ctx.strokeStyle = surf;
-      ctx.stroke();
-    });
-    ctx.restore();
-  }
-}
-
-function scheduleChartDraw() {
-  if (chgRafId) return;
-  if (typeof requestAnimationFrame === 'function') {
-    chgRafId = requestAnimationFrame(drawChartNow);
-  } else {
-    drawChartNow();
-  }
-}
-
-function scrubAtClientX(clientX) {
-  if (!chgPlot || !chgPlot.px.length) return;
-  const canvas = $('#chgCanvas');
-  if (!canvas || typeof canvas.getBoundingClientRect !== 'function') return;
-  const rect = chgPlot.rect || (chgPlot.rect = canvas.getBoundingClientRect());
-  if (!rect.width) return;
-  const x = ((clientX - rect.left) / rect.width) * chgPlot.W;
-  // 二分查找最近采样点 O(log N)
-  const arr = chgPlot.px;
-  let lo = 0, hi = arr.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (arr[mid] < x) lo = mid + 1;
-    else hi = mid;
-  }
-  const best = (lo > 0 && Math.abs(arr[lo - 1] - x) < Math.abs(arr[lo] - x)) ? lo - 1 : lo;
-  if (chgScrubIdx !== best) {
-    chgScrubIdx = best;
-    renderScrubReadout();
-    scheduleChartDraw();
-  }
-}
-
 /* -------------------------------------------------------------------- 交互 */
-const DOCK_ORDER = ['home', 'charge', 'scene', 'apps', 'settings'];
+const DOCK_ORDER = ['home', 'scene', 'apps', 'settings'];
 function showTab(name) {
   const idx = DOCK_ORDER.indexOf(name);
   if (idx < 0) return;
@@ -1758,133 +921,11 @@ function showTab(name) {
   if (dock && dock.style && typeof dock.style.setProperty === 'function') {
     dock.style.setProperty('--dock-idx', String(idx));
   }
-  updateChargeCloud();
-  if (name === 'charge') {
-    chgChartVisible = true;
-    chgBaseDirty = true;
-    if (!chgLoaded) loadChgSessions(true);
-    else scheduleChartDraw();
-  }
   if (name === 'apps' && !appsLoaded) { loadApps(); loadRules(); loadCoreAllocRules(); }
   else if (name === 'apps') { loadCoreAllocRules(); }
 }
 
 $$('.dock-btn').forEach((b) => b.addEventListener('click', () => showTab(b.dataset.tab)));
-$('#tileChargeJump')?.addEventListener('click', () => showTab('charge'));
-$('#chargeCloud')?.addEventListener('click', () => showTab('charge'));
-
-// 曲线画布可见性生命周期（Modern Web Guidance efficient-background-processing）
-$('#curveCard')?.addEventListener('contentvisibilityautostatechange', (e) => {
-  chgChartVisible = !e.skipped;
-  if (chgChartVisible && activeTab === 'charge') scheduleChartDraw();
-});
-if (typeof ResizeObserver === 'function' && $('#chgCanvasWrap')) {
-  new ResizeObserver(() => {
-    if (chgPlot) chgPlot.rect = null;
-    chgBaseDirty = true;
-    if (activeTab === 'charge') scheduleChartDraw();
-  }).observe($('#chgCanvasWrap'));
-}
-
-// 曲线指标芯片切换
-$('#csvSeriesBar')?.addEventListener('click', (e) => {
-  const btn = e.target.closest('.series-chip');
-  if (!btn) return;
-  const k = btn.dataset.series;
-  if (!k) return;
-  const activeCnt = Object.keys(chgSeriesOn).filter((x) => chgSeriesOn[x]).length;
-  if (chgSeriesOn[k] && activeCnt <= 1) { toast('至少保留一项曲线指标'); return; }
-  chgSeriesOn[k] = !chgSeriesOn[k];
-  btn.classList.toggle('on', chgSeriesOn[k]);
-  chgBaseDirty = true;
-  scheduleChartDraw();
-});
-
-// 单指 120Hz 曲线滑查（touch-action: pan-y 保证竖向滚动不冲突，指针捕获 + window 兜底防卡死）
-const chgCanvas = $('#chgCanvas');
-if (chgCanvas) {
-  chgCanvas.addEventListener('pointerdown', (e) => {
-    if (!chgDetail || !chgDetail.points.length) return;
-    chgScrubbing = true;
-    try { if (typeof chgCanvas.setPointerCapture === 'function') chgCanvas.setPointerCapture(e.pointerId); } catch (_) {}
-    if (chgPlot) chgPlot.rect = null;
-    scrubAtClientX(e.clientX);
-  }, { passive: true });
-  chgCanvas.addEventListener('pointermove', (e) => {
-    if (!chgScrubbing) return;
-    scrubAtClientX(e.clientX);
-  }, { passive: true });
-  const endScrub = (e) => {
-    if (!chgScrubbing) return;
-    chgScrubbing = false;
-    try {
-      if (e && e.pointerId !== undefined && typeof chgCanvas.releasePointerCapture === 'function') {
-        chgCanvas.releasePointerCapture(e.pointerId);
-      }
-    } catch (_) {}
-  };
-  chgCanvas.addEventListener('pointerup', endScrub, { passive: true });
-  chgCanvas.addEventListener('pointercancel', endScrub, { passive: true });
-  chgCanvas.addEventListener('lostpointercapture', endScrub, { passive: true });
-  if (typeof window.addEventListener === 'function') {
-    window.addEventListener('pointerup', endScrub, { passive: true });
-    window.addEventListener('pointercancel', endScrub, { passive: true });
-    window.addEventListener('blur', endScrub);
-  }
-}
-
-// 历史会话选择与删除
-function openSessionSheet() {
-  const list = $('#sessionList');
-  if (!list) return;
-  const frag = document.createDocumentFragment();
-  if (!chgSessions.length) {
-    frag.appendChild(dom('div', 'empty', '暂无已保存的充电记录'));
-  } else {
-    chgSessions.forEach((s) => {
-      const btn = dom('button', 'session-item' + (s.file === chgCurrentFile ? ' on' : ''));
-      btn.type = 'button';
-      const left = dom('div');
-      left.appendChild(dom('b', '', `${s.active ? '● 实时记录 · ' : ''}${fmtCsvFileLabel(s.file)}`));
-      left.appendChild(dom('small', '', `${s.file} · ${s.rows} 个采样点`));
-      btn.appendChild(left);
-      btn.appendChild(dom('span', 'badge' + (s.active ? ' ok' : ''), s.active ? '记录中' : '历史'));
-      btn.addEventListener('click', async () => {
-        $('#sessionSheet')?.classList.add('hidden');
-        chgScrubIdx = null;
-        await loadChgFile(s.file);
-      });
-      frag.appendChild(btn);
-    });
-  }
-  replaceDom(list, frag);
-  $('#sessionSheet')?.classList.remove('hidden');
-}
-$('#chgSessionBtn')?.addEventListener('click', openSessionSheet);
-$('#sessionSheetClose')?.addEventListener('click', () => $('#sessionSheet')?.classList.add('hidden'));
-$('#sessionSheet')?.addEventListener('click', (e) => { if (e.target.id === 'sessionSheet') $('#sessionSheet').classList.add('hidden'); });
-$('#btnChgRefresh')?.addEventListener('click', async () => {
-  await loadChgSessions(true);
-  toast('已刷新充电曲线');
-});
-$('#btnChgDelete')?.addEventListener('click', () => {
-  const rec = chgSessions.find((s) => s.file === chgCurrentFile);
-  if (!rec) { toast('暂无可删除记录'); return; }
-  if (rec.active) { toast('正在实时记录的会话不可删除'); return; }
-  setText($('#deleteSheetMsg'), `确认永久删除 ${fmtCsvFileLabel(rec.file)}（${rec.file}，${rec.rows} 个样本）？此操作不可撤销。`);
-  $('#deleteSheet')?.classList.remove('hidden');
-});
-$('#btnDeleteCancel')?.addEventListener('click', () => $('#deleteSheet')?.classList.add('hidden'));
-$('#deleteSheet')?.addEventListener('click', (e) => { if (e.target.id === 'deleteSheet') $('#deleteSheet').classList.add('hidden'); });
-$('#btnDeleteConfirm')?.addEventListener('click', async () => {
-  $('#deleteSheet')?.classList.add('hidden');
-  if (!chgCurrentFile) return;
-  if (!await mutate(`chglog del ${chgCurrentFile}`)) return;
-  toast('已删除该条充电记录');
-  chgCurrentFile = '';
-  chgScrubIdx = null;
-  await loadChgSessions(true);
-});
 
 // 全部开关绑定
 $$('.cos-switch input').forEach((el) => {
@@ -1942,35 +983,6 @@ if (sliderEl) {
       return;
     }
     toast('强度已设为 ' + sliderEl.value + '%');
-    setTimeout(refresh, 500);
-  });
-}
-
-// 闭环目标温度滑条
-const cvThEl = $('#cvThermal');
-if (cvThEl) {
-  syncSliderTrack(cvThEl);
-  const startDrag = () => { sliderDragging.cvThermal = true; };
-  const endDrag = () => { sliderDragging.cvThermal = false; };
-  cvThEl.addEventListener('pointerdown', startDrag, { passive: true });
-  cvThEl.addEventListener('pointerup', endDrag, { passive: true });
-  cvThEl.addEventListener('pointercancel', endDrag, { passive: true });
-  cvThEl.addEventListener('blur', endDrag);
-  cvThEl.addEventListener('input', () => {
-    sliderDragging.cvThermal = true;
-    syncSliderTrack(cvThEl);
-    setText($('#cvThVal'), (parseInt(cvThEl.value, 10) / 10).toFixed(1) + '℃');
-  });
-  cvThEl.addEventListener('change', async () => {
-    sliderDragging.cvThermal = false;
-    if (!await mutate('set cvchg_thermal_target ' + cvThEl.value)) {
-      const oldTh = parseInt(state.cfg_cvchg_thermal_target || '450', 10);
-      cvThEl.value = oldTh;
-      syncSliderTrack(cvThEl);
-      setText($('#cvThVal'), (oldTh / 10).toFixed(1) + '℃');
-      return;
-    }
-    toast('闭环目标温度已设为 ' + (parseInt(cvThEl.value, 10) / 10).toFixed(1) + '℃');
     setTimeout(refresh, 500);
   });
 }
@@ -2635,59 +1647,23 @@ $('#btnRestart')?.addEventListener('click', async () => {
   setTimeout(refresh, 1500);
 });
 
-function isChargingControlActive() {
-  const ph = state.cvchg_phase || '';
-  const cvActive = state.cvchg_engaged === '1' || ph === 'engaged' || ph === 'cv_only' || ph === 'failsafe';
-  const pluggedKmod = state.charging === '1' && state.cvchg_kmod === '1';
-  return cvActive || pluggedKmod;
-}
-function openRestoreSheet(chargingActive) {
+function openRestoreSheet() {
   const sheet = $('#restoreSheet');
   if (!sheet) return false;
-  const titleEl = $('#restoreSheetTitle');
-  const msgEl = $('#restoreSheetMsg');
-  const schedBtn = $('#btnRestoreSched');
-  const allBtn = $('#btnRestoreAll');
-  if (chargingActive) {
-    setText(titleEl, '当前正在执行充电控制');
-    if (schedBtn) schedBtn.classList.remove('hidden');
-    setText(allBtn, '全部停用并软移交原厂充电');
-    if (msgEl) {
-      if (state.cvchg_phase === 'failsafe') {
-        setText(msgEl, '当前正处于电芯过压 FAILSAFE 锁存保护！若选择全部停用，模块将释放调流与内核钩子，但强制保留 CHG_DISABLE=1 直至拔线或电芯回落至安全电压，绝不裸奔。');
-      } else {
-        const w10 = parseInt(state.chg_w || '0', 10);
-        const proto = state.cvchg_proto && state.cvchg_proto !== '-' ? state.cvchg_proto + ' ' : '';
-        const pwr = w10 > 0 ? `${(w10 / 10).toFixed(1)}W` : '充电中';
-        setText(msgEl, `检测到当前处于快充受控会话（${proto}${pwr}）。推荐仅还原调度与频率参数以保持充电稳定；若全部停用，将先平滑交还电流/电压给原厂再归零钩子，cvchg.ko 延后至拔线后卸载。`);
-      }
-    }
-  } else {
-    setText(titleEl, '确认还原全部频率与参数？');
-    if (schedBtn) schedBtn.classList.add('hidden');
-    setText(allBtn, '确认还原并停用模块');
-    setText(msgEl, '将立刻释放所有频率上限、ADPF 线程 uclamp、一次性内存属性与温控改动并暂停模块；后续可在顶部胶囊一键恢复启用。');
-  }
   sheet.classList.remove('hidden');
   return true;
 }
 
 $('#btnRestore')?.addEventListener('click', async () => {
-  if (openRestoreSheet(isChargingControlActive())) return;
+  if (openRestoreSheet()) return;
   if (!await mutate('restore')) return;
   toast('已还原频率与参数');
   setTimeout(refresh, 800);
 });
-$('#btnRestoreSched')?.addEventListener('click', async () => {
-  $('#restoreSheet')?.classList.add('hidden');
-  if (!await mutate('restore-sched')) return;
-  toast('已仅还原调度，当前充电会话保留');
-  setTimeout(refresh, 600);
-});
 $('#btnRestoreAll')?.addEventListener('click', async () => {
   $('#restoreSheet')?.classList.add('hidden');
   if (!await mutate('restore')) return;
-  toast('已安全软移交原厂充电并停用模块');
+  toast('已还原全部参数并停用模块');
   setTimeout(refresh, 800);
 });
 $('#btnRestoreCancel')?.addEventListener('click', () => $('#restoreSheet')?.classList.add('hidden'));
@@ -2699,7 +1675,7 @@ $('#restoreSheet')?.addEventListener('click', (e) => {
 if (typeof document.addEventListener === 'function') {
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
-    ['#appSheet', '#restoreSheet', '#sessionSheet', '#deleteSheet'].forEach((id) => {
+    ['#appSheet', '#restoreSheet'].forEach((id) => {
       const el = $(id);
       if (el && !el.classList.contains('hidden')) el.classList.add('hidden');
     });

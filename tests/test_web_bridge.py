@@ -150,7 +150,7 @@ class WebBridgeTests(unittest.TestCase):
                  '/games/add?p=com.test.denied', '/games/del?p=com.test.denied',
                  '/app?op=set&p=com.test.denied&m=daily', '/app?op=del&p=com.test.denied',
                  '/apps', '/labels', '/icon?p=com.test.denied',
-                 '/icon?p=com.test.denied&r=force', '/charge?probe=1', '/doctor', '/adpf',
+                 '/icon?p=com.test.denied&r=force', '/boost', '/doctor', '/adpf',
                  '/corealloc', '/corealloc/rules', '/corealloc/app?p=com.test.denied',
                  '/corealloc/presets', '/corealloc/preset?p=com.test.denied&id=ue_render',
                  '/corealloc/set?p=com.test.denied&s=perf', '/corealloc/add?r=com.test.denied%3Dperf',
@@ -277,20 +277,15 @@ class WebBridgeTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertNotIn('profile=sched_off', st_body2)
 
-    def test_11_chglog_endpoints_require_token_and_reject_traversal(self):
-        for path in ('/chglog', '/chglog/read?f=latest', '/chglog/del?f=chg_20260101_000000.csv'):
+    def test_11_charge_routes_removed(self):
+        # sched-only：充电相关路由已彻底移除（带令牌也返回 404），无令牌仍先被 403 拦截
+        for path in ('/charge', '/power', '/chglog', '/chglog/read?f=latest', '/chglog/del?f=chg_20260101_000000.csv'):
             status, _, body = self.request(path)
             self.assertEqual(status, 403, path)
             self.assertIn('err=unauthorized', body)
-        status, _, body = self.request('/chglog', {'X-Feather-Token': self.token})
-        self.assertEqual(status, 200)
-        self.assertIn('RESULT=ok', body)
-        status, _, body = self.request('/chglog/read?f=../config.ini', {'X-Feather-Token': self.token})
-        self.assertEqual(status, 200)
-        self.assertIn('err=bad_file', body)
-        status, _, body = self.request('/chglog/del?f=../config.ini', {'X-Feather-Token': self.token})
-        self.assertEqual(status, 400)
-        self.assertIn('err=bad_file', body)
+            status, _, body = self.request(path, {'X-Feather-Token': self.token})
+            self.assertEqual(status, 404, path)
+            self.assertIn('err=not_found', body)
 
     def test_12_apprule_and_rules_endpoints(self):
         headers = {'X-Feather-Token': self.token}
@@ -522,7 +517,7 @@ function make(hash = '', store = new Map()) {
   assert.equal(f.run("httpMap('adpf')"), '/adpf');
   assert.equal(f.run("httpMap('restore-sched')"), '/restore-sched');
 
-  // 回归 6：ColorOS 17 主题同步 <meta name="color-scheme"> 与充电期安全还原二次确认弹层
+  // 回归 6：ColorOS 17 主题同步 <meta name="color-scheme"> 与还原二次确认弹层（调度版：无充电分支）
   f.run("applyTheme('dark');");
   assert.equal(f.nodes.get('meta[name="color-scheme"]').getAttribute('content'), 'dark');
   f.run("applyTheme('light');");
@@ -531,51 +526,36 @@ function make(hash = '', store = new Map()) {
   assert.equal(f.nodes.get('meta[name="color-scheme"]').getAttribute('content'), 'light dark');
 
   const g = make('#token=' + tok64);
-  g.run("TRANSPORT='http'; state={profile:'daily',runner:'running',cfg_enable:'1',cvchg_engaged:'1',cvchg_phase:'engaged',cvchg_proto:'UFCS',chg_w:'520'};");
+  g.run("TRANSPORT='http'; state={profile:'daily',runner:'running',cfg_enable:'1'};");
   g.nodes.get('#restoreSheet').classList.add('hidden');
   await g.nodes.get('#btnRestore').listeners.click();
   assert.equal(g.nodes.get('#restoreSheet').classList.contains('hidden'), false);
   assert.equal(g.requests.length, 0);
-  await g.nodes.get('#btnRestoreSched').listeners.click();
+  await g.nodes.get('#btnRestoreAll').listeners.click();
   assert.equal(g.nodes.get('#restoreSheet').classList.contains('hidden'), true);
-  assert(g.requests.some(r => r.url.endsWith('/restore-sched')));
+  assert(g.requests.some(r => r.url.endsWith('/restore')));
   g.run("state={profile:'sched_off',runner:'running',cfg_enable:'1'}; render();");
   assert.equal(g.nodes.get('#profileName').textContent, '调度暂停');
   assert.equal(g.nodes.get('#resumeChip').classList.contains('hidden'), false);
 
-  // 回归 7：ColorOS 17 全新 5 栏导航 + 充电曲线接口映射、CSV 解析、渐变色兼容与零 innerHTML KPI 渲染
-  assert.equal(g.run("httpMap('chglog list')"), '/chglog');
-  assert.equal(g.run("httpMap('chglog read chg_20261216_170000.csv')"), '/chglog/read?f=chg_20261216_170000.csv');
-  assert.equal(g.run("httpMap('chglog del chg_20261216_170000.csv')"), '/chglog/del?f=chg_20261216_170000.csv');
-  assert.equal(g.run("withAlpha('#0066ff', 0.22)"), 'rgba(0,102,255,0.22)');
-  assert.equal(g.run("withAlpha('rgb(0, 102, 255)', 0.22)"), 'rgba(0,102,255,0.22)');
-  g.run("TRANSPORT='demo'; showTab('charge'); loadDemoChargeCurve();");
-  assert.equal(g.run('activeTab'), 'charge');
+  // 回归 7：调度版 4 栏导航（概览/调度/应用/设置），充电 tab 与曲线接口已移除
+  assert.equal(g.run("DOCK_ORDER.join(',')"), 'home,scene,apps,settings');
+  g.run("showTab('scene');");
+  assert.equal(g.run('activeTab'), 'scene');
   assert.equal(g.nodes.get('#dock').style['--dock-idx'], '1');
-  assert.equal(g.run('chgDetail.points.length'), 60);
-  assert.equal(g.nodes.get('#csvDetailGrid').children.length, 6);
-  const parsed = g.run("parseChgCsvPayload('RESULT=ok\\nCELL_SERIES=2\\nPROTO=15\\n---BEGIN---\\n1767268800.100,50,4200,5000,360,9200,15,5000,ENGAGE\\n')");
-  assert.equal(parsed.points.length, 1);
-  assert.equal(parsed.points[0].power, 42);
+  assert.equal(g.run("httpMap('charge')"), null);
+  assert.equal(g.run("httpMap('chglog list')"), null);
+  assert.equal(g.run("httpMap('chglog read chg_20261216_170000.csv')"), null);
+  assert.equal(g.run("httpMap('chglog del chg_20261216_170000.csv')"), null);
+  assert.equal(g.run("isReadOnlyCmd('chglog list')"), false);
 
-  // 回归 8：未插电不误判充电；连接电脑 USB（含慢充净耗）正确显示慢充态与流动脉冲状态
-  g.run("showTab('home'); state={profile:'daily',runner:'running',cfg_enable:'1',plugged:'0',charging:'0',cvchg_engaged:'0',chg_w:'85',chg_status:'Discharging',chg_mv:'4100',chg_ma:'0'}; render();");
-  assert.equal(g.nodes.get('#chargeCloud').classList.contains('hidden'), true);
-  assert.equal(g.nodes.get('#bentoWatt').textContent, '未充电');
-  assert.equal(g.nodes.get('#chgPowerBig').textContent, '0.0');
-  assert.equal(g.nodes.get('#chgProtoPill').textContent, '未插线');
-  assert.equal(g.nodes.get('#tileChargeJump').dataset.charging, '0');
-  assert.equal(g.nodes.get('#chgHero').dataset.active, '0');
-
-  g.run("state={profile:'game',runner:'running',cfg_enable:'1',plugged:'1',charging:'1',chg_net_dischg:'1',chg_proto:'USB',chg_w:'0',chg_dischg_w:'14',chg_status:'Charging',chg_mv:'4120',battery:'80'}; render();");
-  assert.equal(g.nodes.get('#chargeCloud').classList.contains('hidden'), false);
-  assert.equal(g.nodes.get('#bentoWatt').textContent, 'USB 慢充');
-  assert.equal(g.nodes.get('#chgProtoPill').textContent, 'USB 慢充');
-  assert.equal(g.nodes.get('#tileChargeJump').dataset.charging, 'slow');
-  assert.equal(g.nodes.get('#chgHero').dataset.active, '1');
-  assert.equal(g.nodes.get('#chgHero').dataset.mode, 'slow');
-  assert(g.nodes.get('#chgModeHint').textContent.includes('净耗 1.4W'));
-  assert.equal(g.nodes.get('#hero').dataset.scene, 'game');
+  // 回归 8：概览页电量/温度 Bento 瓷砖在调度版仍正确渲染
+  g.run("showTab('home'); state={profile:'daily',runner:'running',cfg_enable:'1',battery:'80',temp:'36'}; render();");
+  assert.equal(g.nodes.get('#mBattery').textContent, '80%');
+  assert.equal(g.nodes.get('#mTemp').textContent, '36°C');
+  assert.equal(g.nodes.get('#bentoTempTag').textContent, '温和');
+  assert.equal(g.nodes.get('#bentoBattBar').style.width, '80.0%');
+  assert.equal(g.nodes.get('#hero').dataset.scene, 'daily');
 
   // 回归 9：v3.2.0 rules/apprule 路由、exec 模式 loadRules 不调错 doctor、prime1+preempt 高亮与 #appSheet 无静默覆盖
   assert.equal(g.run("httpMap('rules')"), '/rules');
@@ -608,15 +588,9 @@ function make(hash = '', store = new Map()) {
   await h.nodes.get('#sheetClose').listeners.click();
   assert(!execLog.some(c => c.includes("'set'") || c.includes("'del'")));
 
-  // 回归 10：v3.2.1 120W 峰值短时维持开关、端口输入功率与双芯压差 UI 渲染
-  g.run("state={profile:'daily',runner:'running',cfg_enable:'1',plugged:'1',charging:'1',chg_net_dischg:'0',chg_proto:'UFCS',chg_w:'934',chg_in_w:'1046',chg_mv:'4285',chg_ma:'10900',battery:'32',cfg_cvchg_enable:'1',cfg_cvchg_timer_reset:'1',cfg_cvchg_peak_boost:'1',cvchg_phase:'engaged',cvchg_engaged:'1',cvchg_proto:'UFCS',cvchg_target_ma:'10900',cvchg_ceiling_ma:'10900',cvchg_setpoint_mv:'4530',cvchg_peak_boost_cnt:'1',cvchg_peak_active:'1',cvchg_vbat_diff_mv:'22'}; render();");
-  assert(g.nodes.get('#chgModeHint').textContent.includes('120W 满载冲刺'));
-  assert(g.nodes.get('#chgModeHint').textContent.includes('端口输入 104.6W'));
-  assert(g.nodes.get('#cvPeakSub').textContent.includes('1/3 次'));
-  assert(g.nodes.get('#cvSub').textContent.includes('芯差 22mV'));
-  assert.equal(g.run("NOTE_EVENT_MAP.PEAK_HOLD"), '120W 峰值续接');
-  g.run("state.cfg_cvchg_timer_reset='0'; render();");
-  assert(g.nodes.get('#cvPeakSub').textContent.includes('UFCS 掉档自动重协商'));
+  // 回归 10：v3.2.1 调度版已移除充电 UI/状态键（MOCK_STATE 不再含 cvchg/chg 状态）
+  assert.equal(g.run("Object.keys(MOCK_STATE).some(k => /cvchg|^chg|^charging$|^plugged$|^cells$/.test(k))"), false);
+  assert.equal(g.run("typeof openRestoreSheet"), 'function');
 
   // 回归 11：v3.3.0 核心分配双引擎路由、实时状态、规则增删 XSS 防护与单应用弹层核心池同步
   assert.equal(g.run("httpMap('corealloc')"), '/corealloc');
@@ -685,7 +659,7 @@ function make(hash = '', store = new Map()) {
   assert(g.nodes.get('#gameOptUnlimitSub').textContent.includes('自动跳过'));
   assert(g.nodes.get('#caSkipAffSub').textContent.includes('自动跳过'));
 
-  console.log('PASS WebUI fragment/session token, authenticated fetch, no false success, string callbacks, errors/timeouts/cleanup, shell quoting, KSU io/bootstrap fast-path, ColorOS 17 restore guard, chglog curve and DOM XSS safety');
+  console.log('PASS WebUI fragment/session token, authenticated fetch, no false success, string callbacks, errors/timeouts/cleanup, shell quoting, KSU io/bootstrap fast-path, ColorOS 17 restore guard and DOM XSS safety');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 '''
 

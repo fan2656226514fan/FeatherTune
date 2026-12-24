@@ -13,11 +13,7 @@ if ! sh "$MODDIR/service.sh" stop; then
 fi
 # 2. 兜底：若守护进程曾被强杀，按持久化日志回放（.restore.journal + .adpf.journal + .prop.journal）
 [ -x "$MODDIR/bin/feather" ] && FEATHER_DATA="$DATA" FEATHER_MODDIR="$MODDIR" "$MODDIR/bin/feather" journal-restore >/dev/null 2>&1
-# 3. 卸载可能由模块加载的可逆充电辅助内核模块（cvchg.ko 卸载时原子还原所有钩子）
-if grep -q '^cvchg ' /proc/modules 2>/dev/null; then
-  rmmod cvchg 2>/dev/null || true
-fi
-# 4. 彻底清理用户配置与运行数据目录（严格白名单前缀护栏，拒绝路径穿越与父目录误删）
+# 3. 彻底清理用户配置与运行数据目录（严格白名单前缀护栏，拒绝路径穿越与父目录误删）
 case "$DATA" in
   ""|"/"|"/data"|"/data/"|"/data/adb"|"/data/adb/"|*..* ) ;;
   "/data/adb/feather"|"/data/adb/feather/"*|"/tmp/"*|"/data/local/tmp/"*)

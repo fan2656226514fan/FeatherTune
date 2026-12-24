@@ -35,13 +35,6 @@
       <span class="cloud-text" id="resumeChipText">模块已停用 · 点此一键恢复启用</span>
       <svg class="cloud-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
     </button>
-    <button class="fluid-cloud chg hidden" id="chargeCloud" type="button">
-      <span class="cloud-bolt" aria-hidden="true">
-        <svg viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></svg>
-      </span>
-      <span class="cloud-text" id="chargeCloudText">充电中 · 点击查看实时曲线</span>
-      <svg class="cloud-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
-    </button>
   </div>
 
   <!-- ================= 通道异常提示卡 ================= -->
@@ -121,15 +114,14 @@
 
     <!-- 2×2 Bento 核心遥测瓷砖 -->
     <section class="bento-grid" aria-label="实时状态卡片">
-      <button class="surface bento-tile tile-batt" id="tileChargeJump" type="button">
+      <div class="surface bento-tile tile-batt">
         <div class="tile-head">
           <span class="tile-ico batt"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="7" width="16" height="10" rx="2.5"/><path d="M21 10v4"/></svg></span>
-          <span class="tile-badge" id="bentoWatt">未充电</span>
         </div>
         <div class="tile-val" id="mBattery">—</div>
         <div class="tile-meter"><i id="bentoBattBar"></i></div>
-        <div class="tile-foot"><span>电池与快充</span><span class="tile-link">曲线 ›</span></div>
-      </button>
+        <div class="tile-foot"><span>电池电量</span></div>
+      </div>
 
       <div class="surface bento-tile tile-temp">
         <div class="tile-head">
@@ -138,7 +130,7 @@
         </div>
         <div class="tile-val" id="mTemp">—</div>
         <div class="tile-meter"><i id="bentoTempBar"></i></div>
-        <div class="tile-foot"><span>电池温度</span><span id="bentoCells">2S 电芯</span></div>
+        <div class="tile-foot"><span>电池温度</span></div>
       </div>
 
       <div class="surface bento-tile tile-adpf">
@@ -202,162 +194,6 @@
       <div class="health-item"><span>控制通道</span><b class="badge" id="stTransport">—</b></div>
     </section>
   </main>
-
-  <!-- ================= Tab 2：充电与实时曲线中心（op13-cvchg 曲线移植） ================= -->
-  <section class="view hidden" id="tab-charge">
-    <!-- 充电实时光场 Hero 卡（带液态光波背景与脉冲能量条） -->
-    <section class="surface chg-hero" id="chgHero" data-active="0" data-mode="idle">
-      <div class="chg-aurora" aria-hidden="true">
-        <span class="aurora-orb o1"></span>
-        <span class="aurora-orb o2"></span>
-      </div>
-      <div class="chg-hero-top">
-        <div>
-          <span class="eyebrow" id="chgHeroEyebrow">实时充电功率</span>
-          <div class="watt-readout">
-            <b id="chgPowerBig">0.0</b><span>W</span>
-          </div>
-          <span class="chg-mode-hint" id="chgModeHint">未连接外接电源</span>
-        </div>
-        <div class="chg-pills">
-          <span class="proto-pill" id="chgProtoPill">未插线</span>
-          <span class="badge" id="cvState">已关闭</span>
-        </div>
-      </div>
-
-      <!-- ColorOS 17 液态充电流动能量条 -->
-      <div class="chg-flow-rail" aria-hidden="true">
-        <i id="chgSocRail"></i>
-      </div>
-
-      <div class="chg-quad">
-        <div class="quad-cell"><b id="chgVolt">—</b><span>单芯电压</span></div>
-        <div class="quad-cell"><b id="chgAmp">—</b><span>电池电流</span></div>
-        <div class="quad-cell"><b id="chgTempLive">—</b><span>电池温度</span></div>
-        <div class="quad-cell"><b id="chgCeilLive">—</b><span>温控上限</span></div>
-      </div>
-    </section>
-
-    <!-- 充电曲线记录图（双缓冲 120Hz Canvas + op13-cvchg 多维分析） -->
-    <section class="surface curve-card" id="curveCard">
-      <div class="curve-head">
-        <div class="curve-title-wrap">
-          <h2>充电曲线记录</h2>
-          <span class="curve-sub">自动记录每次充电过程（含原厂与闭环）</span>
-        </div>
-        <div class="curve-tools">
-          <button class="tool-pill" id="chgSessionBtn" type="button" aria-label="切换历史充电会话">
-            <span id="chgSessionLabel">暂无记录</span>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-          </button>
-          <button class="tool-ico" id="btnChgRefresh" type="button" aria-label="刷新充电曲线">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
-          </button>
-          <button class="tool-ico danger" id="btnChgDelete" type="button" aria-label="删除当前选中的历史记录">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
-          </button>
-        </div>
-      </div>
-
-      <div class="stat-chips" id="csvStats">
-        <span>等待充电采样</span>
-      </div>
-
-      <!-- 多指标筛选胶囊 -->
-      <div class="series-bar" id="csvSeriesBar" role="group" aria-label="曲线指标筛选">
-        <button type="button" class="series-chip on" data-series="power"><i class="s-dot s-pwr"></i><span>功率 W</span></button>
-        <button type="button" class="series-chip on" data-series="current"><i class="s-dot s-cur"></i><span>电流 mA</span></button>
-        <button type="button" class="series-chip on" data-series="temp"><i class="s-dot s-tmp"></i><span>温度 ℃</span></button>
-        <button type="button" class="series-chip" data-series="soc"><i class="s-dot s-soc"></i><span>SOC %</span></button>
-        <button type="button" class="series-chip" data-series="vbat"><i class="s-dot s-vbt"></i><span>电压 V</span></button>
-      </div>
-
-      <!-- 高刷 Canvas 绘图区 -->
-      <div class="canvas-stage" id="chgCanvasWrap">
-        <canvas id="chgCanvas" aria-label="充电功率、电流、温度与电压交互曲线"></canvas>
-        <div class="canvas-empty" id="chgCanvasEmpty">插上充电器后将自动记录实时充电曲线</div>
-      </div>
-
-      <div class="axis-note" id="csvAxisNote">单指左右滑动曲线可查看任意时刻精确读数</div>
-
-      <!-- 实时滑查读数面板 -->
-      <div class="scrub-panel" id="csvDetailReadout">
-        <div class="scrub-top">
-          <span id="roTime">按住图表左右滑动查看任意时刻数据</span>
-          <span class="scrub-note hidden" id="roNote"></span>
-        </div>
-        <div class="scrub-grid">
-          <div class="scrub-cell"><span>功率(包)</span><b id="roPower">—</b></div>
-          <div class="scrub-cell"><span>电流</span><b id="roIbat">—</b></div>
-          <div class="scrub-cell"><span>单芯电压</span><b id="roVbat">—</b></div>
-          <div class="scrub-cell"><span>温度</span><b id="roTemp">—</b></div>
-          <div class="scrub-cell"><span>VBUS</span><b id="roVbus">—</b></div>
-          <div class="scrub-cell"><span>目标电流</span><b id="roTarget">—</b></div>
-        </div>
-      </div>
-
-      <!-- 会话梯形积分 KPI 网格 -->
-      <div class="kpi-grid" id="csvDetailGrid"></div>
-      <p class="kpi-footnote">注：充入容量（Ah）与能量（Wh）基于采样间隔梯形积分（自动跳过 &gt;60s 断点）；等效容量需满足 ≥20 采样且 ΔSOC ≥ 20%，受后台功耗与电量计误差影响仅供参考。</p>
-    </section>
-
-    <!-- 多协议恒压与温控闭环设置 -->
-    <div class="sec-hd"><span>多协议恒压与温控闭环</span></div>
-    <section class="surface list-card">
-      <div class="list-row">
-        <div class="row-copy">
-          <span class="row-title">多协议恒压与温控闭环</span>
-          <span class="row-sub" id="cvSub">UFCS/PPS 恒压加速 + 速度型 PI 闭环控温（SVOOC 与旁路自动交还原厂，≥50℃ 强退）</span>
-        </div>
-        <label class="cos-switch"><input type="checkbox" data-key="cvchg_enable" aria-label="多协议恒压与温控闭环"><i></i></label>
-      </div>
-      <div class="list-row">
-        <div class="row-copy">
-          <span class="row-title">内核可逆钩子协同</span>
-          <span class="row-sub" id="cvKmodSub">开启闭环控充时按需加载（4 钩子默认全 0 + 看门狗保活）</span>
-        </div>
-        <label class="cos-switch"><input type="checkbox" data-key="cvchg_kmod_enable" aria-label="内核可逆钩子协同" checked><i></i></label>
-      </div>
-      <div class="list-row">
-        <div class="row-copy">
-          <span class="row-title">UFCS 掉档自动重协商</span>
-          <span class="row-sub" id="cvTrSub">仅在 &lt;43.5℃ 且稳态功率塌陷或退档至 QC2/PD 降温后自动重握手（防亮屏弹窗与 45℃ 误断）</span>
-        </div>
-        <label class="cos-switch"><input type="checkbox" data-key="cvchg_timer_reset" aria-label="UFCS 掉档自动重协商" checked><i></i></label>
-      </div>
-      <div class="list-row">
-        <div class="row-copy">
-          <span class="row-title">120W 峰值短时维持</span>
-          <span class="row-sub" id="cvPeakSub">默认关闭；仅 120W UFCS 熄屏、&lt;41.5℃、&lt;60% 电量、&lt;4.39V 且双芯均衡时续接峰值（限 3 次，过热自动收束）</span>
-        </div>
-        <label class="cos-switch"><input type="checkbox" data-key="cvchg_peak_boost" aria-label="120W 峰值短时维持"><i></i></label>
-      </div>
-      <div class="slider-block">
-        <div class="slider-top">
-          <div>
-            <span class="row-title">闭环目标温度</span>
-            <span class="row-sub">速度型 PI 外环稳态目标（35.0–49.0℃，≥45℃ 同步收紧恒压点，降温自动恢复）</span>
-          </div>
-          <b class="slider-val" id="cvThVal">45.0℃</b>
-        </div>
-        <input class="cos-range" type="range" id="cvThermal" min="350" max="490" step="5" value="450" aria-label="闭环目标温度">
-      </div>
-    </section>
-
-    <!-- 充电读数卡片 -->
-    <div class="sec-hd"><span>充电读数</span></div>
-    <section class="surface list-card">
-      <div class="list-row">
-        <div class="row-copy">
-          <span class="row-title">当前充电读数</span>
-          <span class="row-sub" id="chgPowerSub">未在充电</span>
-        </div>
-        <div class="row-right-stack">
-          <span class="mini-num" id="chgPower">—</span>
-        </div>
-      </div>
-    </section>
-  </section>
 
   <!-- ================= Tab 3：调度与场景 ================= -->
   <section class="view hidden" id="tab-scene">
@@ -567,7 +403,7 @@
         <span class="act-ico red"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg></span>
         <div class="row-copy">
           <span class="row-title">还原频率与参数</span>
-          <span class="row-sub">立刻停手不留限频；充电中支持仅还原调度或软移交</span>
+          <span class="row-sub">立刻停手不留限频并暂停模块，后续可一键恢复启用</span>
         </div>
         <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
       </button>
@@ -591,7 +427,7 @@
         <span class="act-ico green"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg></span>
         <div class="row-copy">
           <span class="row-title">环境诊断</span>
-          <span class="row-sub">拓扑、调速器、hmbird、fqm 限频归因、uclamp 与 cvchg 全量检测</span>
+          <span class="row-sub">拓扑、调速器、hmbird、fqm 限频归因、ADPF 与核心分配全量检测</span>
         </div>
         <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
       </button>
@@ -599,7 +435,7 @@
         <span class="act-ico amber"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M8 13h8M8 17h6"/></svg></span>
         <div class="row-copy">
           <span class="row-title">查看日志</span>
-          <span class="row-sub">最近 60 行守护进程与温控运行记录</span>
+          <span class="row-sub">最近 60 行守护进程运行记录</span>
         </div>
         <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
       </button>
@@ -613,22 +449,18 @@
         <b>羽量调校 · FeatherTune</b>
         <span class="badge on">v3.3.2</span>
       </div>
-      <p class="hint">面向 Snapdragon SM8850（一加 15 等）的 Google ADPF 范式主调度、多协议恒压控充与全协议充电曲线记录模块。零第三方 Rust 静态守护进程、持久化 fail-closed 还原日志、ColorOS 17 Living Flow 全新交互界面。</p>
+      <p class="hint">面向 Snapdragon SM8850（一加 15 等）的 Google ADPF 范式主调度与三层核心分配双引擎（调度版）。已移除全部充电控制与内核模块，可与 op13-cvchg 等独立充电模块共存。零第三方 Rust 静态守护进程、持久化 fail-closed 还原日志、ColorOS 17 Living Flow 全新交互界面。</p>
       <p class="hint">兼容 Android 15–17 · KernelSU / SukiSU / Magisk / APatch · 元模块环境<br>控制通道：内核直连 / <code>http://127.0.0.1:7891/</code></p>
     </section>
   </section>
 </div>
 
-<!-- ================= ColorOS 17 悬浮液态胶囊底栏（5 栏独立合成层） ================= -->
+<!-- ================= ColorOS 17 悬浮液态胶囊底栏（4 栏独立合成层） ================= -->
 <nav class="floating-dock" id="dock" aria-label="主导航">
   <span class="dock-pill" aria-hidden="true"></span>
   <button class="dock-btn on" data-tab="home" type="button">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10.5 12 4l8 6.5V19a1.5 1.5 0 0 1-1.5 1.5h-4.5v-5.5h-4v5.5H5.5A1.5 1.5 0 0 1 4 19Z"/></svg>
     <span>概览</span>
-  </button>
-  <button class="dock-btn" data-tab="charge" type="button">
-    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></svg>
-    <span>充电</span>
   </button>
   <button class="dock-btn" data-tab="scene" type="button">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17c3-6 5.3-9 8-9s5 3 8 9"/><path d="M4 20h16"/></svg>
@@ -709,41 +541,15 @@
   </div>
 </div>
 
-<!-- ================= 底部弹层 2：充电期安全还原二次确认 ================= -->
+<!-- ================= 底部弹层 2：还原全部参数二次确认 ================= -->
 <div class="sheet hidden" id="restoreSheet" role="dialog" aria-modal="true" aria-labelledby="restoreSheetTitle">
   <div class="sheet-card">
     <div class="sheet-handle"></div>
-    <div class="sheet-head"><b id="restoreSheetTitle">当前正在执行充电控制</b></div>
-    <p class="sheet-desc" id="restoreSheetMsg">检测到快充闭环或充电保护正处于激活态。推荐仅还原调度与频率参数（保持当前充电会话不断流），或执行安全软移交并停用模块。</p>
+    <div class="sheet-head"><b id="restoreSheetTitle">确认还原全部参数？</b></div>
+    <p class="sheet-desc" id="restoreSheetMsg">将立刻释放所有频率上限、ADPF 线程 uclamp、一次性内存属性与温控改动并暂停模块；后续可在顶部胶囊一键恢复启用。</p>
     <div class="sheet-actions">
-      <button class="cos-btn primary full" id="btnRestoreSched" type="button">仅还原调度，保留当前充电</button>
-      <button class="cos-btn danger full" id="btnRestoreAll" type="button">全部停用并软移交原厂充电</button>
+      <button class="cos-btn danger full" id="btnRestoreAll" type="button">确认还原并停用模块</button>
       <button class="cos-btn ghost full" id="btnRestoreCancel" type="button">取消</button>
-    </div>
-  </div>
-</div>
-
-<!-- ================= 底部弹层 3：历史充电会话选择器 ================= -->
-<div class="sheet hidden" id="sessionSheet" role="dialog" aria-modal="true" aria-labelledby="sessionSheetTitle">
-  <div class="sheet-card">
-    <div class="sheet-handle"></div>
-    <div class="sheet-head">
-      <b id="sessionSheetTitle">选择充电记录会话</b>
-      <button class="pill-mini" id="sessionSheetClose" type="button">关闭</button>
-    </div>
-    <div class="session-list" id="sessionList"></div>
-  </div>
-</div>
-
-<!-- ================= 底部弹层 4：删除历史记录确认 ================= -->
-<div class="sheet hidden" id="deleteSheet" role="dialog" aria-modal="true" aria-labelledby="deleteSheetTitle">
-  <div class="sheet-card">
-    <div class="sheet-handle"></div>
-    <div class="sheet-head"><b id="deleteSheetTitle">删除充电曲线记录</b></div>
-    <p class="sheet-desc" id="deleteSheetMsg">确认永久删除该条充电历史记录？此操作不可撤销。</p>
-    <div class="sheet-actions">
-      <button class="cos-btn danger full" id="btnDeleteConfirm" type="button">确认删除</button>
-      <button class="cos-btn ghost full" id="btnDeleteCancel" type="button">取消</button>
     </div>
   </div>
 </div>

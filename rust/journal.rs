@@ -64,23 +64,28 @@ fn parse(text: &str) -> Vec<JournalEntry> {
     v
 }
 
-/// 按逆序安全回放条目；对 oplus-votable 强控对，若 force_active=0 失败则跳过对应的 force_val=0 写入，
-/// 并返回「未能还原成功的条目列表」供调用方保留重试，绝不静默丢弃失败项。
+/// 写回节点；原权限只读时临时提权写入并恢复原权限
+fn write_node(path: &str, val: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if wrp(path, val) {
+        return true;
+    }
+    let Ok(md) = std::fs::metadata(path) else { return false };
+    let orig_mode = md.permissions().mode();
+    if (orig_mode & 0o200) != 0 {
+        return false;
+    }
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644));
+    let ok = wrp(path, val);
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(orig_mode & 0o7777));
+    ok
+}
+
+/// 按逆序回放条目，并返回「未能还原成功的条目列表」供调用方保留重试，绝不静默丢弃失败项。
 fn replay_entries(entries: &[JournalEntry], tag: &str) -> Vec<JournalEntry> {
-    let mut failed_vot_dirs: Vec<String> = Vec::new();
     let mut remain_rev: Vec<JournalEntry> = Vec::new();
     for e in entries.iter().rev() {
-        if let Some(dir) = e.path.strip_suffix("/force_val") {
-            if failed_vot_dirs.iter().any(|d| d == dir) {
-                logmsg(&format!("journal: 跳过写 {}<-{}（对应 force_active 还原失败）", e.path, e.orig));
-                remain_rev.push(e.clone());
-                continue;
-            }
-        }
-        if !crate::cvchg::write_node_chmod(&e.path, &e.orig, false) && exists(&e.path) {
-            if let Some(dir) = e.path.strip_suffix("/force_active") {
-                failed_vot_dirs.push(dir.to_string());
-            }
+        if !write_node(&e.path, &e.orig) && exists(&e.path) {
             logmsg(&format!("journal: {}失败 {} <- {}", tag, e.path, e.orig));
             remain_rev.push(e.clone());
         }
@@ -163,17 +168,6 @@ pub fn record_current(path: &str) -> bool {
         Some(v) => record(path, &v),
         None => false,
     }
-}
-
-/// 调用方已完成节点还原并校验通过后，仅从日志移除对应条目（避免二次重复写节点）
-pub fn drop_where<F: Fn(&str) -> bool>(pred: F) -> usize {
-    let before = st().journal.len();
-    st().journal.retain(|e| !pred(&e.path));
-    let removed = before - st().journal.len();
-    if removed > 0 {
-        persist();
-    }
-    removed
 }
 
 /// 按条件还原并移除成功条目；还原失败的条目保留在日志与磁盘中待下次重试

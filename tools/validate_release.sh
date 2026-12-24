@@ -11,7 +11,6 @@ FEATHER_TEST_BIN="$X86" bash tests/run_tests_wsl.sh
 FEATHER_TEST_BIN="$X86" python3 tests/test_policy_regressions.py
 FEATHER_BIN="$X86" python3 tests/test_adpf_regressions.py
 FEATHER_BIN="$X86" python3 tests/test_corealloc_regressions.py
-FEATHER_BIN="$X86" python3 tests/test_cvchg_regressions.py
 FEATHER_TEST_BIN="$X86" python3 tests/test_web_bridge.py
 python3 tests/test_packaging.py
 for script in module/*.sh module/bin/*.sh tools/sample.sh; do
@@ -30,10 +29,6 @@ FEATHER_TEST_BIN="$wrapper" bash tests/run_tests_wsl.sh
 FEATHER_TEST_BIN="$wrapper" python3 tests/test_policy_regressions.py
 FEATHER_BIN="$wrapper" python3 tests/test_adpf_regressions.py
 FEATHER_BIN="$wrapper" python3 tests/test_corealloc_regressions.py
-FEATHER_BIN="$wrapper" python3 tests/test_cvchg_regressions.py
 FEATHER_TEST_BIN="$wrapper" python3 tests/test_web_bridge.py
-if [ -f module/bin/cvchg.ko ]; then
-  python3 tools/verify_ko.py module/bin/cvchg.ko kmod/op15_6.12.symvers
-fi
 python3 -c 'from tools.build_info import verify; print(verify())'
 python3 build.py

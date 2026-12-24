@@ -176,16 +176,19 @@ check "上一次开机的日志被丢弃不回放" 'echo "$out" | grep -q "^rest
 "$BIN" run & DPID=$!
 wait_eval 8 '[ "$(get profile)" = daily ]'
 
-echo "== 12. 充电采样（旧版兼容限流 charge_ctrl 已移除）=="
+echo "== 12. 调度版：充电控制已移除，旧键/旧命令被拒绝且节点不被触碰 =="
 PS="$FAKE/sys/class/power_supply/battery"
 echo 50 > "$PS/capacity"; echo 500 > "$PS/temp"; echo Charging > "$PS/status"
 out=$("$BIN" set charge_ctrl 1)
 check "已移除的 charge_ctrl 键被拒绝为 unknown_key" 'echo "$out" | grep -q "^err=unknown_key"' "$out"
+out=$("$BIN" set cvchg_enable 1)
+check "已移除的 cvchg_enable 键被拒绝为 unknown_key" 'echo "$out" | grep -q "^err=unknown_key"' "$out"
 sleep 1.5
-check "无 charge_ctrl 时限流节点不被触碰" '[ "$(rd $PS/constant_charge_current_max)" = 6000000 ] && [ "$(rd $PS/input_suspend)" = 0 ]' "$(rd $PS/constant_charge_current_max)/$(rd $PS/input_suspend)"
+check "充电限流节点不被触碰" '[ "$(rd $PS/constant_charge_current_max)" = 6000000 ] && [ "$(rd $PS/input_suspend)" = 0 ]' "$(rd $PS/constant_charge_current_max)/$(rd $PS/input_suspend)"
 echo Discharging > "$PS/status"
-P=$("$BIN" power)
-check "双电芯功率 37.5W" 'echo "$P" | grep -q "cells=2" && echo "$P" | grep -q "37.5W"' "$(echo "$P" | head -2)"
+out=$("$BIN" charge); check "charge 命令已移除（unknown_cmd）" 'echo "$out" | grep -q "^err=unknown_cmd"' "$out"
+out=$("$BIN" chglog list); check "chglog 命令已移除（unknown_cmd）" 'echo "$out" | grep -q "^err=unknown_cmd"' "$out"
+out=$("$BIN" power); check "power 命令已移除（unknown_cmd）" 'echo "$out" | grep -q "^err=unknown_cmd"' "$out"
 
 echo "== 13. HTTP =="
 TOK=$(cat "$DATA/webui.token")

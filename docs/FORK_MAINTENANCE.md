@@ -6,6 +6,13 @@
 - 适配基线 tag：`local-v3.3.2-compat`（对应上游 `v3.3.2` + 本地补丁）
 - 上游远端：`upstream = https://github.com/mingzun09/FeatherTune.git`
 
+## 分支策略（`main` / `sched-only`）
+
+- **`main`**：上游 v3.3.2 + 本地 `AaTempSpoof v16` 兼容补丁 + 内置多协议恒压控充（`cvchg.rs`/`chglog.rs`/`charge.rs`/`kmod/cvchg.c`），适用于单刷 FeatherTune 控充的组合；保持原样，不删除任何充电代码。
+- **`sched-only`（调度版）**：自 `main`（`959cc72`）分出，**删除全部充电控制**（`cvchg.rs`、`chglog.rs`、`charge.rs`、`kmod/`、`module/bin/cvchg.ko`、`cvchg_*`/`charge_*`/`battery_cells` 配置键与 CLI/HTTP 路由、WebUI「充电」页与充电曲线/会话弹层），仅保留 ADPF 主调度、核心分配、场景策略、`tune`/诊断、`props`/`journal` 与只读 `power.rs`（`battery/{capacity,temp,status}`）。与 `AaTempSpoof v16`（温度伪装）+ `aapplle/op13-cvchg v2.4.0`（独立充电模块，自带 `cvchg.ko`）组合安装，互不写充电节点、互不加载内核钩子。
+- 版本号与 `update.json`/更新源保持 `v3.3.2` / `30302` 并仍指向 `main`，普通用户在线更新不会误收到调度版；两个分支均不推送对方提交。
+- 维护约定：`main` 上的上游同步与兼容补丁流程照旧；若要把上游修复合入 `sched-only`，用 `git rebase --onto sched-only` 或 cherry-pick 后删除新增的充电引用（`grep -rn -i "cvchg\|charge\|chglog\|votable\|UFCS\|PPS_CURR\|COOL_DOWN\|FV_MAX\|CHG_DISABLE\|ucomm\|oplus_chg\|充电\|kmod" rust module tools tests` 应只剩说明性文案/测试断言）；`build.py` 的 `check_version_sync` 仍要求 6 处版本一致，故修改版本需同步 `Cargo.toml`、`module/module.prop`、`update.json`、`rust/state.rs`、`module/customize.sh`、`module/webroot/index.html`。
+
 ## 本地补丁清单（上游更新后需保留/重新适配）
 
 ### 1. 外部强控复位容错（`rust/cvchg.rs`）

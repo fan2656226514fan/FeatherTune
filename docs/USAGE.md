@@ -21,9 +21,8 @@
 | `screen_off_saver` | 1 | 熄屏 3 秒后进入 sleep 档 |
 | `kill_boost` | 0 | 关闭厂商触控加速（不推荐） |
 | `game_mode` | official | `adpf` / `light` / `aggressive` 为可选接管或 A/B 实验项 |
-| `cvchg_enable` | 0 | 多协议（UFCS/PPS）恒压加速与速度型 PI 温控闭环（开启后按需加载 `cvchg.ko`） |
 
-> 充电采样（`charge.rs`）为只读；旧版兼容限流（`charge_ctrl`、`charge_knee_soc`、`charge_temp_wall`、`charge_resume_temp`、`charge_curve`）、壳温注入（`cvchg_shell_inject`/`cvchg_shell_val`）与旁路强制 Buck（`cvchg_bypass_buck`）已移除：`config.ini` 中残留的旧键会被静默忽略，`set` 这些键返回 `err=unknown_key`。
+> 调度版（`sched-only`）已移除全部充电控制、充电遥测/曲线记录与内核模块：不再存在 `cvchg_enable` 等充电配置键，也不再提供 `charge` / `chglog` / `power` 命令与 WebUI「充电」页。`config.ini` 中残留的旧键（`cvchg_*`、`charge_*`、`battery_cells`）会被静默忽略，`set` 这些键返回 `err=unknown_key`。仅 `rust/power.rs` 只读 `battery/{capacity,temp,status}` 用于热裕量外环与状态展示；充电请安装独立模块 `aapplle/op13-cvchg`。
 
 应用级策略写在 `apps.conf`（WebUI「应用」页维护）：命中包名的应用脱离场景判定。
 
@@ -33,14 +32,14 @@
 ctl=/data/adb/modules/feather_tune/bin/ctl.sh
 su -c "sh $ctl status"          # 实时状态
 su -c "sh $ctl adpf"            # ADPF 闭环遥测与热裕量
-su -c "sh $ctl doctor"          # 全量诊断（拓扑、节点、前台识别、还原日志、hmbird、cvchg 自检）
+su -c "sh $ctl corealloc"       # 核心分配遥测与规则
+su -c "sh $ctl doctor"          # 全量诊断（拓扑、节点、前台识别、还原日志、hmbird、限频归因）
 su -c "sh $ctl rules"           # 查看线程归位规则
 su -c "sh $ctl apprule <pkg>"   # 查看单应用白名单规则
-su -c "sh $ctl chglog list"     # 查看历史充电曲线会话
 su -c "sh $ctl mode auto"
 su -c "sh $ctl set intensity 60"
-su -c "sh $ctl restore-sched"   # 仅还原调度并暂停，保留当前充电会话
-su -c "sh $ctl restore"         # 软移交原厂充电、还原全部参数并停用
+su -c "sh $ctl restore-sched"   # 仅还原调度并暂停
+su -c "sh $ctl restore"         # 还原全部调度参数并停用
 su -c "sh $ctl journal"         # 查看当前还原日志
 su -c "sh $ctl restart"         # 重启守护并自动恢复 enable=1
 ~~~

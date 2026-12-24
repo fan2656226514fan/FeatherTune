@@ -2,7 +2,20 @@
 
 版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，ADPF 主调度设计见 [ADPF_v3.md](docs/ADPF_v3.md)，v2 重构依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)。
 
+## sched-only 调度版分支（2026-12-24）
+
+基于 `main`（v3.3.2 + 本地兼容补丁 `959cc72`）新建 `sched-only` 分支：**彻底移除全部充电控制，仅保留调度能力**，供与 `AaTempSpoof v16`（温度伪装）+ 独立充电模块 `aapplle/op13-cvchg v2.4.0` 组合使用。版本号保持 `v3.3.2` / `30302` 不变。
+
+- **删除充电内核模块与构建链**：移除 `kmod/cvchg.c`、`kmod/op15_6.12.symvers`、`module/bin/cvchg.ko`、`tools/build_ko.sh`、`tools/verify_ko.py`、`docs/CVCHG_OP15.md`；`build.py` 源码包不再收录 `kmod/` 与 `.ko` 校验；`tools/build_info.py` 去掉 kmod 摘要字段；`tools/validate_release.sh` 去掉 cvchg 回归；`module/uninstall.sh` 去掉 `rmmod cvchg`。
+- **删除 Rust 充电模块**：移除 `rust/cvchg.rs`、`rust/chglog.rs`、`rust/charge.rs`（约 5,700 行），新增只读 `rust/power.rs`（仅 `battery/{capacity,temp,status}`，供 ADPF 热裕量与场景判定）；`main.rs`/`state.rs`/`cfg.rs`/`cmd.rs`/`net.rs`/`policy.rs`/`adpf.rs`/`journal.rs` 同步清理状态字段、配置键、CLI/HTTP 路由与调用，删去仅被充电代码使用的死代码；`restore_all` 不再调用 `cvchg_restore_all` 与 `CHG_DISABLE` 特判。
+- **CLI/HTTP 接口变更**：移除 `charge` / `chglog` / `power` 命令与 `/charge`、`/chglog*`、`/power` 路由（带令牌返回 404），`status` 去掉 `chg_*`/`plugged`/`charging`/`cells`/`chglog_*`/`cvchg_*` 键；`config.ini` 旧键（`cvchg_*`/`charge_*`/`battery_cells`）静默忽略，`set` 返回 `err=unknown_key`。
+- **WebUI 去充电**：删除「充电」tab（充电 Hero、120Hz 曲线画布、恒压闭环开关、历史会话/删除弹层、充电云胶囊、充电读数卡）与「充电期安全还原」分流，导航缩为「概览 / 调度 / 应用 / 设置」4 栏；概览电量/温度卡片改为纯只读；`app.js` 删除全部 `chg*`/`cvchg*`/`cvt*` 逻辑与 `MOCK_STATE` 充电键。
+- **模块元信息与脚本**：`module/module.prop` 名称改为「羽量调校 · FeatherTune（调度版）」并重写 description，`id`/版本/`updateJson` 保持不变；`module/etc/config.ini` 删除充电采样与 `cvchg_*` 配置段；`module/customize.sh` 去掉 `cvchg.ko` 权限处理与 cvchg 配置补全，安装提示注明调度版；`module/etc/build-info.json` 重新生成（无 kmod 字段）。
+- **保留**：ADPF 主调度、核心分配双引擎、场景策略、`tune`/诊断（`doctor` 仍在 `battery=...` 行输出只读电量/温度/状态）、`props`/`journal`、`hmbird`/`topo`/`fg`/`event`/`uevent`（电源事件唤醒）/`icon`。
+- **回归**：删除 `tests/test_cvchg_regressions.py`；调整 `tests/run_tests_wsl.sh` 第 12 节为断言旧键被拒绝、`charge`/`chglog`/`power` 返回 `unknown_cmd`、充电限流节点不被触碰；调整 `tests/test_web_bridge.py`（移除 `/charge`、`/chglog*` 鉴权/遍历用例，改为 404 断言；WebUI 回归改为 4 栏导航与减重后的概览/还原弹层）。`cargo test --locked` 8/8 通过（原 24 项中 16 项为已删除的 cvchg 单测），`python3 -m unittest discover -s tests` 64/64 通过（不含依赖 WSL `zip` 的图标抠取断言）；AArch64 静态 ELF 重新构建并打包 `dist/FeatherTune_v3.3.2.zip`（无 `bin/cvchg.ko`）。
+
 ## 真机实测通过 · 2026-12-24
+
 
 - **测试环境**：一加 15 PLK110（ColorOS 17 / GKI 6.12.69）、KernelSU、AaTempSpoof v16.0（`cb.txt=2 / dl=80 / sj=180`，温度伪装 36.0℃、热控配置覆盖开启）、FeatherTune 本地补丁最终版 `module/bin/feather` sha256 `0e6f7bbc4e70949fad7c2c7fa34eebb63b3ce84e9b92df58dc154ae3020503ba`（2,115,680 B）。
 - **测试过程**：超低电量 8% → 56%（第三轮，00:09–00:21）与 56% → 99%（第四轮，00:32–00:47），原装 120W 充电器，触发多次 AaTempSpoof 自动伪插拔。

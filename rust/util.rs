@@ -445,14 +445,6 @@ pub fn ts_string() -> String {
     format!("{:02}-{:02} {:02}:{:02}:{:02}", m, d, sec / 3600, (sec / 60) % 60, sec % 60)
 }
 
-pub fn file_ts_string() -> String {
-    let t = now_s() + st().tz_off;
-    let days = t.div_euclid(86400);
-    let sec = t.rem_euclid(86400);
-    let (y, m, d) = civil(days);
-    format!("{:04}{:02}{:02}_{:02}{:02}{:02}", y, m, d, sec / 3600, (sec / 60) % 60, sec % 60)
-}
-
 // ------------------------------------------------------------------- 日志 ----
 const LOG_MAX: u64 = 512 * 1024;
 
@@ -580,17 +572,6 @@ pub fn now_boottime_ms() -> u64 {
     1
 }
 
-/// 申请/释放 Android 内核短期 wakelock（仅在真实 /sys 且需要跨越 2s 关键脉冲时调用）
-pub fn acquire_wakelock(name: &str) -> bool {
-    let p = format!("{}/power/wake_lock", st().p.sys);
-    exists(&p) && wrp(&p, name)
-}
-
-pub fn release_wakelock(name: &str) -> bool {
-    let p = format!("{}/power/wake_unlock", st().p.sys);
-    exists(&p) && wrp(&p, name)
-}
-
 pub fn parse_hex(s: &str) -> u64 {
     let t = s.trim();
     let t = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
@@ -653,11 +634,6 @@ pub fn pkg_ok(pkg: &str) -> bool {
 /// 运行命令（参数数组，不经 shell），返回 (stdout, 退出码)。超时整组 SIGKILL。
 pub fn run_argv(argv: &[&str], timeout_ms: u64, max_out: usize) -> Option<(String, i32)> {
     run_argv_impl(argv, timeout_ms, max_out, false).map(|(b, c)| (String::from_utf8_lossy(&b).to_string(), c))
-}
-
-/// 运行命令并将 stderr 合并到 stdout（用于捕获 insmod/rmmod 等系统工具真实报错）。
-pub fn run_argv_merged(argv: &[&str], timeout_ms: u64, max_out: usize) -> Option<(String, i32)> {
-    run_argv_impl(argv, timeout_ms, max_out, true).map(|(b, c)| (String::from_utf8_lossy(&b).to_string(), c))
 }
 
 /// 同上，输出保持原始字节（用于图片等二进制数据）

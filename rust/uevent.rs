@@ -1,9 +1,9 @@
 // ============================================================================
-//  uevent.rs —— Linux 内核 NETLINK_KOBJECT_UEVENT 充电插拔事件监听
+//  uevent.rs —— Linux 内核 NETLINK_KOBJECT_UEVENT 电源事件监听
 //
 //  非阻塞 AF_NETLINK / NETLINK_KOBJECT_UEVENT (group=1) 直接接入守护进程
 //  单线程 poll() 循环：仅验证 nl_pid == 0（内核多播），收到 SUBSYSTEM=power_supply
-//  事件后立即唤醒电源状态刷新、控充与充电曲线采样，毫秒级响应插拔且空闲 0 唤醒。
+//  事件后立即唤醒电源状态刷新，毫秒级响应供电变化且空闲 0 唤醒。
 // ============================================================================
 use crate::state::st;
 use crate::util::*;

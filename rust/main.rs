@@ -6,7 +6,7 @@
 //
 //  结构：
 //    * 主控制线程（featherd-daemon）：poll 等待 wake_pipe / inotify / uevent / evdev，
-//      零阻塞执行 ADPF 闭环、场景频控与多协议恒压控充；
+//      零阻塞执行 ADPF 闭环与场景频控；
 //    * 服务线程（feather-srv）：独立承载 UNIX socket / 127.0.0.1 HTTP、Slowloris 超时、
 //      静态资源、异步抠图与耗时子命令（pm list），与主线程通过有界通道通信。
 // ============================================================================
@@ -14,11 +14,8 @@
 
 mod adpf;
 mod cfg;
-mod charge;
-mod chglog;
 mod cmd;
 mod corealloc;
-mod cvchg;
 mod events;
 mod fg;
 mod freq;
@@ -28,6 +25,7 @@ mod input;
 mod journal;
 mod net;
 mod policy;
+mod power;
 mod props;
 mod state;
 mod topo;
@@ -91,12 +89,12 @@ fn stop_marked() -> bool {
 }
 
 fn refresh_battery() {
-    let b = charge::battery_cap();
+    let b = power::battery_cap();
     if b > 0 {
         st().rt.last_batt = b;
     }
-    st().rt.last_temp = charge::battery_temp();
-    st().rt.last_status = charge::battery_status();
+    st().rt.last_temp = power::battery_temp();
+    st().rt.last_status = power::battery_status();
 }
 
 fn reload_cfg() -> bool {
@@ -197,8 +195,6 @@ fn run_daemon() -> i32 {
     props::sync(false);
     adpf::tick(start_now);
     corealloc::tick(start_now);
-    cvchg::cvchg_tick(start_now);
-    let mut last_plugged = charge::read_power_state().plugged;
     cmd::state_write(true);
 
     let mut tick: u64 = 0;
@@ -210,7 +206,7 @@ fn run_daemon() -> i32 {
         let timer_due = policy::timers(now);
         // ---- 计算本轮最多睡多久 ----
         let mut wake = next_tick;
-        for d in [hyst_due, fg_due, timer_due, adpf::next_wake(now), corealloc::next_wake(now), cvchg::next_wake(now), input::next_unmute(now), st().rt.screen_recheck.iter().min().copied()].into_iter().flatten() {
+        for d in [hyst_due, fg_due, timer_due, adpf::next_wake(now), corealloc::next_wake(now), input::next_unmute(now), st().rt.screen_recheck.iter().min().copied()].into_iter().flatten() {
             wake = wake.min(d);
         }
         let dur = wake.saturating_duration_since(now);
@@ -277,7 +273,6 @@ fn run_daemon() -> i32 {
                             break;
                         }
                         if fl.cfg && reload_cfg() {
-                            cvchg::on_config_changed();
                             props::sync(false);
                             hyst_due = policy::evaluate(now, false);
                         }
@@ -333,27 +328,17 @@ fn run_daemon() -> i32 {
             eval = true;
         }
         if power_evt {
-            let ps = charge::read_power_state();
-            let plug_changed = ps.plugged != last_plugged;
-            last_plugged = ps.plugged;
-            if !ps.status.is_empty() {
-                st().rt.last_status = ps.status.clone();
+            let status = power::battery_status();
+            if !status.is_empty() {
+                st().rt.last_status = status;
             }
-            // 仅在插拔边沿或 cvchg 定时器到期时驱动 cvchg_tick，杜绝 power_supply uevent 洪泛加速 PID / 防抖拍数！
-            if plug_changed || cvchg::next_wake(now).map(|t| now >= t).unwrap_or(true) {
-                cvchg::cvchg_tick(now);
-            }
-            chglog::tick_with_ps(&ps);
-            cmd::state_write_with_ps(false, Some(&ps));
+            cmd::state_write(false);
         }
         if adpf::next_wake(now).map(|t| now >= t).unwrap_or(false) {
             adpf::tick(now);
         }
         if corealloc::next_wake(now).map(|t| now >= t).unwrap_or(false) {
             corealloc::tick(now);
-        }
-        if cvchg::next_wake(now).map(|t| now >= t).unwrap_or(false) {
-            cvchg::cvchg_tick(now);
         }
         if now >= next_tick {
             tick += 1;
@@ -364,14 +349,13 @@ fn run_daemon() -> i32 {
                 break;
             }
             if reload_cfg() {
-                cvchg::on_config_changed();
                 props::sync(false);
             }
             if tick % 10 == 1 {
                 refresh_battery();
             }
             eval = true;
-            last_plugged = housekeeping(tick, now);
+            housekeeping(tick, now);
         }
         if eval {
             hyst_due = policy::evaluate(now, false);
@@ -386,8 +370,6 @@ fn run_daemon() -> i32 {
         close(wake_wr);
     }
     policy::restore_all();
-    cvchg::cvchg_shutdown();
-    chglog::shutdown();
     uevent::shutdown();
     cmd::write_stopped_state("stopped");
     let _ = fs::remove_file(&st().p.sock);
@@ -399,26 +381,16 @@ fn run_daemon() -> i32 {
     0
 }
 
-fn housekeeping(tick: u64, now: Instant) -> bool {
+fn housekeeping(tick: u64, now: Instant) {
     if adpf::next_wake(now).map(|t| now >= t).unwrap_or(true) {
         adpf::tick(now);
     }
     if corealloc::next_wake(now).map(|t| now >= t).unwrap_or(true) {
         corealloc::tick(now);
     }
-    if cvchg::next_wake(now).map(|t| now >= t).unwrap_or(true) {
-        cvchg::cvchg_tick(now);
-    }
-    let ps = charge::read_power_state();
-    if !ps.status.is_empty() {
-        st().rt.last_status = ps.status.clone();
-    }
-    let charging_now = ps.charging;
-    chglog::tick_with_ps(&ps);
-    if charging_now && !ps.net_dischg && tick % 5 == 0 {
-        charge::power_sample(true, st().rt.screen);
-    } else if !charging_now && st().chg.peak_w10 != 0 {
-        charge::power_sample(false, st().rt.screen);
+    let status = power::battery_status();
+    if !status.is_empty() {
+        st().rt.last_status = status;
     }
     if tick % 10 == 0 && st().req_max.iter().any(|&v| v > 0) {
         freq::drift_check();
@@ -427,7 +399,6 @@ fn housekeeping(tick: u64, now: Instant) -> bool {
         mkdir_p(&st().p.data.clone());
         input::rescan_if_needed();
     }
-    ps.plugged
 }
 
 // -------------------------------------------------------------------- CLI ----
@@ -672,7 +643,7 @@ fn do_pid_is(args: &[String]) -> i32 {
 fn cli_main() -> i32 {
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() < 2 {
-        println!("usage: feather <run|start|stop|restart|status|doctor|adpf|corealloc|mode|set|apply|restore|restore-sched|journal-restore|reset|pkg|apps|app|log|charge|chglog|power|boost|masks|journal|version>");
+        println!("usage: feather <run|start|stop|restart|status|doctor|adpf|corealloc|mode|set|apply|restore|restore-sched|journal-restore|reset|pkg|apps|app|log|boost|masks|journal|version>");
         return 2;
     }
     match argv[1].as_str() {

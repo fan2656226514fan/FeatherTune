@@ -219,7 +219,7 @@ pub fn update_caps(now: Instant) {
 }
 
 /// 仅还原调度相关改动（CPU 上限/地板、ADPF 线程 uclamp、cgroup、boost、hmbird、I/O），
-/// 不中断当前正在进行的充电闭环或过压/高温充电保护；并保持调度暂停直至用户恢复启用或切换场景。
+/// 并保持调度暂停直至用户恢复启用或切换场景。
 pub fn restore_sched_only() {
     crate::adpf::restore_all();
     crate::corealloc::restore_all();
@@ -237,7 +237,7 @@ pub fn restore_sched_only() {
     st().rt.touch_down = false;
     st().rt.burst_until = None;
     st().rt.cap_pct = (100, 100);
-    logmsg("restore-sched: 已还原全部调度与频率修改并暂停调度（保留当前充电会话）");
+    logmsg("restore-sched: 已还原全部调度与频率修改并暂停调度");
 }
 
 /// 完整还原（停用、退出、restore 命令）
@@ -252,12 +252,7 @@ pub fn restore_all() {
     freq::release_all();
     tune::io_tune(false);
     tune::oplus_synergy_restore_all();
-    crate::cvchg::cvchg_restore_all();
-    let left = if crate::cvchg::is_failsafe_guard_active() {
-        crate::journal::restore_where(|p| !p.contains("/CHG_DISABLE/"))
-    } else {
-        crate::journal::restore_all()
-    };
+    let left = crate::journal::restore_all();
     if left > 0 {
         logv(&format!("restore: 额外还原 {} 项", left));
     }

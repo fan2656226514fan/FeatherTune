@@ -28,15 +28,16 @@ bash tools/validate_release.sh       # 全量：check、x86 回归、ARM64 构�
 cargo clippy --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked --release
-FEATHER_TEST_BIN=target/release/feather bash tests/run_tests_wsl.sh        # 端到端 61 项
+FEATHER_TEST_BIN=target/release/feather bash tests/run_tests_wsl.sh        # 端到端 62 项
 FEATHER_TEST_BIN=target/release/feather python3 tests/test_policy_regressions.py
 FEATHER_BIN=target/release/feather python3 tests/test_adpf_regressions.py
-FEATHER_BIN=target/release/feather python3 tests/test_cvchg_regressions.py
+FEATHER_BIN=target/release/feather python3 tests/test_corealloc_regressions.py
 FEATHER_TEST_BIN=target/release/feather python3 tests/test_web_bridge.py
 python3 tests/test_packaging.py
-python3 tools/verify_ko.py module/bin/cvchg.ko kmod/op15_6.12.symvers
 node --check module/webroot/app.js
 ~~~
+
+> 调度版（`sched-only`）已移除 `cvchg.rs`/`chglog.rs`/`charge.rs`、`kmod/cvchg.c`、`module/bin/cvchg.ko` 与 `tests/test_cvchg_regressions.py`，因此不再有 `.ko` 构建/校验步骤与控充回归；`tests/run_tests_wsl.sh` 第 14 节图标抠取需要系统安装 `zip`（同时具备 `unzip`）。
 
 端到端测试在 Linux 临时目录构造假 sysfs/procfs/cgroup 树（含 `oom_score_adj`、输入设备 FIFO），覆盖 inotify、触控事件、温控读回语义、漂移、崩溃回放等路径。临时目录必须在 Linux 文件系统上（Windows 挂载目录不支持 AF_UNIX / FIFO）。
 

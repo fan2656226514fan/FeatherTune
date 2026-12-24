@@ -9,7 +9,7 @@ if ! command -v abort >/dev/null 2>&1; then
   return 1 2>/dev/null || exit 1
 fi
 [ -n "${MODPATH:-}" ] || abort "MODPATH 为空，安装环境异常"
-ui_print "- 羽量调校 FeatherTune v3.3.2"
+ui_print "- 羽量调校 FeatherTune v3.3.2（调度版 · 已移除全部充电控制）"
 ABI=$(getprop ro.product.cpu.abi 2>/dev/null)
 SDK=$(getprop ro.build.version.sdk 2>/dev/null)
 [ "$ABI" = "arm64-v8a" ] || abort "仅支持 arm64-v8a；当前 ABI: ${ABI:-unknown}"
@@ -27,11 +27,10 @@ elif [ -n "${MAGISK_VER_CODE:-}" ]; then
   ROOT_ENV="Magisk ${MAGISK_VER:-unknown}"
 fi
 ui_print "- 安装环境: $ROOT_ENV / ABI=$ABI / SDK=$SDK"
-ui_print "- 无需 system 挂载；可与元模块共存"
+ui_print "- 无需 system 挂载；可与元模块/独立充电模块共存（本版不加载任何内核模块）"
 
 [ -f "$MODPATH/bin/feather" ] || abort "安装包缺少守护进程 bin/feather"
 chmod 0755 "$MODPATH/bin/feather" "$MODPATH"/*.sh "$MODPATH"/bin/*.sh 2>/dev/null || abort "无法设置可执行权限"
-[ -f "$MODPATH/bin/cvchg.ko" ] && chmod 0644 "$MODPATH/bin/cvchg.ko" 2>/dev/null
 V=$(FEATHER_DATA="$MODPATH/.version-check" FEATHER_MODDIR="$MODPATH" "$MODPATH/bin/feather" version 2>/dev/null)
 RC=$?
 rm -rf "$MODPATH/.version-check" 2>/dev/null
@@ -58,7 +57,7 @@ has_key() {
 CONF="$DATA/config.ini"
 if [ -f "$CONF" ] && ! has_key touch_aware; then
   cp "$CONF" "$DATA/config.ini.v1.bak" 2>/dev/null
-  # 1) 充电温度伪装已移除（绕过充电温度保护，存在安全风险）
+  # 1) 电源温度伪装已移除（绕过温度保护，存在安全风险）
   sed -i 's/^accel_\([a-z_]*\)=/# v2.0 已移除: accel_\1=/' "$CONF"
   # 2) 游戏 cpuset 收窄在风驰（sched_ext）下无效，GPU 项为空操作
   sed -i 's/^game_bg_cpus=/# v2.0 已移除: game_bg_cpus=/; s/^gpu_tune=/# v2.0 已移除: gpu_tune=/' "$CONF"
@@ -72,31 +71,8 @@ if [ -f "$CONF" ] && ! has_key touch_aware; then
     has_key touch_hold_ms || echo "touch_hold_ms=1500"
   } >> "$CONF"
   ui_print "- 已迁移 v1.x 配置（备份: config.ini.v1.bak）"
-  ui_print "  · 移除充电温度伪装与游戏 cpuset 收窄"
+  ui_print "  · 移除电源温度伪装与游戏 cpuset 收窄"
   ui_print "  · 恢复厂商触控加速，新增触控感知上限"
-fi
-# v2.0/v2.1 → v3.2 无损补全多协议恒压闭环缺失配置键（逐键校验，保留用户已有值）
-if [ -f "$CONF" ]; then
-  cv_missing=""
-  for kv in \
-    cvchg_enable=0 cvchg_thermal_target=450 cvchg_max_temp=500 cvchg_resume_temp=480 \
-    cvchg_setpoint=0 cvchg_pps_setpoint=0 cvchg_cap_max=0 cvchg_pps_cap_max=5000 \
-    cvchg_derate_floor=910 cvchg_kmod_enable=1 cvchg_ladder_hook=1 cvchg_full_hook=0 \
-    cvchg_warm_hook=1 cvchg_pdo_hook=1 cvchg_timer_reset=1 cvchg_peak_boost=0 cvchg_ufcs_enable=1 \
-    cvchg_vooc_enable=1 cvchg_pps_enable=1
-  do
-    k=${kv%%=*}
-    has_key "$k" || cv_missing="${cv_missing}${kv}
-"
-  done
-  if [ -n "$cv_missing" ]; then
-    {
-      echo ""
-      echo "# --- 多协议恒压充电加速与速度型 PI 温控闭环（自动补全缺失项）---"
-      printf '%s' "$cv_missing"
-    } >> "$CONF"
-    ui_print "- 已无损补全多协议恒压控充配置项"
-  fi
 fi
 # v2.x → v3.0 无损补全 ADPF 主调度配置段（保留用户已有键值，升级前备份）
 if [ -f "$CONF" ] && ! has_key adpf_enable; then

@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use crate::state::st;
 use crate::util::*;
-use crate::{charge, fg};
+use crate::{fg, power};
 
 pub const UCLAMP_MIN_DEFAULT: u32 = 0;
 pub const UCLAMP_MAX_DEFAULT: u32 = 1024;
@@ -989,7 +989,7 @@ fn update_thermal_headroom(now: u64, gap_ms: u64) -> i32 {
         hr = hr.min(c);
     }
     if max_skin == 0 && max_cpu == 0 {
-        let bt = charge::battery_temp();
+        let bt = power::battery_temp();
         if bt > 0 {
             let b = if bt <= 37 {
                 100

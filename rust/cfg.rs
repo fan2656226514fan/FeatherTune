@@ -37,26 +37,6 @@ const KEYS: &[(&str, Kind)] = &[
     ("io_tune", Kind::Bool),
     ("log_level", Kind::Int(0, 2)),
     ("daemon_pin", Kind::Bool),
-    ("battery_cells", Kind::Int(0, 4)),
-    ("cvchg_enable", Kind::Bool),
-    ("cvchg_thermal_target", Kind::Int(350, 490)),
-    ("cvchg_max_temp", Kind::Int(400, 500)),
-    ("cvchg_resume_temp", Kind::Int(350, 490)),
-    ("cvchg_setpoint", Kind::Int(0, 4580)),
-    ("cvchg_pps_setpoint", Kind::Int(0, 4580)),
-    ("cvchg_cap_max", Kind::Int(0, 13700)),
-    ("cvchg_pps_cap_max", Kind::Int(500, 5000)),
-    ("cvchg_derate_floor", Kind::Int(300, 2000)),
-    ("cvchg_kmod_enable", Kind::Bool),
-    ("cvchg_ladder_hook", Kind::Bool),
-    ("cvchg_full_hook", Kind::Bool),
-    ("cvchg_warm_hook", Kind::Bool),
-    ("cvchg_pdo_hook", Kind::Bool),
-    ("cvchg_timer_reset", Kind::Bool),
-    ("cvchg_peak_boost", Kind::Bool),
-    ("cvchg_ufcs_enable", Kind::Bool),
-    ("cvchg_vooc_enable", Kind::Bool),
-    ("cvchg_pps_enable", Kind::Bool),
     ("adpf_enable", Kind::Bool),
     ("adpf_target_fps", Kind::Int(0, 240)),
     ("adpf_uclamp_min_max", Kind::Int(128, 1024)),
@@ -94,12 +74,6 @@ pub fn validate(key: &str, val: &str) -> Result<(), &'static str> {
         Kind::Int(lo, hi) => {
             if key == "adpf_target_fps" {
                 int_ok(val, 0, 0) || int_ok(val, 30, 240)
-            } else if key == "cvchg_setpoint" {
-                int_ok(val, 0, 0) || int_ok(val, 4300, 4580)
-            } else if key == "cvchg_pps_setpoint" {
-                int_ok(val, 0, 0) || int_ok(val, 4200, 4580)
-            } else if key == "cvchg_cap_max" {
-                int_ok(val, 0, 0) || int_ok(val, 500, 13700)
             } else {
                 int_ok(val, *lo, *hi)
             }
@@ -124,35 +98,6 @@ fn clamp_cfg(c: &mut Cfg) {
     c.game_min_pct = c.game_min_pct.clamp(0, 90);
     c.log_level = c.log_level.clamp(0, 2);
     c.hmbird_frame = c.hmbird_frame.clamp(-1, 240);
-    c.battery_cells = c.battery_cells.clamp(0, 4);
-    c.cvchg_enable = if c.cvchg_enable != 0 { 1 } else { 0 };
-    c.cvchg_thermal_target = c.cvchg_thermal_target.clamp(350, 490);
-    c.cvchg_max_temp = c.cvchg_max_temp.clamp(400, 500);
-    c.cvchg_resume_temp = c.cvchg_resume_temp.clamp(350, (c.cvchg_max_temp - 10).max(350));
-    if c.cvchg_setpoint != 0 {
-        c.cvchg_setpoint = c.cvchg_setpoint.clamp(4300, 4580);
-    }
-    if c.cvchg_pps_setpoint != 0 {
-        c.cvchg_pps_setpoint = c.cvchg_pps_setpoint.clamp(4200, 4580);
-    }
-    if c.cvchg_cap_max != 0 {
-        c.cvchg_cap_max = c.cvchg_cap_max.clamp(500, 13700);
-    }
-    c.cvchg_pps_cap_max = c.cvchg_pps_cap_max.clamp(500, 5000);
-    c.cvchg_derate_floor = c.cvchg_derate_floor.clamp(300, 2000);
-    c.cvchg_kmod_enable = if c.cvchg_kmod_enable != 0 { 1 } else { 0 };
-    c.cvchg_ladder_hook = if c.cvchg_ladder_hook != 0 { 1 } else { 0 };
-    c.cvchg_full_hook = if c.cvchg_full_hook != 0 { 1 } else { 0 };
-    c.cvchg_warm_hook = if c.cvchg_warm_hook != 0 { 1 } else { 0 };
-    c.cvchg_pdo_hook = if c.cvchg_pdo_hook != 0 { 1 } else { 0 };
-    c.cvchg_timer_reset = if c.cvchg_timer_reset != 0 { 1 } else { 0 };
-    c.cvchg_peak_boost = if c.cvchg_peak_boost != 0 { 1 } else { 0 };
-    c.cvchg_ufcs_enable = if c.cvchg_ufcs_enable != 0 { 1 } else { 0 };
-    c.cvchg_vooc_enable = if c.cvchg_vooc_enable != 0 { 1 } else { 0 };
-    c.cvchg_pps_enable = if c.cvchg_pps_enable != 0 { 1 } else { 0 };
-    if c.cvchg_ufcs_enable == 0 && c.cvchg_vooc_enable == 0 && c.cvchg_pps_enable == 0 {
-        c.cvchg_pps_enable = 1;
-    }
     c.adpf_enable = if c.adpf_enable != 0 { 1 } else { 0 };
     c.adpf_target_fps = if c.adpf_target_fps <= 0 { 0 } else { c.adpf_target_fps.clamp(30, 240) };
     c.adpf_uclamp_min_max = c.adpf_uclamp_min_max.clamp(128, 1024);
@@ -221,26 +166,6 @@ pub fn cfg_load() -> bool {
                 "io_tune" => c.io_tune = b(0),
                 "log_level" => c.log_level = b(1),
                 "daemon_pin" => c.daemon_pin = b(1),
-                "battery_cells" => c.battery_cells = b(0),
-                "cvchg_enable" => c.cvchg_enable = b(0),
-                "cvchg_thermal_target" => c.cvchg_thermal_target = b(450),
-                "cvchg_max_temp" => c.cvchg_max_temp = b(500),
-                "cvchg_resume_temp" => c.cvchg_resume_temp = b(480),
-                "cvchg_setpoint" => c.cvchg_setpoint = b(0),
-                "cvchg_pps_setpoint" => c.cvchg_pps_setpoint = b(0),
-                "cvchg_cap_max" => c.cvchg_cap_max = b(0),
-                "cvchg_pps_cap_max" => c.cvchg_pps_cap_max = b(5000),
-                "cvchg_derate_floor" => c.cvchg_derate_floor = b(910),
-                "cvchg_kmod_enable" => c.cvchg_kmod_enable = b(1),
-                "cvchg_ladder_hook" => c.cvchg_ladder_hook = b(1),
-                "cvchg_full_hook" => c.cvchg_full_hook = b(0),
-                "cvchg_warm_hook" => c.cvchg_warm_hook = b(1),
-                "cvchg_pdo_hook" => c.cvchg_pdo_hook = b(1),
-                "cvchg_timer_reset" => c.cvchg_timer_reset = b(1),
-                "cvchg_peak_boost" => c.cvchg_peak_boost = b(0),
-                "cvchg_ufcs_enable" => c.cvchg_ufcs_enable = b(1),
-                "cvchg_vooc_enable" => c.cvchg_vooc_enable = b(1),
-                "cvchg_pps_enable" => c.cvchg_pps_enable = b(1),
                 "adpf_enable" => c.adpf_enable = b(1),
                 "adpf_target_fps" => c.adpf_target_fps = b(0),
                 "adpf_uclamp_min_max" => c.adpf_uclamp_min_max = b(640),
@@ -259,6 +184,7 @@ pub fn cfg_load() -> bool {
                 "bouncing_guard" => c.bouncing_guard = b(0),
                 "game_opt_unlimit" => c.game_opt_unlimit = b(0),
                 // v1.x 已移除的功能：温度伪装（安全风险）、游戏 cpuset（风驰下无效）、GPU 空操作
+                // sched-only 分支：其余已移除的旧配置键由 _ => {} 静默忽略
                 "accel_ctrl" | "accel_tbat" | "accel_stop_temp" | "accel_resume_temp" | "accel_gentle"
                 | "accel_gauge" | "game_bg_cpus" | "gpu_tune"
                     if v != "0" =>
