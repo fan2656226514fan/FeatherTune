@@ -1,0 +1,54 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+      - "adapt/**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Rust unit tests & lint
+        run: |
+          cargo test --locked
+          cargo clippy --all-targets -- -D warnings
+
+      - name: x86_64 build & regression suites
+        run: |
+          rustc --edition 2021 -O rust/main.rs -o /tmp/feather_x86
+          FEATHER_TEST_BIN=/tmp/feather_x86 bash tests/run_tests_wsl.sh
+          FEATHER_TEST_BIN=/tmp/feather_x86 python3 tests/test_policy_regressions.py
+          FEATHER_BIN=/tmp/feather_x86 python3 tests/test_scx_regressions.py
+          FEATHER_TEST_BIN=/tmp/feather_x86 python3 tests/test_corealloc_regressions.py
+          FEATHER_TEST_BIN=/tmp/feather_x86 python3 tests/test_web_bridge.py
+
+      - name: Packaging guards & zip build
+        run: |
+          python3 tools/build_info.py
+          python3 -m unittest tests.test_packaging
+          python3 build.py
+          for script in module/*.sh module/bin/*.sh tools/sample.sh; do
+            [ -f "$script" ] && sh -n "$script"
+          done
+          bash -n tools/build_arm64.sh tools/build_scx.sh tools/validate_release.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FeatherTune-zip
+          path: dist/FeatherTune_*.zip

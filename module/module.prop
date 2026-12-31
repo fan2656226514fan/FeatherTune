@@ -4,4 +4,4 @@ version=v6.0.1
 versionCode=60001
 author=FeatherTune
 description=面向 Snapdragon SM8850（一加 15 等）的零硬限频三支柱调度模块（v6.0）：SM8850 多场景甜点标定 + 动态负载调度中枢（Hub 四档迟滞状态机与饥饿占比护栏）+ 弹性 Linux 6.12 sched_ext（scx_feather）+ Scene 风格 CPU 核心分配（全局 4 分组与单应用整进程 cpuset）。零 TCP 网络端口（0600 本地 UNIX Socket）、Markdown 可视化运行日志（feather.md）、一加风驰/相机自动让渡，非 SCX 无损回退 WALT/EAS，可与元模块及 OP15Charge 无缝共存。
-updateJson=https://raw.githubusercontent.com/mingzun09/FeatherTune/main/update.json
+updateJson=https://raw.githubusercontent.com/fan2656226514fan/FeatherTune/main/update.json

@@ -8,7 +8,7 @@
 
 [![Live Dashboard](https://img.shields.io/badge/GitHub_Pages-在线预览极客湾能效看板-0ea5e9?style=for-the-badge&logo=githubpages&logoColor=white)](https://mingzun09.github.io/FeatherTune/)
 [![V6 Report](https://img.shields.io/badge/v6.0_验收报告-零硬限频与多轮_A%2FB_实测-10b981?style=for-the-badge)](docs/V6_NOCLAMP_REFACTOR_REPORT.md)
-[![Releases](https://img.shields.io/badge/Release-v6.0.1-2563eb?style=for-the-badge)](https://github.com/mingzun09/FeatherTune/releases)
+[![Releases](https://img.shields.io/badge/Release-v6.0.1-2563eb?style=for-the-badge)](https://github.com/fan2656226514fan/FeatherTune/releases)
 
 [![NoHardClamp](https://img.shields.io/badge/Policy-Zero_Hard_Clamp-16a34a.svg)](docs/V6_NOCLAMP_REFACTOR_REPORT.md)
 [![Scheduler](https://img.shields.io/badge/Primary-Linux_6.12_sched__ext-10b981.svg)](docs/SCHED_EXT_v5.md)
@@ -21,6 +21,12 @@
 [在线交互看板](https://mingzun09.github.io/FeatherTune/) · [v6.0 零硬限频三支柱](#v60-零硬限频三支柱架构) · [一加 15 零限频 A/B 验收](#一加-15-零硬限频五轮实机-ab-验收) · [SM8850 硬件与甜点](#sm8850-硬件实测与多场景甜点标定) · [Scene 核心分配](#scene-风格-cpu-核心分配) · [安装与回滚](#安装使用与多级安全回滚) · [研究档案全索引](#研究档案与可复现数据索引)
 
 </div>
+
+> [!IMPORTANT]
+> **个人 Fork（同步上游 v6.0.1）**：本仓库基于上游 [mingzun09/FeatherTune](https://github.com/mingzun09/FeatherTune) **v6.0.1（`050f8fe`）**，更新源、Release 与安装包指向本 Fork（[Releases](https://github.com/fan2656226514fan/FeatherTune/releases)）。
+> - **与 AaTempSpoof v16 共存**：v4.0 起控充已拆分至独立项目 [OP15Charge](https://github.com/mingzun09/OP15Charge)，v5 移除 ADPF，v6 仅保留纯调度（Hub + 弹性 `scx_feather` + Core Allocation），不再写入任何充电 / `oplus-votable` 节点，因此 v3.x 的 `cvchg` 强控复位与自动伪插拔毛刺补丁已随架构更替退役；壳温/CPU 热裕量护栏会自动跳过 `emul_temp>0` 的伪壳温区，与 AaTempSpoof 壳温伪装不冲突。
+> - **旧版兼容分支**：`compat/v3.3.2-aa-tempspoof`（tag `local-v3.3.2-compat` / `v3.3.2`）保留 AaTempSpoof 兼容版 v3.3.2，可随时回滚；本 Fork `v6.0.1` 起回归上游纯调度主线，仅保留更新源与文档适配。
+> - 上游同步、打包发布与验证流程见 **[docs/FORK_MAINTENANCE.md](docs/FORK_MAINTENANCE.md)**。
 
 > [!TIP]
 > **在线交互预览**：访问 **[FeatherTune GitHub Pages 能效看板](https://mingzun09.github.io/FeatherTune/)**（零外链 CDN、内置深/浅色模式与悬停 OPP 探针），直接交互探索 SM8850 性能-功耗曲线、反预取缓存延迟阶梯、8×8 核间一致性热力图及 5 张 240 DPI 高清原图。
@@ -121,7 +127,7 @@ FeatherTune 的每一条中枢档位与调度阈值，均源自自研静态 AArc
 ### 兼容要求与安装
 - **系统与内核**：Android 15–17（`arm64-v8a`）；Linux 6.12+ 具备 `CONFIG_SCHED_CLASS_EXT=y` + BTF 自动启用 `scx_feather`，旧内核自动无损回退 WALT/EAS + `uclamp`。
 - **ROOT 管理器**：KernelSU / KernelSU Next / SukiSU / APatch / Magisk（零 system 挂载，零分区修改，伪回锁设备安全）。
-- **安装**：从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载 `FeatherTune_v6.0.1.zip` 刷入并重启（支持从 `v1.x–v6.0` 覆盖升级，自动备份并迁移旧配置；若检测到系统已安装 NoActive 将自动备份并释放省电与输入法保护配置）。
+- **安装**：从 [Releases](https://github.com/fan2656226514fan/FeatherTune/releases) 下载 `FeatherTune_v6.0.1.zip` 刷入并重启（支持从 `v1.x–v6.0` 覆盖升级，自动备份并迁移旧配置；从本 Fork v3.3.2 兼容版升级时，`customize.sh` 会备份旧配置并清理已迁往 OP15Charge 的充电键；若检测到系统已安装 NoActive 将自动备份并释放省电与输入法保护配置）。
 
 ### 常用控制命令（Android Root Shell）
 ```sh

@@ -2,6 +2,15 @@
 
 版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，v6.0 零硬限频重构与多轮实机 A/B 验收见 [V6_NOCLAMP_REFACTOR_REPORT.md](docs/V6_NOCLAMP_REFACTOR_REPORT.md)，输入法根因修复与 NoActive 协同见 [NOACTIVE_AND_IME_OPTIMIZATION.md](docs/NOACTIVE_AND_IME_OPTIMIZATION.md)。
 
+## Fork v6.0.1 · 2026-12-31（个人 Fork 同步适配）
+
+个人 Fork（`fan2656226514fan/FeatherTune`）同步上游 **v6.0.1（`050f8fe`）**，完整继承下方上游 v6.0.1 / v6.0.0 / v5.x / v4.0.0 全部变更，并完成本地适配：
+
+- **更新源与发布切换至本 Fork**：`module/module.prop` 的 `updateJson`、`update.json` 的 `zipUrl`/`changelog`、README 徽章与安装链接、`tests/test_packaging.py` 断言统一指向本 Fork（修正旧版重复仓库路径导致的 404）。
+- **AaTempSpoof v16 共存说明**：v4.0 将控充拆分为 OP15Charge、v5 移除 ADPF、v6 仅保留纯调度（Hub + 弹性 `scx_feather` + Core Allocation），不再写入 `/proc/oplus-votable` 等充电节点，v3.x 的 `cvchg` 强控复位容错 / 自动伪插拔毛刺容错与三项重复功能补丁已随上游架构更替自然退役；`scx` 壳温热裕量外环自动跳过 `emul_temp>0` 注入区，与 AaTempSpoof 壳温伪装共存不冲突。
+- **旧版保留**：AaTempSpoof 兼容版 v3.3.2（含 120W 控充与毛刺状态机）完整保留在 `compat/v3.3.2-aa-tempspoof` 分支与 `local-v3.3.2-compat` / `v3.3.2` 标签，可随时回滚。
+- **二进制与版本**：保持上游 `v6.0.1` / `versionCode=60001` 与预编译 ARM64 二进制（未改动 `rust/`、`scx/`，源码摘要与二进制绑定校验通过），重新打包发布 `FeatherTune_v6.0.1.zip`。
+
 ## v6.0.1 · 2026-12-31
 
 基于一加 15 实机 `ftrace` / `schedstat` / `gfxinfo` 深度取证，**彻底根除 `scx_feather` 大核假空闲滞留缺陷与输入法打字卡顿**，并内置 **NoActive 动态检测与安全配置释放脚本**：
