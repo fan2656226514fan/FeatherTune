@@ -8,7 +8,7 @@ CO-RE BPF `sched_ext` (`scx_feather`) · `schedutil` 异构闭环调频 · 零�
 
 [![Live Dashboard](https://img.shields.io/badge/GitHub_Pages-在线预览极客湾能效看板-0ea5e9?style=for-the-badge&logo=githubpages&logoColor=white)](https://mingzun09.github.io/FeatherTune/)
 [![SM8850 Report](https://img.shields.io/badge/研究报告-SM8850_全核架构与功耗实测-10b981?style=for-the-badge)](docs/SM8850_CPU_POWER_REPORT.md)
-[![Releases](https://img.shields.io/badge/Release-v5.0.0-2563eb?style=for-the-badge)](https://github.com/mingzun09/FeatherTune/releases)
+[![Releases](https://img.shields.io/badge/Release-v5.0.1-2563eb?style=for-the-badge)](https://github.com/mingzun09/FeatherTune/releases)
 
 [![Scheduler](https://img.shields.io/badge/Primary-Linux_6.12_sched__ext-10b981.svg)](docs/SCHED_EXT_v5.md)
 [![Rust](https://img.shields.io/badge/Rust-0_external_crates-dea584.svg)](Cargo.toml)
