@@ -2,6 +2,12 @@
 
 版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，v6.0 零硬限频重构与多轮实机 A/B 验收见 [V6_NOCLAMP_REFACTOR_REPORT.md](docs/V6_NOCLAMP_REFACTOR_REPORT.md)，输入法根因修复与 NoActive 协同见 [NOACTIVE_AND_IME_OPTIMIZATION.md](docs/NOACTIVE_AND_IME_OPTIMIZATION.md)。
 
+## Fork v6.0.2 · 2026-12-31（修复 ColorOS 冷启动调速器被重置）
+
+- **修复冷启动后 `schedutil` 被 ColorOS 重置回 `walt`**：真机冷启动实测 `feather_scx` 挂载数秒后系统把 `policy0/policy6` 的 `scaling_governor` 改回 `walt`，导致 `scx_bpf_cpuperf_set` 频率闭环失效（状态出现 `scx_engine=scx_feather` 与 `gov_perf=walt` 不一致）。`rust/scx.rs` 新增 `ensure_schedutil()`：挂载期间每 2s 复核 governor，被外部修改则立即写回 `schedutil` 并记录日志（30s 限频），停用/退出仍按 `.restore.journal` 还原 `walt`。
+- **二进制与构建**：`module/bin/feather` 由 CI 使用 `aarch64-unknown-linux-gnu` 交叉编译重新生成并更新 `build-info.json` 绑定；`module/bin/scx_feather` 沿用上游 v6.0.1 预编译二进制。
+- **版本**：`v6.0.2` / `versionCode=60002`，`update.json` 指向本 Fork `releases/download/v6.0.2/FeatherTune_v6.0.2.zip`。
+
 ## Fork v6.0.1 · 2026-12-31（个人 Fork 同步适配）
 
 个人 Fork（`fan2656226514fan/FeatherTune`）同步上游 **v6.0.1（`050f8fe`）**，完整继承下方上游 v6.0.1 / v6.0.0 / v5.x / v4.0.0 全部变更，并完成本地适配：

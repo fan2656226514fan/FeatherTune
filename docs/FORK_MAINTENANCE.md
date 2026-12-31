@@ -1,27 +1,34 @@
-# Fork 维护说明（同步上游 v6.0.1）
+# Fork 维护说明（同步上游 v6.0.1 + 本地 v6.0.2 修复）
 
 本仓库是 [mingzun09/FeatherTune](https://github.com/mingzun09/FeatherTune) 的个人 Fork，当前已同步至上游 **v6.0.1**（`050f8fe`，2026-12-31）。
 
 - Fork：`https://github.com/fan2656226514fan/FeatherTune`
 - 上游远端：`upstream = https://github.com/mingzun09/FeatherTune.git`
-- 当前基线：`v6.0.1`（`050f8fe`）+ 本 Fork 元数据/文档适配提交
+- 当前基线：`v6.0.2`（上游 `v6.0.1`/`050f8fe` + 本 Fork 元数据适配与 governor 重切修复）
 - 旧版兼容基线：`compat/v3.3.2-legacy` 分支（tag `local-v3.3.2-compat` / `v3.3.2`，基于上游 `66e54ca`）
 
 ## 本地改动清单（v6.0.1 起）
 
-自 v6.0.1 起本 Fork **无任何 `rust/`、`scx/`、`module/` 运行时代码补丁**，与上游差异仅限：
+自 v6.0.1 起本 Fork 与上游差异仅限元数据/文档；v6.0.2 起新增 1 处 Rust 修复（见下节）：
 
 1. **更新源与发布切换至本 Fork**
    - `module/module.prop`：`updateJson=https://raw.githubusercontent.com/fan2656226514fan/FeatherTune/main/update.json`
-   - `update.json`：`zipUrl` → 本 Fork `releases/download/v6.0.1/FeatherTune_v6.0.1.zip`；`changelog` → 本 Fork `main/CHANGELOG.md`
+   - `update.json`：`zipUrl` → 本 Fork `releases/download/v6.0.2/FeatherTune_v6.0.2.zip`；`changelog` → 本 Fork `main/CHANGELOG.md`
    - `tests/test_packaging.py`：同步 `updateJson` 断言
    - `README.md`：Fork 说明、Releases 徽章与安装链接
 2. **文档**
    - `CHANGELOG.md` 顶部新增 `Fork v6.0.1` 适配记录
    - 本文件 `docs/FORK_MAINTENANCE.md`
-3. **CI 辅助**（可选）：`.github/workflows/ci.yml` 在 Ubuntu Runner 上执行 `cargo test --locked` / `cargo clippy -D warnings` / 打包与静态校验，不修改二进制。
+3. **v6.0.2 Rust 修复**：`rust/scx.rs` 新增 `ensure_schedutil()` 调速器守护（见下节），`module/bin/feather` 由 CI 交叉编译重新生成；`module/bin/scx_feather` 仍沿用上游预编译二进制。
+4. **CI**：`.github/workflows/ci.yml` 在 Ubuntu Runner 上执行 `cargo test --locked` / `cargo clippy -D warnings` / x86 回归 / ARM64 交叉编译（`aarch64-unknown-linux-gnu` 静态 `feather`）/ 打包与静态校验，并上传 zip 产物。
 
-> 元数据版本号保持上游 `v6.0.1` / `versionCode=60001`，预编译 ARM64 二进制（`module/bin/feather`、`module/bin/scx_feather`）直接沿用上游，`tools/build_info.py` 的源码摘要与二进制哈希绑定校验通过。
+> 版本号 `v6.0.2` / `versionCode=60002`（6 处元数据由 `build.py check_version_sync` 校验）；`tools/build_info.py` 的源码摘要与二进制哈希绑定校验通过。
+
+## v6.0.2 本地修复：ColorOS 冷启动后 schedutil 被重置
+
+- **现象（PLK110 / ColorOS 17 真机冷启动实测）**：开机约 10s 内 `feather_scx` 已挂载、日志打印「已挂载并协同 schedutil 生效」，但随后 ColorOS 开机流程将 `policy0/policy6` 的 `scaling_governor` 重置回 `walt`（`scx_ops=feather_scx` 仍启用，但 `scx_bpf_cpuperf_set` 频率闭环失效，状态出现 `gov_perf=walt` 与 `scx_engine=scx_feather` 不一致），重启后必现。
+- **修复（`rust/scx.rs::ensure_schedutil`）**：`scx` 挂载且已切换 schedutil 期间，每 2s 复核各 policy 的 `scaling_governor`；若被外部改回其它 governor，立即写回 `schedutil` 并在 `feather.md` 记录（30s 日志限频）。原始 governor 仍由 `.restore.journal` 保存，停用/退出时照常还原 `walt`。
+- **验证**：运行中手工写 `walt` → 2s 内自动切回 `schedutil` 并记录日志；停止模块后 governor 恢复 `walt`。
 
 ## 与恒压充电模块（cvchg / OP15Charge）共存说明
 

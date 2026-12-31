@@ -84,6 +84,8 @@ pub struct ScxState {
     pub stats: ScxStats,
     pub stats_last: Option<Instant>,
     pub gov_switched: bool,
+    pub gov_check_last: Option<Instant>,
+    pub gov_reassert_log: Option<Instant>,
 }
 
 impl ScxState {
@@ -119,6 +121,8 @@ impl ScxState {
             stats: ScxStats::default(),
             stats_last: None,
             gov_switched: false,
+            gov_check_last: None,
+            gov_reassert_log: None,
         }
     }
 }
@@ -389,6 +393,43 @@ fn switch_to_schedutil() -> bool {
     }
     st().scx.gov_switched = true;
     true
+}
+
+/// 运行期守护 schedutil：ColorOS/第三方模块可能在开机后或场景切换时把 governor 重置回 walt，
+/// 导致 scx_bpf_cpuperf_set 闭环失效。挂载期间每 2s 复核一次，被改则立即切回（30s 日志限频）。
+fn ensure_schedutil(now: Instant) {
+    if !st().scx.attached || !st().scx.gov_switched {
+        return;
+    }
+    if st().scx.gov_check_last.map(|t| now.duration_since(t) < Duration::from_secs(2)).unwrap_or(false) {
+        return;
+    }
+    st().scx.gov_check_last = Some(now);
+    let pols = st().pol.clone();
+    let mut bad: Vec<String> = Vec::new();
+    let mut fixed = false;
+    for p in &pols {
+        let gp = format!("{}/scaling_governor", p.path);
+        if let Some(cur) = rdline(&gp) {
+            if cur != "schedutil" {
+                if !bad.iter().any(|x| x == &cur) {
+                    bad.push(cur);
+                }
+                if wrp(&gp, "schedutil") {
+                    fixed = true;
+                }
+            }
+        }
+    }
+    if fixed && !bad.is_empty() {
+        let should_log = st().scx.gov_reassert_log
+            .map(|t| now.duration_since(t) >= Duration::from_secs(30))
+            .unwrap_or(true);
+        if should_log {
+            st().scx.gov_reassert_log = Some(now);
+            logmsg(&format!("scx: 调速器被外部重置为 {}，已自动切回 schedutil", bad.join("/")));
+        }
+    }
 }
 
 fn restore_governor() {
@@ -856,6 +897,7 @@ pub fn sync(now: Instant, force_thermal: bool) {
                     }
                 }
             } else {
+                ensure_schedutil(now);
                 refresh_stats(now, false);
                 push_cfg_if_changed(now);
             }

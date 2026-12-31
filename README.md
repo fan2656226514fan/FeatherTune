@@ -8,7 +8,7 @@
 
 [![Live Dashboard](https://img.shields.io/badge/GitHub_Pages-在线预览极客湾能效看板-0ea5e9?style=for-the-badge&logo=githubpages&logoColor=white)](https://mingzun09.github.io/FeatherTune/)
 [![V6 Report](https://img.shields.io/badge/v6.0_验收报告-零硬限频与多轮_A%2FB_实测-10b981?style=for-the-badge)](docs/V6_NOCLAMP_REFACTOR_REPORT.md)
-[![Releases](https://img.shields.io/badge/Release-v6.0.1-2563eb?style=for-the-badge)](https://github.com/fan2656226514fan/FeatherTune/releases)
+[![Releases](https://img.shields.io/badge/Release-v6.0.2-2563eb?style=for-the-badge)](https://github.com/fan2656226514fan/FeatherTune/releases)
 
 [![NoHardClamp](https://img.shields.io/badge/Policy-Zero_Hard_Clamp-16a34a.svg)](docs/V6_NOCLAMP_REFACTOR_REPORT.md)
 [![Scheduler](https://img.shields.io/badge/Primary-Linux_6.12_sched__ext-10b981.svg)](docs/SCHED_EXT_v5.md)
@@ -127,7 +127,7 @@ FeatherTune 的每一条中枢档位与调度阈值，均源自自研静态 AArc
 ### 兼容要求与安装
 - **系统与内核**：Android 15–17（`arm64-v8a`）；Linux 6.12+ 具备 `CONFIG_SCHED_CLASS_EXT=y` + BTF 自动启用 `scx_feather`，旧内核自动无损回退 WALT/EAS + `uclamp`。
 - **ROOT 管理器**：KernelSU / KernelSU Next / SukiSU / APatch / Magisk（零 system 挂载，零分区修改，伪回锁设备安全）。
-- **安装**：从 [Releases](https://github.com/fan2656226514fan/FeatherTune/releases) 下载 `FeatherTune_v6.0.1.zip` 刷入并重启（支持从 `v1.x–v6.0` 覆盖升级，自动备份并迁移旧配置；从本 Fork v3.3.2 兼容版升级时，`customize.sh` 会备份旧配置并清理已迁往 OP15Charge 的充电键；若检测到系统已安装 NoActive 将自动备份并释放省电与输入法保护配置）。
+- **安装**：从 [Releases](https://github.com/fan2656226514fan/FeatherTune/releases) 下载 `FeatherTune_v6.0.2.zip` 刷入并重启（支持从 `v1.x–v6.0` 覆盖升级，自动备份并迁移旧配置；从本 Fork v3.3.2 兼容版升级时，`customize.sh` 会备份旧配置并清理已迁往 OP15Charge 的充电键；若检测到系统已安装 NoActive 将自动备份并释放省电与输入法保护配置）。
 
 ### 常用控制命令（Android Root Shell）
 ```sh
