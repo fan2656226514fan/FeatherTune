@@ -85,6 +85,7 @@ struct ft_scx_cfg {
     __ft_u32 preempt_crit;      /* 1 = 关键任务唤醒遇核忙时主动抢占后台/普通核 */
     __ft_u32 low_batt;          /* 1 = 低电量模式 */
     __ft_u32 perf_cpu_cap;      /* 性能簇 cpu_capacity（SM8850=762；0/缺省按 1024 折算） */
+    __ft_u32 ime_tgid;          /* 当前活跃输入法主进程 TGID（与 fg_tgid 同享低时延保障，防止后台降档与优先级反转） */
 };
 
 #endif /* __SCX_FEATHER_H */

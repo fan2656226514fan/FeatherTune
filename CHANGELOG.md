@@ -1,6 +1,21 @@
 # 变更说明
 
-版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，v6.0 零硬限频重构与多轮实机 A/B 验收见 [V6_NOCLAMP_REFACTOR_REPORT.md](docs/V6_NOCLAMP_REFACTOR_REPORT.md)，`sched_ext` 架构基础见 [SCHED_EXT_v5.md](docs/SCHED_EXT_v5.md)。
+版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，v6.0 零硬限频重构与多轮实机 A/B 验收见 [V6_NOCLAMP_REFACTOR_REPORT.md](docs/V6_NOCLAMP_REFACTOR_REPORT.md)，输入法根因修复与 NoActive 协同见 [NOACTIVE_AND_IME_OPTIMIZATION.md](docs/NOACTIVE_AND_IME_OPTIMIZATION.md)。
+
+## v6.0.1 · 2026-12-31
+
+基于一加 15 实机 `ftrace` / `schedstat` / `gfxinfo` 深度取证，**彻底根除 `scx_feather` 大核假空闲滞留缺陷与输入法打字卡顿**，并内置 **NoActive 动态检测与安全配置释放脚本**：
+
+- **修复 `scx_feather` `SCX_OPS_ENQ_LAST` 百毫秒滞留缺陷（[`scx/scx_feather.bpf.c`](scx/scx_feather.bpf.c)）**：
+  - 移除 `feather_ops.flags` 中的 `SCX_OPS_ENQ_LAST`，单核仅剩当前任务时直接续片执行，彻底消除每 4ms tick 触发的 `R/R+ → swapper` 假空闲切换（一加 15 实测 7.3s 内 **`386 → 0`** 次）；
+  - 在 `feather_enqueue()` 投递自定义 DSQ 后新增 O(1) 目标消费簇空闲核唤醒（`scx_bpf_kick_cpu(..., SCX_KICK_IDLE)`），杜绝任务滞留队列而合法核深睡；实测输入法主线程最大排队滞留由 **`444.282 ms` 降至 `2.323 ms`（`-99.5%`，快 `191×`）**。
+- **输入法（IME）一等公民调度保障（[`scx/scx_feather.h`](scx/scx_feather.h)、[`scx/scx_loader.c`](scx/scx_loader.c)、[`scx/scx_feather.bpf.c`](scx/scx_feather.bpf.c)、[`rust/scx.rs`](rust/scx.rs)、[`rust/hub.rs`](rust/hub.rs)）**：
+  - 守护进程 15s 缓存探测当前 `default_input_method` 主进程 `ime_tgid` 并下发 BPF `cfg_map`（第 26 可选字段，完全向后兼容）；
+  - 活跃输入法进程与 `fg_tgid` 同享一等公民保障：主 UI / 渲染 / 高优线程常驻 `FT_TIER_CRIT`（不因候选词排版或长文本 >2ms 掉队），交互期 IPC/词库线程升 `CRIT`，低优子线程（`nice >= 10`）永不降入 `FT_TIER_BG` 消除锁优先级反转；交互期紧急 `CRIT` 抢占保护窗收紧至 `40µs`；
+  - `hub.rs` 联合采样 `fg_tgid + ime_tgid` 负载，打字期间不误降 `T0_ECO`；实机复测输入法均次唤醒等待 **`1,331 µs → 16.2 µs`（`-98.8%`）**、`gfxinfo P95 48ms → 10ms（-79%）`、掉帧 `-55%`、中枢 `guard_hits = 0`。
+- **内置 NoActive 环境探测与安全配置释放脚本（[`module/bin/noactive_sync.sh`](module/bin/noactive_sync.sh)、[`module/etc/noactive_policy.conf`](module/etc/noactive_policy.conf)、[`module/customize.sh`](module/customize.sh)、[`module/bin/ctl.sh`](module/bin/ctl.sh)）**：
+  - 安装期或 `ctl.sh noactive [status|apply|restore]` 自动探测 `/data/system/NoActive_????????/config`（无 NoActive 环境安全跳过退出 0，绝不硬编码路径或残留目录）；
+  - 修改前全量备份，严格与本机 `pm list packages -3 -U` 求交集并硬性剔除全部系统应用（`-s`），自动将当前输入法与闹钟/NFC/耳机等系统级用户应用保护至 `systemAppSet`/`whiteUidSet`/`highPriorityUidSet`，保留未知 JSON 键并严格维持 `1000:1000` / `0600` / `u:object_r:system_data_file:s0` 权限与上下文；新增自动化回归测试与 [`docs/NOACTIVE_AND_IME_OPTIMIZATION.md`](docs/NOACTIVE_AND_IME_OPTIMIZATION.md)。
 
 ## v6.0.0 · 2026-12-31
 

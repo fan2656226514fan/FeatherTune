@@ -108,4 +108,87 @@ class Packaging(unittest.TestCase):
         with self.assertRaises(SystemExit):
             build.validate('bin/cvchg.ko', b'\x7fELF\x02\x01' + b'\x00' * 64)
 
+    def test_noactive_sync_script_detection_merge_safety_and_restore(self):
+        import json, os, stat, subprocess
+        if os.name != 'posix':
+            self.skipTest('POSIX shell required')
+        with tempfile.TemporaryDirectory(prefix='ft-noactive-') as td:
+            root = pathlib.Path(td)
+            sys_base = root / 'system'
+            sys_base.mkdir()
+            fakebin = root / 'bin'
+            fakebin.mkdir()
+            (fakebin / 'pm').write_text(
+                '#!/bin/sh\n'
+                'if [ "$3" = "-3" ]; then\n'
+                '  echo "package:com.sohu.inputmethod.sogouoem uid:10391"\n'
+                '  echo "package:com.xiaomi.smarthome uid:10432"\n'
+                '  echo "package:com.heytap.themestore uid:10363"\n'
+                '  echo "package:com.tencent.mm uid:10423"\n'
+                '  echo "package:com.omarea.vtools uid:10405"\n'
+                'elif [ "$3" = "-s" ]; then\n'
+                '  echo "package:com.heytap.market"\n'
+                '  echo "package:com.android.systemui"\n'
+                'fi\n', encoding='utf-8'
+            )
+            (fakebin / 'settings').write_text('#!/bin/sh\necho "com.sohu.inputmethod.sogouoem/.SogouIME"\n', encoding='utf-8')
+            (fakebin / 'ime').write_text('#!/bin/sh\necho "com.sohu.inputmethod.sogouoem/.SogouIME"\n', encoding='utf-8')
+            for f in fakebin.iterdir():
+                f.chmod(0o755)
+            env = dict(os.environ,
+                       FEATHER_NOACTIVE_BASE=str(sys_base),
+                       FEATHER_NOACTIVE_POLICY=str(ROOT / 'module/etc/noactive_policy.conf'),
+                       PATH=str(fakebin) + ':' + os.environ.get('PATH', ''))
+            script = str(ROOT / 'module/bin/noactive_sync.sh')
+
+            # 1) NoActive 不存在时静默跳过且不创建目录
+            r0 = subprocess.run(['sh', script, '--install'], env=env, capture_output=True, text=True, check=True)
+            self.assertIn('跳过', r0.stdout)
+            self.assertEqual(list(sys_base.iterdir()), [])
+
+            # 2) 动态目录 NoActive_Ab12Cd34 存在时：备份 + 增量合并 + 保留未知键 + 过滤系统/未装应用 + 保持 0600
+            cfg_dir = sys_base / 'NoActive_Ab12Cd34/config'
+            cfg_dir.mkdir(parents=True)
+            orig_mc = {
+                'backgroundOptimize': False, 'commandInject': False, 'customUserFlag': True,
+                'dozeType': 'screenOff', 'freezeBinder': False, 'memoryOptimize': False,
+                'netLink': 0, 'rotationInterval': 360, 'rotationThaw': False,
+                'skipLockedApp': False, 'skipXposed': True, 'startLimit': True,
+                'systemAppSet': [], 'userAppSet': ['com.heytap.market']
+            }
+            orig_fc = {'autoStartUidSet': [10423], 'freezeMode': 'v2', 'netTransUidSet': [],
+                       'ongoingUidSet': [], 'packetUidSet': [10423], 'playUidSet': [], 'whiteUidSet': [10405]}
+            orig_mm = {'freeRAM': 0, 'freeSWAP': 0, 'highPriorityUidSet': [], 'lowPriorityUidSet': [], 'mediumPriorityUidSet': []}
+            for name, obj in [('MasterConfig.json', orig_mc), ('FreezerConfig.json', orig_fc), ('MemConfig.json', orig_mm)]:
+                p = cfg_dir / name
+                p.write_text(json.dumps(obj, indent=2) + '\n', encoding='utf-8')
+                p.chmod(0o600)
+
+            r1 = subprocess.run(['sh', script, 'apply'], env=env, capture_output=True, text=True, check=True)
+            self.assertIn('释放完成', r1.stdout)
+            mc = json.loads((cfg_dir / 'MasterConfig.json').read_text(encoding='utf-8'))
+            fc = json.loads((cfg_dir / 'FreezerConfig.json').read_text(encoding='utf-8'))
+            mm = json.loads((cfg_dir / 'MemConfig.json').read_text(encoding='utf-8'))
+            # 保留未知自定义键
+            self.assertTrue(mc.get('customUserFlag'))
+            self.assertTrue(mc['backgroundOptimize'])
+            self.assertTrue(mc['skipLockedApp'])
+            self.assertFalse(mc['freezeBinder'])
+            # 输入法自动受保护；系统应用 com.heytap.market 与未安装应用被严格剔除；仅保留已装非关键用户应用
+            self.assertIn('com.sohu.inputmethod.sogouoem', mc['systemAppSet'])
+            self.assertNotIn('com.sohu.inputmethod.sogouoem', mc['userAppSet'])
+            self.assertNotIn('com.heytap.market', mc['userAppSet'])
+            self.assertNotIn('com.tencent.mm', mc['userAppSet'])
+            self.assertEqual(set(mc['userAppSet']), {'com.xiaomi.smarthome', 'com.heytap.themestore'})
+            self.assertIn(10391, fc['whiteUidSet'])
+            self.assertIn(10405, fc['whiteUidSet'])
+            self.assertIn(10391, mm['highPriorityUidSet'])
+            self.assertEqual(stat.S_IMODE((cfg_dir / 'MasterConfig.json').stat().st_mode), 0o600)
+
+            # 3) 一键还原恢复原文件与原值
+            subprocess.run(['sh', script, 'restore'], env=env, capture_output=True, text=True, check=True)
+            mc_restored = json.loads((cfg_dir / 'MasterConfig.json').read_text(encoding='utf-8'))
+            self.assertFalse(mc_restored['backgroundOptimize'])
+            self.assertEqual(mc_restored['systemAppSet'], [])
+
 if __name__ == '__main__': unittest.main(verbosity=2)

@@ -147,9 +147,9 @@ def main():
     required = {
         "module.prop", "customize.sh", "service.sh", "post-fs-data.sh",
         "boot-completed.sh", "action.sh", "uninstall.sh",
-        "bin/feather", "bin/scx_feather", "bin/ctl.sh",
+        "bin/feather", "bin/scx_feather", "bin/ctl.sh", "bin/noactive_sync.sh",
         "etc/build-info.json", "etc/config.ini", "etc/games.conf",
-        "etc/corealloc.conf", "etc/apps.conf", "etc/labels.conf",
+        "etc/corealloc.conf", "etc/apps.conf", "etc/labels.conf", "etc/noactive_policy.conf",
         "webroot/index.html", "webroot/app.js", "webroot/style.css",
     }
     if required - {a for a, _ in files}:

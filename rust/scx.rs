@@ -73,9 +73,12 @@ pub struct ScxState {
     pub cpu_temp_mc: i64,
     pub headroom_pct: i32,
 
-    // SurfaceFlinger TGID 缓存
+    // SurfaceFlinger 与当前活跃输入法（IME）TGID 缓存
     pub sf_tgid: u32,
     pub sf_checked: Option<Instant>,
+    pub ime_pkg: String,
+    pub ime_tgid: u32,
+    pub ime_checked: Option<Instant>,
 
     // 实时 BPF 统计
     pub stats: ScxStats,
@@ -110,6 +113,9 @@ impl ScxState {
             headroom_pct: 100,
             sf_tgid: 0,
             sf_checked: None,
+            ime_pkg: String::new(),
+            ime_tgid: 0,
+            ime_checked: None,
             stats: ScxStats::default(),
             stats_last: None,
             gov_switched: false,
@@ -291,6 +297,58 @@ fn find_sf_tgid(now: Instant) -> u32 {
     }
     st().scx.sf_tgid = found;
     found
+}
+
+/// 识别当前系统默认输入法（IME）主进程 TGID（缓存 15s，零轮询负担）
+fn find_ime_tgid(now: Instant) -> u32 {
+    if st().scx.ime_tgid > 0
+        && st().scx.ime_checked.map(|t| now.duration_since(t) < Duration::from_secs(15)).unwrap_or(false)
+        && pid_alive(st().scx.ime_tgid as i64)
+    {
+        return st().scx.ime_tgid;
+    }
+    st().scx.ime_checked = Some(now);
+    let mut pkg = String::new();
+    if let Some(raw) = run_first_line(&["settings", "get", "secure", "default_input_method"], 600) {
+        let first = raw.trim().split('/').next().unwrap_or("").trim();
+        if pkg_ok(first) {
+            pkg = first.to_string();
+        }
+    }
+    if pkg.is_empty() && !st().scx.ime_pkg.is_empty() {
+        pkg = st().scx.ime_pkg.clone();
+    }
+    let proc_root = st().p.proc_.clone();
+    let mut found = 0u32;
+    let mut found_pkg = pkg.clone();
+    if let Ok(rd) = fs::read_dir(&proc_root) {
+        for e in rd.flatten() {
+            let s = e.file_name().to_string_lossy().to_string();
+            let Ok(pid) = s.parse::<u32>() else { continue };
+            let Some(raw) = read_all(&format!("{}/{}/cmdline", proc_root, pid)) else { continue };
+            let cmd = raw.split('\0').next().unwrap_or("").trim();
+            if cmd.is_empty() {
+                continue;
+            }
+            if !pkg.is_empty() {
+                if cmd == pkg {
+                    found = pid;
+                    break;
+                }
+            } else if cmd.contains("inputmethod") || cmd.contains("gboard") || cmd.contains("wetype") {
+                found = pid;
+                found_pkg = cmd.to_string();
+                break;
+            }
+        }
+    }
+    st().scx.ime_pkg = found_pkg;
+    st().scx.ime_tgid = found;
+    found
+}
+
+pub fn active_ime_tgid() -> i64 {
+    st().scx.ime_tgid as i64
 }
 
 // ------------------------------------------------------------ 调速器协同 ----
@@ -588,6 +646,7 @@ fn build_cfg_line(now: Instant) -> String {
     let interactive = st().rt.interactive || launching;
     let fg_tgid = fg::top_pid().max(0) as u32;
     let sf_tgid = find_sf_tgid(now);
+    let ime_tgid = find_ime_tgid(now);
 
     let mode_id: u32 = match cur.as_str() {
         "battery" => 1,
@@ -611,7 +670,7 @@ fn build_cfg_line(now: Instant) -> String {
         .unwrap_or(1024) as u32;
 
     format!(
-        "cfg {:x} {:x} {:x} {:x} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+        "cfg {:x} {:x} {:x} {:x} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
         perf_mask, prime_mask, bg_mask, all_mask,
         nr_cpus, mode_id, interactive as u32, launching as u32,
         fg_tgid, sf_tgid,
@@ -619,7 +678,7 @@ fn build_cfg_line(now: Instant) -> String {
         dec.perf_soft_cap, dec.prime_soft_cap, dec.bg_cap,
         dec.touch_floor, dec.launch_floor, dec.util_margin_pct,
         dec.prime_thresh, compact, hr.clamp(0, 100) as u32, preempt, low_batt,
-        perf_cpu_cap
+        perf_cpu_cap, ime_tgid
     )
 }
 
@@ -856,7 +915,7 @@ pub fn doctor_lines() -> String {
     let s = &*st();
     let x = &s.scx;
     format!(
-        "scx enable={} engine={} attached={} reason={} kernel_state={} btf={} loader={} schedutil={}\n  topo cpus={} perf=0x{:x} prime=0x{:x} bg=0x{:x} all=0x{:x}\n  tuning compaction={} prime_bias={} preempt={} thermal_guard={} headroom={}% skin={}mC cpu={}mC\n  stats local={} global={} crit={} perf={} prime={} bg={} preempt={} pskip={} bgrot={} starve={} cpuperf={} tctxfb={}\n",
+        "scx enable={} engine={} attached={} reason={} kernel_state={} btf={} loader={} schedutil={}\n  topo cpus={} perf=0x{:x} prime=0x{:x} bg=0x{:x} all=0x{:x} ime={}({})\n  tuning compaction={} prime_bias={} preempt={} thermal_guard={} headroom={}% skin={}mC cpu={}mC\n  stats local={} global={} crit={} perf={} prime={} bg={} preempt={} pskip={} bgrot={} starve={} cpuperf={} tctxfb={}\n",
         s.c.scx_enable,
         x.engine,
         x.attached as i32,
@@ -870,6 +929,8 @@ pub fn doctor_lines() -> String {
         prime_mask,
         bg_mask,
         all_mask,
+        if x.ime_pkg.is_empty() { "-" } else { x.ime_pkg.as_str() },
+        x.ime_tgid,
         s.c.scx_compaction,
         s.c.scx_prime_bias,
         s.c.scx_preempt,

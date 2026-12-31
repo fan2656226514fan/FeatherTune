@@ -202,15 +202,8 @@ pub fn sample_fg_load(now: Instant, tgid: i64) {
     }
 
     let proc_root = st().p.proc_.clone();
-    let task_dir = format!("{}/{}/task", proc_root, tgid);
-    let Ok(rd) = fs::read_dir(&task_dir) else {
-        st().hub.fg_load_pct = 0;
-        st().hub.crit_max_pct = 0;
-        st().hub.heavy_threads = 0;
-        return;
-    };
-
-    let mut cur_ticks: HashMap<i64, u64> = HashMap::with_capacity(32);
+    let ime_tgid = crate::scx::active_ime_tgid();
+    let mut cur_ticks: HashMap<i64, u64> = HashMap::with_capacity(48);
     let mut total_delta: u64 = 0;
     let mut max_crit_delta: u64 = 0;
     let mut heavy_n: u32 = 0;
@@ -218,30 +211,46 @@ pub fn sample_fg_load(now: Instant, tgid: i64) {
     let window_ticks = ((dt_ms as f64) / 10.0).max(1.0);
     let have_prev = st().hub.last_sample.is_some() && dt_ms >= SAMPLE_MIN_MS;
 
-    let mut scanned = 0usize;
-    for entry in rd.flatten() {
-        if scanned >= MAX_FG_THREADS {
-            break;
+    let targets: [(i64, usize); 2] = [(tgid, MAX_FG_THREADS), (if ime_tgid > 0 && ime_tgid != tgid { ime_tgid } else { 0 }, 32)];
+    let mut any_dir = false;
+    for (target_pid, limit) in targets {
+        if target_pid <= 0 {
+            continue;
         }
-        let Ok(tid) = entry.file_name().to_string_lossy().parse::<i64>() else { continue };
-        scanned += 1;
-        let sp = format!("{}/{}/stat", task_dir, tid);
-        let Some(line) = st().hub.fd_lru.read_line(&sp, 512) else { continue };
-        let Some((comm, ticks)) = parse_task_stat(&line) else { continue };
-        cur_ticks.insert(tid, ticks);
-        if have_prev {
-            if let Some(&prev) = st().hub.prev_tid_ticks.get(&tid) {
-                let d = ticks.saturating_sub(prev);
-                total_delta = total_delta.saturating_add(d);
-                let pct = ((d as f64) * 100.0 / window_ticks) as u32;
-                if pct >= 45 {
-                    heavy_n += 1;
-                }
-                if (tid == tgid || is_crit_thread_comm(comm)) && d > max_crit_delta {
-                    max_crit_delta = d;
+        let task_dir = format!("{}/{}/task", proc_root, target_pid);
+        let Ok(rd) = fs::read_dir(&task_dir) else { continue };
+        any_dir = true;
+        let mut scanned = 0usize;
+        for entry in rd.flatten() {
+            if scanned >= limit {
+                break;
+            }
+            let Ok(tid) = entry.file_name().to_string_lossy().parse::<i64>() else { continue };
+            scanned += 1;
+            let sp = format!("{}/{}/stat", task_dir, tid);
+            let Some(line) = st().hub.fd_lru.read_line(&sp, 512) else { continue };
+            let Some((comm, ticks)) = parse_task_stat(&line) else { continue };
+            cur_ticks.insert(tid, ticks);
+            if have_prev {
+                if let Some(&prev) = st().hub.prev_tid_ticks.get(&tid) {
+                    let d = ticks.saturating_sub(prev);
+                    total_delta = total_delta.saturating_add(d);
+                    let pct = ((d as f64) * 100.0 / window_ticks) as u32;
+                    if pct >= 45 {
+                        heavy_n += 1;
+                    }
+                    if (tid == target_pid || is_crit_thread_comm(comm)) && d > max_crit_delta {
+                        max_crit_delta = d;
+                    }
                 }
             }
         }
+    }
+    if !any_dir {
+        st().hub.fg_load_pct = 0;
+        st().hub.crit_max_pct = 0;
+        st().hub.heavy_threads = 0;
+        return;
     }
 
     st().hub.prev_tid_ticks = cur_ticks;

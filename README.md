@@ -8,14 +8,14 @@
 
 [![Live Dashboard](https://img.shields.io/badge/GitHub_Pages-在线预览极客湾能效看板-0ea5e9?style=for-the-badge&logo=githubpages&logoColor=white)](https://mingzun09.github.io/FeatherTune/)
 [![V6 Report](https://img.shields.io/badge/v6.0_验收报告-零硬限频与多轮_A%2FB_实测-10b981?style=for-the-badge)](docs/V6_NOCLAMP_REFACTOR_REPORT.md)
-[![Releases](https://img.shields.io/badge/Release-v6.0.0-2563eb?style=for-the-badge)](https://github.com/mingzun09/FeatherTune/releases)
+[![Releases](https://img.shields.io/badge/Release-v6.0.1-2563eb?style=for-the-badge)](https://github.com/mingzun09/FeatherTune/releases)
 
 [![NoHardClamp](https://img.shields.io/badge/Policy-Zero_Hard_Clamp-16a34a.svg)](docs/V6_NOCLAMP_REFACTOR_REPORT.md)
 [![Scheduler](https://img.shields.io/badge/Primary-Linux_6.12_sched__ext-10b981.svg)](docs/SCHED_EXT_v5.md)
 [![Rust](https://img.shields.io/badge/Rust-0_external_crates-dea584.svg)](Cargo.toml)
 [![Target](https://img.shields.io/badge/Target-AArch64_Static_ELF-0ea5e9.svg)](tools/build_arm64.sh)
 [![Android](https://img.shields.io/badge/Android-15--17_(SDK_35--37)-3ddc84.svg)](docs/USAGE.md)
-[![Tests](https://img.shields.io/badge/Tests-198_x86__64_%2B_QEMU_ARM64_Passing-22c55e.svg)](tools/validate_release.sh)
+[![Tests](https://img.shields.io/badge/Tests-199_x86__64_%2B_QEMU_ARM64_Passing-22c55e.svg)](tools/validate_release.sh)
 [![License](https://img.shields.io/badge/License-GPL--3.0_%2F_BPF_GPL--2.0-6366f1.svg)](LICENSE)
 
 [在线交互看板](https://mingzun09.github.io/FeatherTune/) · [v6.0 零硬限频三支柱](#v60-零硬限频三支柱架构) · [一加 15 零限频 A/B 验收](#一加-15-零硬限频五轮实机-ab-验收) · [SM8850 硬件与甜点](#sm8850-硬件实测与多场景甜点标定) · [Scene 核心分配](#scene-风格-cpu-核心分配) · [安装与回滚](#安装使用与多级安全回滚) · [研究档案全索引](#研究档案与可复现数据索引)
@@ -121,7 +121,7 @@ FeatherTune 的每一条中枢档位与调度阈值，均源自自研静态 AArc
 ### 兼容要求与安装
 - **系统与内核**：Android 15–17（`arm64-v8a`）；Linux 6.12+ 具备 `CONFIG_SCHED_CLASS_EXT=y` + BTF 自动启用 `scx_feather`，旧内核自动无损回退 WALT/EAS + `uclamp`。
 - **ROOT 管理器**：KernelSU / KernelSU Next / SukiSU / APatch / Magisk（零 system 挂载，零分区修改，伪回锁设备安全）。
-- **安装**：从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载 `FeatherTune_v6.0.0.zip` 刷入并重启（支持从 `v1.x–v5.x` 覆盖升级，自动备份并迁移旧配置）。
+- **安装**：从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载 `FeatherTune_v6.0.1.zip` 刷入并重启（支持从 `v1.x–v6.0` 覆盖升级，自动备份并迁移旧配置；若检测到系统已安装 NoActive 将自动备份并释放省电与输入法保护配置）。
 
 ### 常用控制命令（Android Root Shell）
 ```sh
@@ -135,6 +135,7 @@ su -c "sh $CTL corealloc preset balanced"       # 一键启用 Scene 均衡核�
 su -c "sh $CTL doctor"                          # 全量环境诊断（拓扑 / hub / scx / corealloc / fqm_dump）
 su -c "sh $CTL set scx_enable 0"                # 热回退至 WALT/EAS（传 1 恢复 sched_ext）
 su -c "sh $CTL set core_alloc 1"                # 启用/关闭 Scene 核心分配
+su -c "sh $CTL noactive status"                 # 探测 NoActive 环境状态（支持 apply / restore 一键释放与回滚）
 su -c "sh $CTL log 60"                          # 查看最新 60 条 Markdown 表格日志（/data/adb/feather/feather.md）
 su -c "sh $CTL restore"                         # 卸载 sched_ext、还原全部参数与调速器并停用
 ```
@@ -157,6 +158,7 @@ su -c "sh $CTL restore"                         # 卸载 sched_ext、还原全�
 | 档案 / 工具 | 路径 | 核心内容 |
 | --- | --- | --- |
 | **v6.0 零硬限频重构与多轮 A/B 验收报告** | [docs/V6_NOCLAMP_REFACTOR_REPORT.md](docs/V6_NOCLAMP_REFACTOR_REPORT.md) | 硬限频移除清单、Phase 1 甜点扫描、中枢状态机、Scene 核心分配与 Iter-1~3 实机对比 |
+| **输入法调度根因修复与 NoActive 省电配置报告** | [docs/NOACTIVE_AND_IME_OPTIMIZATION.md](docs/NOACTIVE_AND_IME_OPTIMIZATION.md) | `SCX_OPS_ENQ_LAST` 444ms 滞留根除、`ime_tgid` 保障、120 用户应用冻结评估与 `noactive_sync.sh` |
 | **交互式极客湾能效看板** | **[https://mingzun09.github.io/FeatherTune/](https://mingzun09.github.io/FeatherTune/)** | 零外链交互网站：极客湾性能-功耗曲线、缓存阶梯、8×8 矩阵、A/B 对照与高清图库 |
 | **SM8850 CPU 架构与功耗优化全量报告** | [docs/SM8850_CPU_POWER_REPORT.md](docs/SM8850_CPU_POWER_REPORT.md) | 2+6 全大核架构、完整 OPP 表、单核/多核/延迟/8×8 矩阵实测与三段甜点表征 |
 | **一加 15 `sched_ext` 主调度调研与设计** | [docs/SCHED_EXT_v5.md](docs/SCHED_EXT_v5.md) | 调度方案横向对比、全场景矩阵、异构调频推导与观测体系 |

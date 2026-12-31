@@ -291,14 +291,26 @@ static __always_inline u32 classify_task(struct task_struct *p, struct ft_task_c
     if (flags & PF_KTHREAD)
         return FT_TIER_FG;
 
-    /* 4. 后台分组或低优先级 batch（nice >= 10 -> static_prio >= 130）严格压在 BG */
-    if (tier == FT_TIER_BG || (sprio >= 130 && !(cfg->fg_tgid && tgid == cfg->fg_tgid)))
+    /* 4. 后台分组或低优先级 batch（nice >= 10 -> static_prio >= 130）严格压在 BG；
+     * 前台应用与当前活跃输入法（ime_tgid）绝不因子线程 nice>=10 被降入 BG，杜绝锁反转卡顿 */
+    bool is_fg_app = (cfg->fg_tgid && tgid == cfg->fg_tgid);
+    bool is_ime_app = (cfg->ime_tgid && tgid == cfg->ime_tgid);
+    if (tier == FT_TIER_BG || (sprio >= 130 && !is_fg_app && !is_ime_app))
         return FT_TIER_BG;
 
-    /* 5. 前台应用关键线程 / 主线程 / 交互突发线程晋升 CRIT */
-    bool is_fg_app = (cfg->fg_tgid && tgid == cfg->fg_tgid);
+    /* 5. 前台应用与输入法关键线程 / 主线程 / 交互突发线程晋升 CRIT */
     if (tctx && tctx->comm_crit)
         return FT_TIER_CRIT;
+    if (is_ime_app) {
+        /* 输入法主 UI 线程及高优线程常驻 CRIT（不因长文本/候选词排版 >2ms 掉队），
+         * 词库/Binder IPC 线程在交互或短突发期同步获 CRIT 保障，其余线程保持 FG 绝不降 BG */
+        if (BPF_CORE_READ(p, pid) == (s32)tgid || sprio <= 112)
+            return FT_TIER_CRIT;
+        if (sprio <= 120 && (cfg->interactive ||
+            (tctx && tctx->ewma_run_ns > 0 && tctx->ewma_run_ns <= (4000ULL * NS_PER_US))))
+            return FT_TIER_CRIT;
+        return FT_TIER_FG;
+    }
     if (is_fg_app) {
         /* 前台主线程 (pid == tgid) 在交互/启动/游戏期直接归 CRIT */
         if (BPF_CORE_READ(p, pid) == (s32)tgid && (cfg->interactive || cfg->launching || cfg->mode == FT_MODE_GAME))
@@ -644,12 +656,45 @@ void BPF_STRUCT_OPS(feather_enqueue, struct task_struct *p, u64 enq_flags)
     scx_bpf_dispatch_vtime(p, dsq, slice, vtime, enq_flags);
 
     /*
-     * O(1) 位图抢占（仿 hmbird_II hb_cpupri）+ 100us 抢占保护门槛：
+     * O(1) 空闲消费核唤醒（彻底根除任务滞留自定义 DSQ 而合法核处于 swapper 深睡的百毫秒级卡顿）：
+     *   仅在目标 DSQ 的合法消费簇内检查空闲位图，日常不惊动超大核，确保零滞留同时保住大核深睡。
+     */
+    u64 busy_mask = tier_cpu_mask[FT_TIER_CRIT] | tier_cpu_mask[FT_TIER_FG] | tier_cpu_mask[FT_TIER_BG];
+    u64 kick_mask = 0;
+    if (dsq == FT_DSQ_BG) {
+        kick_mask = allowed & (cfg->bg_mask ?: cfg->perf_mask);
+    } else if (dsq == FT_DSQ_PRIME) {
+        kick_mask = allowed & (allow_prime ? cfg->prime_mask : cfg->perf_mask);
+    } else if (dsq == FT_DSQ_PERF) {
+        kick_mask = allowed & cfg->perf_mask;
+    } else {
+        /* FT_DSQ_CRIT: 优先唤醒性能簇空闲核；仅全忙或启动/游戏/满速/积压>=4 才唤醒超大核 */
+        kick_mask = allowed & cfg->perf_mask;
+        if (!(kick_mask & ~busy_mask) && allow_prime &&
+            (cfg->launching || cfg->mode == FT_MODE_GAME || cfg->mode == FT_MODE_PERF ||
+             scx_bpf_dsq_nr_queued(FT_DSQ_CRIT) >= 4)) {
+            kick_mask = allowed & cfg->prime_mask;
+        }
+    }
+    u64 idle_cand = kick_mask & ~busy_mask;
+    if (idle_cand) {
+        u32 ic = ctz16_u64(idle_cand);
+        scx_bpf_kick_cpu((s32)ic, SCX_KICK_IDLE);
+        return;
+    }
+
+    /*
+     * O(1) 位图抢占（仿 hmbird_II hb_cpupri）+ 抢占保护门槛：
      *   1. 优先 O(1) 直接抢占正在跑 FT_TIER_BG 的核（不保护后台任务）；
-     *   2. 其次在交互/游戏期 O(1) 查找 FT_TIER_FG 核（最多试探 2 颗），若目标核任务刚起跑 < 100us
-     *      则触发保护跳过，防止上下文切换风暴与 L1/L2 缓存失配。
+     *   2. 其次在交互/游戏期 O(1) 查找 FT_TIER_FG 核（最多试探 2 颗）；对输入法/前台/SF 关键任务
+     *      使用更紧凑的 40us 保护窗（普通 CRIT 为 100us），减少打字与渲染唤醒被误跳过。
      */
     if (tier == FT_TIER_CRIT && cfg->preempt_crit) {
+        u32 p_tgid = BPF_CORE_READ(p, tgid);
+        bool urgent_crit = (cfg->ime_tgid && p_tgid == cfg->ime_tgid) ||
+                           (cfg->sf_tgid && p_tgid == cfg->sf_tgid) ||
+                           (cfg->fg_tgid && p_tgid == cfg->fg_tgid);
+        u64 prot_ns = (urgent_crit && cfg->interactive) ? 40000ULL : PREEMPT_PROTECT_NS;
         u64 elig = allowed & (allow_prime ? cfg->all_mask : cfg->perf_mask);
         s32 victim = -1;
 
@@ -660,7 +705,7 @@ void BPF_STRUCT_OPS(feather_enqueue, struct task_struct *p, u64 enq_flags)
             if (cc && cc->cur_tier == FT_TIER_BG)
                 victim = (s32)c;
         }
-        if (victim < 0 && (cfg->interactive || cfg->mode == FT_MODE_GAME)) {
+        if (victim < 0 && (cfg->interactive || cfg->mode == FT_MODE_GAME || urgent_crit)) {
             u64 fg_cand = elig & tier_cpu_mask[FT_TIER_FG];
             if (fg_cand) {
                 u64 now = bpf_ktime_get_ns();
@@ -669,7 +714,7 @@ void BPF_STRUCT_OPS(feather_enqueue, struct task_struct *p, u64 enq_flags)
                 struct ft_cpu_ctx *cc1 = get_cpu_ctx((s32)c1);
                 if (cc1 && cc1->cur_tier == FT_TIER_FG) {
                     if (cc1->run_start_ns > 0 && now > cc1->run_start_ns &&
-                        (now - cc1->run_start_ns) < PREEMPT_PROTECT_NS) {
+                        (now - cc1->run_start_ns) < prot_ns) {
                         protected_hit = true;
                     } else {
                         victim = (s32)c1;
@@ -682,7 +727,7 @@ void BPF_STRUCT_OPS(feather_enqueue, struct task_struct *p, u64 enq_flags)
                         struct ft_cpu_ctx *cc2 = get_cpu_ctx((s32)c2);
                         if (cc2 && cc2->cur_tier == FT_TIER_FG) {
                             if (cc2->run_start_ns > 0 && now > cc2->run_start_ns &&
-                                (now - cc2->run_start_ns) < PREEMPT_PROTECT_NS) {
+                                (now - cc2->run_start_ns) < prot_ns) {
                                 protected_hit = true;
                             } else {
                                 victim = (s32)c2;
@@ -1097,7 +1142,9 @@ struct sched_ext_ops feather_ops = {
     .enable      = (void *)feather_enable,
     .init        = (void *)feather_init,
     .exit        = (void *)feather_exit,
-    .flags       = SCX_OPS_KEEP_BUILTIN_IDLE | SCX_OPS_ENQ_LAST,
+    /* 移除 SCX_OPS_ENQ_LAST：单核仅剩当前任务时直接续片继续执行，彻底消除每 4ms tick
+     * 触发 R+ -> swapper 假空闲切换及大核上输入法/UI 任务滞留百毫秒的缺陷 */
+    .flags       = SCX_OPS_KEEP_BUILTIN_IDLE,
     .timeout_ms  = 5000,
     .name        = "feather_scx",
 };

@@ -69,7 +69,7 @@ for raw in sys.stdin:
             sys.stdout.write("err=bad_cg\n")
     elif line.startswith("cfg "):
         parts = line.split()[1:]
-        if 24 <= len(parts) <= 25:
+        if 24 <= len(parts) <= 26:
             sys.stdout.write("ok=cfg\n")
         else:
             sys.stdout.write("err=bad_cfg\n")
@@ -169,10 +169,13 @@ class FakeScxEnv:
             write_text(self.cpuctl / g / "cpu.uclamp.max", "max\n")
 
         write_text(self.proc / "sys/kernel/random/boot_id", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n")
-        # SurfaceFlinger process
+        # SurfaceFlinger & active IME process
         write_text(self.proc / "900/comm", "surfaceflinger\n")
         write_text(self.proc / "900/cmdline", "/system/bin/surfaceflinger\0")
         write_text(self.proc / "900/oom_score_adj", "-1000\n")
+        write_text(self.proc / "950/comm", "method.sogouoem\n")
+        write_text(self.proc / "950/cmdline", "com.sohu.inputmethod.sogouoem\0")
+        write_text(self.proc / "950/oom_score_adj", "100\n")
 
         # Mock scx_feather binary
         self.scx_log = tmp / "scx_mock.log"
@@ -184,10 +187,13 @@ class FakeScxEnv:
         # Fake CLI tools
         self.fakebin = tmp / "fakebin"
         self.fakebin.mkdir()
-        for t in ("dumpsys", "settings", "getprop", "pm"):
+        for t in ("dumpsys", "getprop", "pm"):
             p = self.fakebin / t
             write_text(p, "#!/bin/sh\nexit 0\n")
             p.chmod(0o755)
+        sp = self.fakebin / "settings"
+        write_text(sp, '#!/bin/sh\n[ "$3" = "default_input_method" ] && echo "com.sohu.inputmethod.sogouoem/.SogouIME"\nexit 0\n')
+        sp.chmod(0o755)
 
         # Default v6.0 configs (no rules.conf)
         for name in ("config.ini", "games.conf", "corealloc.conf", "apps.conf", "labels.conf"):
@@ -298,6 +304,7 @@ class ScxRegressions(unittest.TestCase):
         self.assertEqual(fields[2], "f")     # bg_mask CPU0..3
         self.assertEqual(fields[4], "8")     # nr_cpus
         self.assertEqual(fields[24], "762")  # perf_cpu_cap SM8850 policy0
+        self.assertEqual(fields[25], "950")  # active IME tgid (com.sohu.inputmethod.sogouoem)
 
         # UNIX socket scx command works; no webui.token created; feather.md records SCX attach
         body = self.cli("scx")

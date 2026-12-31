@@ -9,7 +9,7 @@ if ! command -v abort >/dev/null 2>&1; then
   return 1 2>/dev/null || exit 1
 fi
 [ -n "${MODPATH:-}" ] || abort "MODPATH 为空，安装环境异常"
-ui_print "- 羽量调校 FeatherTune v6.0.0"
+ui_print "- 羽量调校 FeatherTune v6.0.1"
 ABI=$(getprop ro.product.cpu.abi 2>/dev/null)
 SDK=$(getprop ro.build.version.sdk 2>/dev/null)
 [ "$ABI" = "arm64-v8a" ] || abort "仅支持 arm64-v8a；当前 ABI: ${ABI:-unknown}"
@@ -144,6 +144,10 @@ fi
 rm -f "$DATA/webui.token" "$DATA/feather.log" "$DATA/feather.log.1" 2>/dev/null
 [ -e "$DATA/feather.md" ] || touch "$DATA/feather.md" 2>/dev/null
 rm -f "$DATA/stop" 2>/dev/null
+# 自动识别当前系统环境是否存在 NoActive（/data/system/NoActive_????????），存在则备份并释放协同配置
+if [ -x "$MODPATH/bin/noactive_sync.sh" ] && [ -f "$MODPATH/etc/noactive_policy.conf" ]; then
+  sh "$MODPATH/bin/noactive_sync.sh" --install
+fi
 ui_print "- 安装完成，重启后生效；也可运行 bin/ctl.sh start"
 ui_print "- KernelSU / SukiSU / APatch: 管理器 WebUI（零网络端口）；运行日志: $DATA/feather.md"
 # 不 exit：交还安装器完成清理

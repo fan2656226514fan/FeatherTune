@@ -176,7 +176,7 @@ int main(int argc, char **argv)
             c.perf_cpu_cap = 1024;
             int n = sscanf(
                 line + 4,
-                "%llx %llx %llx %llx %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u",
+                "%llx %llx %llx %llx %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u",
                 (unsigned long long *)&c.perf_mask,
                 (unsigned long long *)&c.prime_mask,
                 (unsigned long long *)&c.bg_mask,
@@ -188,9 +188,9 @@ int main(int argc, char **argv)
                 &c.touch_floor, &c.launch_floor, &c.util_margin_pct,
                 &c.prime_util_thresh, &c.compact_enable,
                 &c.thermal_headroom, &c.preempt_crit, &c.low_batt,
-                &c.perf_cpu_cap
+                &c.perf_cpu_cap, &c.ime_tgid
             );
-            if (n < 24 || n > 25) {
+            if (n < 24 || n > 26) {
                 reply("err=bad_cfg\n");
                 continue;
             }

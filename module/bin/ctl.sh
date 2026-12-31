@@ -5,6 +5,7 @@ MODDIR=${BINDIR%/*}
 export FEATHER_MODDIR="$MODDIR" FEATHER_WEBROOT="$MODDIR/webroot"
 case "${1:-}" in
   start|stop|restart) exec sh "$MODDIR/service.sh" "$1" ;;
+  noactive) shift; exec sh "$BINDIR/noactive_sync.sh" "$@" ;;
 esac
 [ -x "$BINDIR/feather" ] || { echo "err=no_binary" >&2; exit 1; }
 exec "$BINDIR/feather" "$@"
