@@ -40,6 +40,8 @@ jobs:
 
       - name: Packaging guards & zip build
         run: |
+          # noactive_sync.sh 使用 Android 的 /data/local/tmp 作为临时目录
+          sudo mkdir -p /data/local/tmp && sudo chmod 1777 /data/local/tmp
           python3 tools/build_info.py
           python3 -m unittest tests.test_packaging
           python3 build.py
