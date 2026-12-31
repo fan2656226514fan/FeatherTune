@@ -623,8 +623,9 @@ fn build_cfg_line(now: Instant) -> String {
     };
 
     let (mut perf_cap, mut prime_cap, mut bg_cap, touch_floor, launch_floor, util_margin_pct) = match mode_id {
-        1 => (shift_cap(62), shift_cap(52), 260u32, 340u32, 620u32, 112u32), // battery
-        2 => (shift_cap(58), 0u32, 220u32, 0u32, 0u32, 108u32),               // sleep：彻底封停超大核
+        // battery：精准锚定 SM8850 低频极省电甜点（policy0 ~2.11GHz@0.16W / policy6 ~1.86GHz@0.40W）
+        1 => (shift_cap(58), shift_cap(40), 220u32, 340u32, 620u32, 110u32),
+        2 => (shift_cap(54), 0u32, 200u32, 0u32, 0u32, 106u32),               // sleep：彻底封停超大核
         3 => (1024u32, 1024u32, 300u32, 560u32, 880u32, 125u32),              // game (scx)
         4 => (1024u32, 1024u32, 380u32, 560u32, 880u32, 125u32),              // perf
         5 => {
@@ -637,22 +638,29 @@ fn build_cfg_line(now: Instant) -> String {
             ((ap as u32 * 1024) / 100, (apr as u32 * 1024) / 100, 300u32, 440u32, 760u32, 118u32)
         }
         _ => {
-            // daily：交互/启动完全释放上限，冷启动给足 860 保底冲刺首帧，离手收紧高频尾段
-            if interactive {
-                (1024u32, 1024u32, 280u32, 440u32, 860u32, 120u32)
+            // daily（SM8850 实测甜点对齐）：
+            //   - 冷启动窗口 (launching)：双簇 100% 全放开 + launch_floor=860 极速首帧；
+            //   - 日常触控交互 (interactive && !launching)：性能簇全放开 (3.63GHz@1.32W)，超大核封顶
+            //     79% (~3.65GHz@1.65W) 切掉 3.97–4.61GHz (2.79–5.37W) 指数能耗悬崖，省电 69% 且零掉帧；
+            //   - 离手空闲：精准对齐 policy0 2.50GHz (69%, V_rel=1.23) / policy6 2.30GHz (50%, V_rel=1.10) 甜点。
+            if launching {
+                (1024u32, 1024u32, 260u32, 440u32, 860u32, 120u32)
+            } else if interactive {
+                (1024u32, 810u32, 240u32, 420u32, 860u32, 118u32)
             } else {
-                (shift_cap(74), shift_cap(64), 260u32, 420u32, 820u32, 115u32)
+                (shift_cap(69), shift_cap(50), 230u32, 400u32, 820u32, 114u32)
             }
         }
     };
 
-    // 超大核晋升阈值（受 scx_prime_bias 0..100 调节：0=720 最省电，50=540 均衡，100=360 最激进）
+    // 超大核晋升阈值（面向 SM8850 全大核 2+6 标定：policy0 同 IPC 且能效高 2.39x，
+    // 受 scx_prime_bias 0..100 调节：0=840 最省电，50=680 均衡，100=520 激进；游戏/满速期下调 140）
     let bias = st().c.scx_prime_bias.clamp(0, 100);
-    let mut prime_thresh = (720 - bias * 360 / 100).clamp(280, 900) as u32;
+    let mut prime_thresh = (840 - bias * 320 / 100).clamp(320, 920) as u32;
     if mode_id == 3 || mode_id == 4 {
-        prime_thresh = prime_thresh.saturating_sub(100).max(260);
+        prime_thresh = prime_thresh.saturating_sub(140).max(280);
     } else if mode_id == 1 || low_batt != 0 {
-        prime_thresh = (prime_thresh + 180).min(920);
+        prime_thresh = (prime_thresh + 140).min(940);
     }
 
     // 热裕量闭环：优先收紧高功耗超大核并抬高晋升门槛，最后平滑收敛性能簇

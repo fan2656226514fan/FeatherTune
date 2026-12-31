@@ -4,7 +4,13 @@
 
 ## v5.0.0 · 2026-12-31
 
-彻底移除旧版 Google ADPF 调度代码、临时属性与配置，全面重构为 **Linux 6.12 `sched_ext`（`scx_feather`）主调度引擎 + WALT/EAS 无损回退 + 一加风驰零冲突协同**，并在一加 15（`PLK110` / ColorOS 17 / `6.12.69`）完成全链路实机 `ftrace` / `gfxinfo` / 深睡 / 功耗与并发 A/B 验证：
+彻底移除旧版 Google ADPF 调度代码、临时属性与配置，全面重构为 **Linux 6.12 `sched_ext`（`scx_feather`）主调度引擎 + WALT/EAS 无损回退 + 一加风驰零冲突协同**，并完成 **Snapdragon SM8850（一加 15）全核硬件表征、甜点频段标定与极客湾风格能效研究归档**：
+
+- **SM8850 全核硅片标定与甜点功耗优化（R5 实机验收）**（[`rust/scx.rs`](rust/scx.rs)、[`scx/scx_feather.bpf.c`](scx/scx_feather.bpf.c)、[`tools/sm8850_microbench.c`](tools/sm8850_microbench.c)）：
+  - 基于一加 15 实测三段甜点与 3.65 GHz 超大核悬崖：`daily` 拆分为三态（`launching` 保持 100%/100%，日常触控交互超大核封顶 `79% / ~3.65GHz` 切除 `3.97–4.61GHz` 指数功耗悬崖，离手锚定 `2.50G / 2.30G`），`battery` 对齐 `2.11G / 1.86G`；
+  - 面向全大核 2+6 拓扑（性能簇同 IPC 且能效高 `2.39×`、跨簇延迟 `179.4ns = 4.2×`）将默认 `prime_thresh` 由 `540` 抬至 `680`、持续门槛 `3ms → 4ms`，禁止交互期普通 `FG` 跨簇溢出超大核，收紧 `DSQ_CRIT` 窃取门槛 `2 → 3`；
+  - 修复 `PF_KTHREAD` 误升 `CRIT` 与静态空闲 24ms `hold_until_ns` 泄漏，实机亮屏静止 `policy0` 均频下降 `46.0%`（`992.7 → 536.5 MHz`、`88.5%` 深睡），超大核静止唤醒降 `88.2%`，4 路后台并发滑动掉帧降至 `0.11%`（`P95 9ms / P99 12ms`）且放电电流降 `~600 mW`；
+  - 新增全量研究档案 [docs/SM8850_CPU_POWER_REPORT.md](docs/SM8850_CPU_POWER_REPORT.md)、更新 [docs/HMBIRD.md](docs/HMBIRD.md)（含 60s 和平精英 165FPS 动态剖析）、新增 [docs/CORE_ALLOCATION_RESEARCH.md](docs/CORE_ALLOCATION_RESEARCH.md)、5 张 240 DPI 极客湾图表（`docs/assets/`）、结构化实测数据（`docs/data/`）以及零外链 GitHub Pages 交互预览看板（[docs/index.html](docs/index.html)）。
 
 - **彻底剔除 Google ADPF**：
   - 删除 `rust/adpf.rs`、`docs/ADPF_v3.md`、`tests/test_adpf_regressions.py`；

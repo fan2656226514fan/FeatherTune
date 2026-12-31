@@ -1,0 +1,903 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FeatherTune · Snapdragon SM8850 (一加 15) 极客湾风格 CPU 能效与调度研究看板</title>
+  <meta name="description" content="Snapdragon SM8850 (Oryon Gen 3 2+6) 全核性能-功耗能效曲线、反预取缓存阶梯、8x8 核间一致性矩阵与 FeatherTune Linux 6.12 sched_ext 实机 A/B 验证看板。" />
+  <style>
+    :root, [data-theme="dark"] {
+      --bg: #0b111a;
+      --surface: #131c2a;
+      --surface-2: #192436;
+      --border: #263449;
+      --fg: #f1f5f9;
+      --muted: #94a3b8;
+      --primary: #38bdf8;
+      --primary-fg: #082f49;
+      --coral: #fb7185;
+      --emerald: #34d399;
+      --amber: #fbbf24;
+      --violet: #a78bfa;
+      --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+      --cell-good: rgba(52, 211, 153, 0.20);
+      --cell-bad: rgba(251, 113, 133, 0.24);
+    }
+    [data-theme="light"] {
+      --bg: #f4f7fb;
+      --surface: #ffffff;
+      --surface-2: #eef3f9;
+      --border: #d5e0ec;
+      --fg: #0f172a;
+      --muted: #475569;
+      --primary: #0284c7;
+      --primary-fg: #ffffff;
+      --coral: #e11d48;
+      --emerald: #059669;
+      --amber: #d97706;
+      --violet: #7c3aed;
+      --shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+      --cell-good: rgba(5, 150, 105, 0.16);
+      --cell-bad: rgba(225, 29, 72, 0.16);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+      font-size: 14px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--primary); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+    .wrap { max-width: 1240px; margin: 0 auto; padding: 20px 16px 48px; }
+    .header {
+      display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between;
+      gap: 14px; padding-bottom: 18px; border-bottom: 1px solid var(--border);
+    }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+    .badge {
+      font-size: 12px; font-weight: 600; padding: 3px 9px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--surface); color: var(--muted);
+    }
+    .badge.accent { background: var(--primary); color: var(--primary-fg); border-color: transparent; }
+    .badge.green { color: var(--emerald); border-color: rgba(52, 211, 153, 0.4); }
+    h1 { margin: 0 0 6px; font-size: clamp(20px, 2.8vw, 28px); letter-spacing: -0.02em; }
+    .sub { margin: 0; font-size: 13px; color: var(--muted); }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 7px 13px; border-radius: 9px; font-size: 12px; font-weight: 600;
+      border: 1px solid var(--border); background: var(--surface); color: var(--fg);
+      cursor: pointer; transition: border-color .15s, background .15s;
+    }
+    .btn:hover { border-color: var(--primary); text-decoration: none; }
+    .btn.primary { background: var(--primary); color: var(--primary-fg); border-color: transparent; }
+
+    .kpi-grid {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px; margin: 18px 0;
+    }
+    @media (max-width: 900px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 520px) { .kpi-grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 15px 16px; box-shadow: var(--shadow);
+    }
+    .kpi-label { font-size: 12px; color: var(--muted); }
+    .kpi-val { font-size: 20px; font-weight: 800; font-family: ui-monospace, Consolas, monospace; margin: 4px 0 2px; }
+    .kpi-val small { font-size: 12px; font-weight: 500; color: var(--muted); }
+    .kpi-note { font-size: 12px; color: var(--muted); }
+    .c-good { color: var(--emerald); }
+    .c-warn { color: var(--amber); }
+    .c-bad { color: var(--coral); }
+    .c-pri { color: var(--primary); }
+
+    .tabs {
+      display: flex; gap: 6px; overflow-x: auto; white-space: nowrap;
+      border-bottom: 1px solid var(--border); margin: 18px 0 16px; padding-bottom: 0;
+    }
+    .tab-btn {
+      padding: 10px 15px; font-size: 13px; font-weight: 600; cursor: pointer;
+      background: transparent; color: var(--muted); border: none;
+      border-bottom: 2px solid transparent; border-radius: 8px 8px 0 0;
+      transition: color .15s, background .15s;
+    }
+    .tab-btn:hover { color: var(--fg); }
+    .tab-btn.active {
+      color: var(--primary); border-bottom-color: var(--primary); background: var(--surface);
+    }
+    .panel { display: none; }
+    .panel.active { display: block; }
+
+    .toolbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 10px; margin-bottom: 14px; padding: 11px 14px;
+      border-radius: 12px; background: var(--surface); border: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .btn-group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .pill {
+      padding: 5px 11px; border-radius: 8px; border: 1px solid var(--border);
+      background: transparent; color: var(--muted); font-size: 12px; cursor: pointer;
+    }
+    .pill:hover { color: var(--fg); border-color: var(--primary); }
+    .pill.active {
+      background: var(--primary); color: var(--primary-fg);
+      border-color: var(--primary); font-weight: 700;
+    }
+    .chk-row { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; }
+    .chk-row label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+
+    .grid-3 { display: grid; grid-template-columns: 2fr 1fr; gap: 14px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+    .grid-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    @media (max-width: 980px) { .grid-3, .grid-2, .grid-cards { grid-template-columns: 1fr; } .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 520px) { .grid-4 { grid-template-columns: 1fr; } }
+
+    .canvas-box { position: relative; width: 100%; overflow-x: auto; }
+    canvas { display: block; width: 100%; height: 400px; }
+    .tooltip {
+      display: none; pointer-events: none; position: absolute; z-index: 30;
+      min-width: 205px; padding: 9px 11px; border-radius: 10px;
+      background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow);
+      font-family: ui-monospace, Consolas, monospace; font-size: 12px; line-height: 1.5;
+    }
+    .sweet-box {
+      padding: 11px 12px; border-radius: 10px; border: 1px solid var(--border);
+      background: var(--surface-2); margin-bottom: 10px; font-size: 12px;
+    }
+    .sweet-head { display: flex; justify-content: space-between; font-weight: 700; margin-bottom: 4px; }
+    .mono { font-family: ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+
+    .tbl-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { padding: 8px 9px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; text-align: left; white-space: nowrap; }
+    .r { text-align: right; }
+    .c { text-align: center; }
+    .mat-sep-top { border-top: 2px solid var(--amber) !important; }
+    .mat-sep-left { border-left: 2px solid var(--amber) !important; }
+    .mat-good { background: var(--cell-good); }
+    .mat-bad { background: var(--cell-bad); font-weight: 700; }
+
+    .gallery { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    @media (max-width: 820px) { .gallery { grid-template-columns: 1fr; } }
+    .fig-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      overflow: hidden; cursor: zoom-in; transition: transform .15s, border-color .15s;
+    }
+    .fig-card:hover { border-color: var(--primary); transform: translateY(-2px); }
+    .fig-card img { width: 100%; display: block; height: auto; }
+    .fig-cap { padding: 10px 12px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--border); }
+    .fig-cap strong { color: var(--fg); display: block; margin-bottom: 2px; font-size: 13px; }
+
+    .lightbox {
+      display: none; position: fixed; inset: 0; z-index: 99;
+      background: rgba(5, 9, 16, 0.88); padding: 20px; align-items: center; justify-content: center;
+      cursor: zoom-out;
+    }
+    .lightbox.open { display: flex; }
+    .lightbox img { max-width: 96vw; max-height: 92vh; border-radius: 10px; border: 1px solid var(--border); }
+
+    footer {
+      margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--border);
+      display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px;
+      font-size: 12px; color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <!-- Header -->
+    <header class="header">
+      <div>
+        <div class="badges">
+          <span class="badge accent">SM8850 · Oryon Gen 3</span>
+          <span class="badge">OnePlus 15 (PLK110) · Linux 6.12.69</span>
+          <span class="badge green">FeatherTune v5.0 · sched_ext</span>
+        </div>
+        <h1>SM8850 CPU 性能-能效曲线与 FeatherTune 实机研究看板</h1>
+        <p class="sub">极客湾范式实机标定（无混叠 5.6s 稳态 + 短突发全频扫描）· 零外链纯原生页面 · 鼠标悬停查看各 OPP 精确参数</p>
+      </div>
+      <div class="actions">
+        <a class="btn primary" href="https://github.com/mingzun09/FeatherTune/blob/main/docs/SM8850_CPU_POWER_REPORT.md" target="_blank" rel="noopener">完整研究报告</a>
+        <a class="btn" href="https://github.com/mingzun09/FeatherTune" target="_blank" rel="noopener">GitHub 仓库</a>
+        <a class="btn" href="https://github.com/mingzun09/FeatherTune/releases" target="_blank" rel="noopener">Releases 下载</a>
+        <button id="theme-btn" class="btn" type="button">切换浅色</button>
+      </div>
+    </header>
+
+    <!-- KPI Strip -->
+    <section class="kpi-grid">
+      <div class="card">
+        <div class="kpi-label">单核峰值 / 悬崖增量功耗</div>
+        <div class="kpi-val">24.44 GOPS <small>@ 4.61G</small></div>
+        <div class="kpi-note c-bad">单核 ΔP = 5.37 W（4.6 GOPS/W，54.4℃）</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">性能簇 6T 黄金甜点</div>
+        <div class="kpi-val">66.7–78.7 <small>GOPS</small></div>
+        <div class="kpi-note c-good">2.11–2.50G · 同功耗胜超大核 2.39×</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">核间延迟断层 &amp; 私有缓冲</div>
+        <div class="kpi-val">179.4 ns <small>(4.2×)</small></div>
+        <div class="kpi-note c-warn">跨簇 vs 簇内 42.5ns · 超大核 512 KiB 缓冲</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">FeatherTune 甜点优化 (R5)</div>
+        <div class="kpi-val c-good">静止均频 -46%</div>
+        <div class="kpi-note">并发掉帧 0.11% · 后台功耗降 ~600 mW</div>
+      </div>
+    </section>
+
+    <!-- Navigation Tabs -->
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="curve">1. 极客湾能效曲线 &amp; 甜点</button>
+      <button class="tab-btn" data-tab="cache">2. 缓存与内存延迟阶梯</button>
+      <button class="tab-btn" data-tab="matrix">3. 8×8 核间通信 &amp; 多核扩展</button>
+      <button class="tab-btn" data-tab="ab">4. FeatherTune 优化前后 A/B</button>
+      <button class="tab-btn" data-tab="archive">5. 高清原图、档案与 JSON 数据</button>
+    </nav>
+
+    <!-- TAB 1: Geekerwan Curves -->
+    <section id="panel-curve" class="panel active">
+      <div class="toolbar">
+        <div class="btn-group">
+          <span style="color:var(--muted);font-weight:600;">图表模式：</span>
+          <button class="pill active" data-cmode="sc_pp">单核 性能-功耗 (GOPS vs ΔP)</button>
+          <button class="pill" data-cmode="mc_pp">多核簇 性能-功耗 (6T vs 2T)</button>
+          <button class="pill" data-cmode="freq_eff">频率-能效比 &amp; 等效电压 V_rel</button>
+        </div>
+        <div class="chk-row">
+          <label><input id="chk-sweet" type="checkbox" checked /> 甜点/悬崖分区</label>
+          <label><input id="chk-iso" type="checkbox" checked /> 等能效参考线</label>
+        </div>
+      </div>
+
+      <div class="grid-3">
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+            <strong id="curve-title" style="font-size:14px;">单核性能-功耗曲线（极客湾范式：越靠左上能效越高）</strong>
+            <span class="mono" style="font-size:12px;color:var(--muted);">悬停点位查看详参</span>
+          </div>
+          <div class="canvas-box">
+            <canvas id="cv-curve"></canvas>
+            <div id="tip-curve" class="tooltip"></div>
+          </div>
+          <p class="sub" style="margin-top:8px;font-size:12px;">
+            注：高通 EPSS/CPR 固件对 Linux 隐藏逐 OPP 原始 mV 电压；等效相对电压 <code>V_rel = √[(ΔP/f)/(ΔP0/f0)]</code> 由稳态功耗反推。5.6s 稳态扫描覆盖至 ColorOS URCC 桌面持续上限（3.03/3.13 GHz），高频段 3.63 / 3.97 / 4.61 GHz 采自同温 2.0s 未限频短突发新刷新采样。
+          </p>
+        </div>
+
+        <div class="card">
+          <strong style="font-size:14px;display:block;margin-bottom:10px;">SM8850 三段甜点频率速查</strong>
+          <div class="sweet-box">
+            <div class="sweet-head"><span class="c-good">① 低频极省电段</span><span class="mono">V_rel 1.00–1.09</span></div>
+            <div class="mono">性能簇 P0：0.79 – 1.44 GHz (34.2–39.8 G/W)</div>
+            <div class="mono">超大核 P6：1.13 – 1.86 GHz (13.9–15.6 G/W)</div>
+            <div style="color:var(--muted);margin-top:4px;">适用：待机阅读、视频硬解、低电量省电、轻量高刷游戏（实测和平精英 165FPS 原厂风驰将超大核稳在 1.13–1.27 GHz）。</div>
+          </div>
+          <div class="sweet-box">
+            <div class="sweet-head"><span class="c-pri">② 中频黄金均衡段</span><span class="mono">V_rel 1.10–1.28</span></div>
+            <div class="mono">性能簇 P0：1.79 – 2.50 GHz (24.7–30.0 G/W)</div>
+            <div class="mono">超大核 P6：2.23 – 3.13 GHz (10.2–13.0 G/W)</div>
+            <div style="color:var(--muted);margin-top:4px;">适用：120Hz 日常滑动、多任务并发、导航；FeatherTune 日常离手精确锚定 2.50G / 2.30G。</div>
+          </div>
+          <div class="sweet-box" style="margin-bottom:0;">
+            <div class="sweet-head"><span class="c-bad">③ 高频边界 / 悬崖区</span><span class="mono">V_rel 1.41–2.07</span></div>
+            <div class="mono">性能簇 P0：2.61 – 3.63 GHz（单核 1.82 W）</div>
+            <div class="mono">超大核 P6：3.65G 边界；3.97–4.61G 悬崖（3.92→5.37 W）</div>
+            <div style="color:var(--muted);margin-top:4px;">适用：仅冷启动 500ms 冲刺与游戏重载；日常触控交互在 3.65 GHz 封顶可切除 69% 超大核峰值功耗。</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: Cache Latency -->
+    <section id="panel-cache" class="panel">
+      <div class="toolbar">
+        <div class="btn-group">
+          <span style="color:var(--muted);font-weight:600;">测试方法与单位：</span>
+          <button class="pill active" data-lmode="antidmp_ns">反硬件预取 Anti-DMP (ns)</button>
+          <button class="pill" data-lmode="raw_ns">经典指针追逐 Raw (ns)</button>
+          <button class="pill" data-lmode="raw_cyc">经典指针追逐 (CPU Cycles)</button>
+        </div>
+        <span class="mono" style="color:var(--muted);">锁频：CPU0 = 3.0336 GHz · CPU6 = 3.6480 GHz · N=3 中位数</span>
+      </div>
+      <div class="card">
+        <div class="canvas-box">
+          <canvas id="cv-cache"></canvas>
+          <div id="tip-cache" class="tooltip"></div>
+        </div>
+        <div class="grid-4" style="margin-top:14px;">
+          <div class="sweet-box" style="margin:0;">
+            <strong>性能核 L1D = 64 KiB</strong>
+            <div class="mono" style="margin-top:3px;">1.00 ns (3.0c) → 96K 跳 4.72 ns</div>
+            <div style="color:var(--muted);">Sattolo 随机指针追逐明确拐点</div>
+          </div>
+          <div class="sweet-box" style="margin:0;">
+            <strong class="c-bad">超大核 512 KiB 私有缓冲</strong>
+            <div class="mono" style="margin-top:3px;">16–512K 恒定 0.83–0.99 ns (3.0–3.6c)</div>
+            <div style="color:var(--muted);">反预取 XOR 仍稳在 1.67–1.85 ns</div>
+          </div>
+          <div class="sweet-box" style="margin:0;">
+            <strong>12 MiB 共享簇 L2 → 8 MiB SLC</strong>
+            <div class="mono" style="margin-top:3px;">无私有 L3 · 12–16 MiB 溢出至 LLCC</div>
+            <div style="color:var(--muted);">LLCC 9 档 282–1350 MHz</div>
+          </div>
+          <div class="sweet-box" style="margin:0;">
+            <strong class="c-pri">LPDDR5X-10666 DRAM</strong>
+            <div class="mono" style="margin-top:3px;">64 MiB：C6 85.2ns vs C0 121.1ns</div>
+            <div style="color:var(--muted);">超大核延迟低 30%，带宽 50.6 GB/s</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: 8x8 Matrix & Multicore -->
+    <section id="panel-matrix" class="panel">
+      <div class="grid-2">
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+            <strong style="font-size:14px;">8×8 物理核间缓存一致性单程延迟矩阵 (ns)</strong>
+            <span class="mono" style="font-size:12px;color:var(--muted);">64B 原子 ping-pong · N=3</span>
+          </div>
+          <div class="tbl-wrap"><table id="tbl-mat" class="mono c"></table></div>
+          <p class="sub" style="margin-top:10px;font-size:12px;">
+            性能簇内 (C0–5)：<strong>42.5 ns</strong> [37.9..48.7] · 超大核簇内 (C6↔7)：<strong>33.8 ns</strong> · 跨簇 (C0–5 ↔ C6–7)：<strong class="c-warn">179.4 ns (4.22×–5.31×)</strong>
+          </p>
+        </div>
+
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+            <strong style="font-size:14px;">多核与跨簇扩展实测（3.63 / 4.61 GHz 锁频）</strong>
+            <span class="mono" style="font-size:12px;color:var(--muted);">N=3 中位数</span>
+          </div>
+          <div class="tbl-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>核心拓扑组合</th>
+                  <th class="r">计算 (GOPS)</th>
+                  <th class="r">扩展比</th>
+                  <th class="r">STREAM (GB/s)</th>
+                  <th class="r">混合 (Mops/s)</th>
+                </tr>
+              </thead>
+              <tbody id="tbl-mc" class="mono"></tbody>
+            </table>
+          </div>
+          <p class="sub" style="margin-top:10px;font-size:12px;">
+            <strong>微观洞察</strong>：纯计算 6T 性能簇达 <code>114.26 GOPS</code>（5.99× 线性）且能效胜 2T 超大核 2.39×；而 16 MiB 随机混合负载下 2T 超大核（<code>141.23 Mops/s</code>）反超 6T 性能簇（<code>110.43 Mops/s</code>），直接印证超大核 512 KiB 私有缓冲与低 30% DRAM 延迟优势。
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: FeatherTune A/B -->
+    <section id="panel-ab" class="panel">
+      <div class="card" style="margin-bottom:14px;">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
+          <strong style="font-size:14px;">FeatherTune 甜点与跨簇协同优化：一加 15 实机 A/B 全指标验收</strong>
+          <span class="mono" style="font-size:12px;color:var(--muted);">PLK110 · ColorOS 17 · 壳温 19.7–20.5℃ · tools/bench_scx_ab.sh</span>
+        </div>
+        <div class="tbl-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>场景与验证指标</th>
+                <th class="r">原厂 WALT</th>
+                <th class="r">优化前 v5.0 (R3)</th>
+                <th class="r">甜点优化 v5.0+ (R5)</th>
+                <th class="r">相对 R3 / 原厂收益</th>
+              </tr>
+            </thead>
+            <tbody id="tbl-ab"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="grid-cards">
+        <div class="card">
+          <strong class="c-pri" style="display:block;margin-bottom:6px;">改造 1 · 锚定三段甜点与 3.65G 封顶</strong>
+          <p class="sub" style="font-size:12px;"><code>rust/scx.rs</code>：冷启动窗口 <code>launching</code> 保持 100%/100%；日常触控交互超大核封顶 79%（<code>~3.65 GHz</code>）切除 <code>3.97–4.61 GHz (3.92→5.37 W)</code> 悬崖；离手锚定 <code>2.50G / 2.30G</code>，省电档对齐 <code>2.11G / 1.86G</code>。</p>
+        </div>
+        <div class="card">
+          <strong class="c-good" style="display:block;margin-bottom:6px;">改造 2 · 抑制 179.4ns 跨簇迁移与大核误唤醒</strong>
+          <p class="sub" style="font-size:12px;"><code>scx_feather.bpf.c</code> + <code>rust/scx.rs</code>：SM8850 全大核 <code>prime_thresh</code> 由 540 升至 680、持续门限 3ms→4ms；禁止交互期普通 FG 溢出超大核，<code>DSQ_CRIT</code> 窃取门槛 2→3；<code>PF_KTHREAD</code> 归 FG 不再误升 CRIT。</p>
+        </div>
+        <div class="card">
+          <strong class="c-warn" style="display:block;margin-bottom:6px;">改造 3 · 精准帧间保频与拐点裕量收敛</strong>
+          <p class="sub" style="font-size:12px;"><code>scx_feather.bpf.c</code>：24ms <code>hold_until_ns</code> 仅在交互或活跃渲染帧触发，息手静态空闲即刻清零（静止均频 <code>993→536 MHz</code>，深睡 <code>88.5%</code>）；<code>asym_margin_pct</code> 过 50% 负载后平滑收敛至 <code>108–114%</code>。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: High-DPI Gallery & Archive Downloads -->
+    <section id="panel-archive" class="panel">
+      <div class="card" style="margin-bottom:14px;">
+        <strong style="font-size:14px;display:block;margin-bottom:10px;">研究档案与可复现原始数据索引</strong>
+        <div class="btn-group">
+          <a class="btn primary" href="https://github.com/mingzun09/FeatherTune/blob/main/docs/SM8850_CPU_POWER_REPORT.md" target="_blank" rel="noopener">SM8850 架构与功耗优化全量报告</a>
+          <a class="btn" href="https://github.com/mingzun09/FeatherTune/blob/main/docs/SCHED_EXT_v5.md" target="_blank" rel="noopener">sched_ext v5 主调度调研与验证</a>
+          <a class="btn" href="https://github.com/mingzun09/FeatherTune/blob/main/docs/HMBIRD.md" target="_blank" rel="noopener">一加风驰 hmbird_II 深度剖析（含 60s 和平精英实测）</a>
+          <a class="btn" href="https://github.com/mingzun09/FeatherTune/blob/main/docs/CORE_ALLOCATION_RESEARCH.md" target="_blank" rel="noopener">核心分配架构调研</a>
+          <a class="btn" href="data/verified_data.json" target="_blank" rel="noopener">下载 verified_data.json (77 KB)</a>
+          <a class="btn" href="data/ab_compare.json" target="_blank" rel="noopener">下载 ab_compare.json (4 KB)</a>
+        </div>
+      </div>
+
+      <div class="gallery">
+        <div class="fig-card" data-zoom="assets/chart_geekerwan_perf_power.png">
+          <img src="assets/chart_geekerwan_perf_power.png" alt="SM8850 极客湾风格性能-功耗曲线" loading="lazy" />
+          <div class="fig-cap"><strong>图 1 · SM8850 性能-功耗曲线（极客湾范式）</strong>单核全频段（含 3.97–4.61G 悬崖）与 6T 性能簇 vs 2T 超大核簇同功耗对比（点击放大）</div>
+        </div>
+        <div class="fig-card" data-zoom="assets/chart_geekerwan_freq_eff.png">
+          <img src="assets/chart_geekerwan_freq_eff.png" alt="SM8850 DVFS 频点能效与等效电压拐点" loading="lazy" />
+          <div class="fig-cap"><strong>图 2 · DVFS 频点能效与等效电压 V_rel 扫描</strong>标注低频极省电、中频黄金均衡、高频边界三段甜点与 3.65G 封顶点（点击放大）</div>
+        </div>
+        <div class="fig-card" data-zoom="assets/chart_cache_latency.png">
+          <img src="assets/chart_cache_latency.png" alt="SM8850 缓存与内存延迟阶梯" loading="lazy" />
+          <div class="fig-cap"><strong>图 3 · 反预取缓存与内存延迟阶梯（16 KiB → 64 MiB）</strong>实证超大核 512 KiB 私有缓冲、12 MiB 共享 L2、8 MiB SLC 与 LPDDR5X（点击放大）</div>
+        </div>
+        <div class="fig-card" data-zoom="assets/chart_intercore_8x8.png">
+          <img src="assets/chart_intercore_8x8.png" alt="8x8 物理核间一致性热力图与多核扩展" loading="lazy" />
+          <div class="fig-cap"><strong>图 4 · 8×8 核间一致性热力图与多核扩展</strong>簇内 33.8–42.5 ns vs 跨簇 179.4 ns（4.2×）及 1T–8T 算力/带宽扩展（点击放大）</div>
+        </div>
+        <div class="fig-card" style="grid-column: 1 / -1;" data-zoom="assets/chart_feathertune_ab.png">
+          <img src="assets/chart_feathertune_ab.png" alt="FeatherTune 优化前后一加 15 实机 A/B 对比" loading="lazy" />
+          <div class="fig-cap"><strong>图 5 · FeatherTune 项目 SM8850 甜点优化前后实机 A/B 对比</strong>原厂 WALT vs v5.0 基线 (R3) vs 甜点优化终版 (R5) 全场景对照（点击放大）</div>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <span>FeatherTune · 面向 Snapdragon SM8850 的开源 Linux 6.12 <code>sched_ext</code> 调度研究与模块（GPL-3.0 / BPF GPL-2.0-only）</span>
+      <span>原始微基准：<a href="https://github.com/mingzun09/FeatherTune/blob/main/tools/sm8850_microbench.c" target="_blank" rel="noopener">tools/sm8850_microbench.c</a> · <a href="https://github.com/mingzun09/FeatherTune/blob/main/tools/bench_scx_ab.sh" target="_blank" rel="noopener">tools/bench_scx_ab.sh</a></span>
+    </footer>
+  </div>
+
+  <!-- Lightbox -->
+  <div id="lightbox" class="lightbox" role="dialog" aria-label="图片放大预览">
+    <img id="lb-img" src="" alt="放大图表" />
+  </div>
+
+  <script>
+    const SC_P0 = [
+      { f: 787.2,  gops: 4.07,  dp: 0.11, eff: 36.4, vrel: 1.00, t: 25.1, src: "5.6s 稳态" },
+      { f: 1113.6, gops: 5.83,  dp: 0.26, eff: 22.8, vrel: 1.27, t: 26.2, src: "5.6s 稳态" },
+      { f: 1440.0, gops: 7.53,  dp: 0.34, eff: 21.8, vrel: 1.30, t: 25.8, src: "5.6s 稳态" },
+      { f: 1785.6, gops: 9.38,  dp: 0.45, eff: 21.1, vrel: 1.32, t: 27.0, src: "5.6s 稳态" },
+      { f: 2112.0, gops: 11.12, dp: 0.57, eff: 19.5, vrel: 1.38, t: 30.1, src: "5.6s 稳态" },
+      { f: 2611.2, gops: 13.70, dp: 0.96, eff: 14.3, vrel: 1.60, t: 32.4, src: "5.6s 稳态" },
+      { f: 2899.2, gops: 15.25, dp: 1.20, eff: 12.7, vrel: 1.71, t: 33.2, src: "5.6s 稳态" },
+      { f: 3033.6, gops: 15.99, dp: 1.27, eff: 12.6, vrel: 1.72, t: 33.2, src: "5.6s URCC 封顶" },
+      { f: 3628.8, gops: 19.17, dp: 1.82, eff: 10.6, vrel: 1.88, t: 42.0, src: "2.0s 短突发" }
+    ];
+    const SC_P6 = [
+      { f: 768.0,  gops: 4.04,  dp: 0.21, eff: 19.4, vrel: 1.00, t: 26.6, src: "2.0s 短突发" },
+      { f: 1132.8, gops: 5.98,  dp: 0.42, eff: 14.4, vrel: 1.16, t: 27.8, src: "5.6s 稳态" },
+      { f: 1497.6, gops: 7.94,  dp: 0.58, eff: 13.8, vrel: 1.19, t: 28.1, src: "5.6s 稳态" },
+      { f: 1862.4, gops: 9.88,  dp: 1.04, eff: 9.5,  vrel: 1.43, t: 29.7, src: "5.6s 稳态" },
+      { f: 2227.2, gops: 11.82, dp: 1.12, eff: 10.5, vrel: 1.36, t: 30.8, src: "5.6s 稳态" },
+      { f: 2668.8, gops: 14.16, dp: 1.32, eff: 10.7, vrel: 1.35, t: 32.4, src: "5.6s 稳态" },
+      { f: 3129.6, gops: 16.61, dp: 1.79, eff: 9.3,  vrel: 1.45, t: 35.5, src: "5.6s URCC 封顶" },
+      { f: 3974.4, gops: 21.09, dp: 3.92, eff: 5.4,  vrel: 1.91, t: 42.4, src: "2.0s 短突发" },
+      { f: 4608.0, gops: 24.44, dp: 5.37, eff: 4.6,  vrel: 2.07, t: 54.4, src: "2.0s 短突发" }
+    ];
+    const MC_P0 = [
+      { f: 787.2,  gops: 24.25, dp: 0.61, eff: 39.8, vrel: 1.00, t: 28.9, src: "6T 5.6s 稳态" },
+      { f: 1113.6, gops: 34.73, dp: 0.94, eff: 37.1, vrel: 1.04, t: 30.8, src: "6T 5.6s 稳态" },
+      { f: 1440.0, gops: 44.99, dp: 1.32, eff: 34.2, vrel: 1.09, t: 33.2, src: "6T 5.6s 稳态" },
+      { f: 1785.6, gops: 56.13, dp: 1.87, eff: 30.0, vrel: 1.16, t: 36.3, src: "6T 5.6s 稳态" },
+      { f: 2112.0, gops: 66.70, dp: 2.41, eff: 27.6, vrel: 1.21, t: 40.1, src: "6T 5.6s 稳态" },
+      { f: 2496.0, gops: 78.68, dp: 3.18, eff: 24.7, vrel: 1.28, t: 45.5, src: "6T 5.6s 稳态" },
+      { f: 2899.2, gops: 91.42, dp: 4.46, eff: 20.5, vrel: 1.41, t: 53.6, src: "6T 5.6s 稳态" },
+      { f: 3033.6, gops: 95.91, dp: 5.19, eff: 18.5, vrel: 1.49, t: 59.8, src: "6T URCC 封顶" }
+    ];
+    const MC_P6 = [
+      { f: 1132.8, gops: 12.01, dp: 0.77, eff: 15.6, vrel: 1.00, t: 32.0, src: "2T 5.6s 稳态" },
+      { f: 1497.6, gops: 15.90, dp: 1.04, eff: 15.2, vrel: 1.01, t: 32.8, src: "2T 5.6s 稳态" },
+      { f: 1862.4, gops: 19.78, dp: 1.42, eff: 13.9, vrel: 1.06, t: 34.7, src: "2T 5.6s 稳态" },
+      { f: 2227.2, gops: 23.67, dp: 1.83, eff: 13.0, vrel: 1.10, t: 37.0, src: "2T 5.6s 稳态" },
+      { f: 2668.8, gops: 28.36, dp: 2.47, eff: 11.5, vrel: 1.17, t: 40.9, src: "2T 5.6s 稳态" },
+      { f: 3129.6, gops: 33.27, dp: 3.25, eff: 10.2, vrel: 1.24, t: 46.7, src: "2T URCC 封顶" }
+    ];
+
+    const LAT_ANTIDMP = {
+      kb: [16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 1024, 4096, 8192, 12288, 16384, 32768, 65536],
+      c0: [1.99, 1.99, 1.99, 2.00, 6.26, 7.25, 7.51, 7.83, 8.31, 8.17, 8.67, 10.16, 13.78, 21.18, 34.79, 100.67, 126.76],
+      c6: [1.68, 1.67, 1.72, 1.72, 1.69, 1.80, 1.83, 1.83, 1.84, 1.85, 5.24, 8.29, 13.84, 26.83, 47.38, 75.99, 85.85]
+    };
+    const LAT_RAW = {
+      kb: [16, 32, 48, 64, 96, 128, 192, 256, 512, 1024, 2048, 4096, 6144, 8192, 12288, 16384, 24576, 32768, 65536],
+      c0_ns: [1.00, 0.99, 0.99, 1.01, 4.72, 5.88, 6.32, 6.73, 6.87, 8.34, 10.43, 12.53, 11.57, 11.92, 25.38, 35.34, 84.81, 100.59, 121.07],
+      c6_ns: [0.83, 0.85, 0.85, 0.85, 0.87, 0.93, 0.99, 0.93, 0.89, 4.29, 6.99, 7.68, 8.01, 10.86, 23.89, 45.63, 67.93, 74.99, 85.16],
+      c0_c:  [3.0,  3.0,  3.0,  3.1,  14.3, 17.9, 19.2, 20.4, 20.8, 25.3, 31.6, 38.0, 35.1, 36.2, 77.0, 107.2, 257.3, 305.2, 367.3],
+      c6_c:  [3.0,  3.1,  3.1,  3.1,  3.2,  3.4,  3.6,  3.4,  3.3,  15.7, 25.5, 28.0, 29.2, 39.6, 87.1, 166.4, 247.8, 273.6, 310.7]
+    };
+
+    const MAT_8X8 = [
+      [0.0,   46.2, 41.9, 40.8, 37.9, 42.5, 182.5, 180.6],
+      [46.2,  0.0,  41.1, 44.0, 48.7, 43.2, 180.6, 179.3],
+      [41.9,  41.1, 0.0,  39.3, 45.7, 41.4, 177.5, 178.5],
+      [40.8,  44.0, 39.3, 0.0,  46.0, 42.4, 178.4, 175.8],
+      [37.9,  48.7, 45.7, 46.0, 0.0,  47.6, 185.2, 179.6],
+      [42.5,  43.2, 41.4, 42.4, 47.6, 0.0,  179.9, 171.9],
+      [182.5, 180.6, 177.5, 178.4, 185.2, 179.9, 0.0, 33.8],
+      [180.6, 179.3, 178.5, 175.8, 179.6, 171.9, 33.8, 0.0]
+    ];
+
+    const MC_ROWS = [
+      ["1T 性能核 (CPU0)", "19.08", "1.00×", "40.40", "72.63"],
+      ["2T 性能核 (CPU0-1)", "38.37", "2.01×", "40.44", "63.46"],
+      ["4T 性能核 (CPU0-3)", "76.75", "4.02×", "40.75", "74.12"],
+      ["6T 性能簇满载 (CPU0-5)", "114.26", "5.99×", "39.15", "110.43"],
+      ["1T 超大核 (CPU6)", "24.47", "1.00×", "50.58", "78.45"],
+      ["2T 超大核簇 (CPU6-7)", "46.77", "1.91×", "44.18", "141.23"],
+      ["4T 跨簇组合 (0,1,6,7)", "76.51", "—", "45.70", "125.93"],
+      ["8T 全核满载 (CPU0-7)", "151.47", "—", "44.69", "144.28"]
+    ];
+
+    const AB_ROWS = [
+      ["亮屏静止 · P0 加权均频 (MHz)", "453.6", "992.7", "536.5", "较 R3 -46.0%", true],
+      ["亮屏静止 · P0 深睡占比 (%)", "79.4%", "76.7%", "88.5%", "较 R3 +11.8pp / 原厂 +9.1pp", true],
+      ["亮屏静止 · P6 均频 / 唤醒次", "768M / 7", "1028M / 655", "777M / 77", "唤醒较 R3 -88.2%", true],
+      ["亮屏静止 · 电池净电流均值 (越负越省)", "-167.3 mA", "-150.2 mA", "-168.0 mA", "较 R3 省 ~143 mW", true],
+      ["交互滑动 · 帧时间 P95 / P99 (ms)", "10 / 14", "13 / 14", "12 / 14", "P95 较 R3 -1ms, Slow UI=0", true],
+      ["交互滑动 · 迁移总数 / 跨簇迁移", "10202 / 1", "6333 / 195", "5097 / 162", "较原厂 -50.0% / 跨簇 -16.9%", true],
+      ["交互滑动 · P0 深睡 / DVFS 频次", "40.8% / 1610/s", "42.8% / 507/s", "45.3% / 623/s", "深睡 +4.5pp / 抖动 -61.3%", true],
+      ["4路后台并发 · 掉帧率 / P95 / P99", "0.12% / 8 / 11", "0.23% / 10 / 13", "0.11% / 9 / 12", "全面优于 R3，掉帧优于原厂", true],
+      ["4路后台并发 · 高输入延迟帧", "1667", "1698", "1261", "较 R3 -25.7% / 原厂 -24.4%", true],
+      ["4路后台并发 · P0 均频 / 深睡", "2362M / 0.0%", "1875M / 19.8%", "1762M / 20.7%", "较原厂 -25.4% / R3 -6.0%", true],
+      ["4路后台并发 · 跨簇迁移 / P6 唤醒", "1 / 165", "1634 / 3138", "1062 / 2145", "跨簇 -35.0% / 唤醒 -31.6%", true],
+      ["4路后台并发 · 结温 / 电池结束电流", "36.3℃ / +156mA", "38.2℃ / +146mA", "35.5℃ / +71mA", "较 R3 低 2.7℃ / 省 ~600 mW", true],
+      ["冷启动 · Settings / 计算器中位数", "154 / 177 ms", "160 / 199 ms", "158 / 198 ms", "均优于 R3，无感知退化", false],
+      ["4T 1GB SHA-256 持续算力耗时", "590 ms", "300 ms", "290 ms", "快于原厂 2.03×，均频更低", true],
+      ["全程 BPF 超大核总调度 / 饥饿计数", "—", "39309 / 1263", "19738 / 971", "大核 -49.8% / 饥饿 -23.1%", true]
+    ];
+
+    let activeTab = "curve", curveMode = "sc_pp", latMode = "antidmp_ns";
+    let curveHits = [], cacheHits = [];
+
+    function colors() {
+      const cs = getComputedStyle(document.documentElement);
+      const g = k => cs.getPropertyValue(k).trim();
+      return {
+        fg: g("--fg"), muted: g("--muted"), border: g("--border"), surface: g("--surface"),
+        pri: g("--primary"), coral: g("--coral"), em: g("--emerald"), amb: g("--amber"),
+        light: document.documentElement.getAttribute("data-theme") === "light"
+      };
+    }
+
+    function prepCanvas(el) {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const rect = el.getBoundingClientRect();
+      const w = Math.max(320, Math.floor(rect.width)), h = Math.max(300, Math.floor(rect.height));
+      el.width = w * dpr; el.height = h * dpr;
+      const ctx = el.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      return { ctx, w, h };
+    }
+
+    function drawCurve() {
+      const el = document.getElementById("cv-curve");
+      if (!el || !el.offsetParent) return;
+      const { ctx, w, h } = prepCanvas(el);
+      const C = colors();
+      const showSweet = document.getElementById("chk-sweet").checked;
+      const showIso = document.getElementById("chk-iso").checked;
+      ctx.clearRect(0, 0, w, h);
+      curveHits = [];
+
+      const pad = { l: 58, r: curveMode === "freq_eff" ? 58 : 26, t: 30, b: 44 };
+      const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+      let xMin = 0, xMax = 5.9, yMin = 0, yMax = 28, xl = "", yl = "";
+      const title = document.getElementById("curve-title");
+      if (curveMode === "sc_pp") {
+        title.textContent = "单核性能-功耗曲线（极客湾范式：越靠左上能效越高）";
+        xMin = 0; xMax = 5.9; yMin = 0; yMax = 28; xl = "单核增量系统功耗 ΔP (W)"; yl = "单核算力 (GOPS)";
+      } else if (curveMode === "mc_pp") {
+        title.textContent = "多核簇性能-功耗曲线（6T 性能簇 vs 2T 超大核簇，5.6s 稳态）";
+        xMin = 0; xMax = 5.8; yMin = 0; yMax = 108; xl = "簇增量系统功耗 ΔP (W)"; yl = "簇总算力 (GOPS)";
+      } else {
+        title.textContent = "频率-能效比与相对等效电压 V_rel 扫描";
+        xMin = 0.65; xMax = 4.75; yMin = 0; yMax = 45; xl = "核心运行频率 (GHz)"; yl = "能效比 (GOPS / W)";
+      }
+      const sx = v => pad.l + ((v - xMin) / (xMax - xMin)) * pw;
+      const sy = v => pad.t + ph - ((v - yMin) / (yMax - yMin)) * ph;
+
+      if (showSweet) {
+        if (curveMode === "sc_pp") {
+          ctx.fillStyle = C.light ? "rgba(225,29,72,0.08)" : "rgba(251,113,133,0.11)";
+          ctx.fillRect(sx(2.15), pad.t, sx(xMax) - sx(2.15), ph);
+          ctx.fillStyle = C.coral; ctx.font = "600 12px sans-serif"; ctx.textAlign = "center";
+          ctx.fillText("3.97–4.61 GHz 能耗悬崖区 (日常交互切除)", (sx(2.15) + sx(xMax)) / 2, pad.t + ph - 14);
+        } else if (curveMode === "mc_pp") {
+          ctx.fillStyle = C.light ? "rgba(5,150,105,0.08)" : "rgba(52,211,153,0.10)";
+          ctx.fillRect(sx(1.25), pad.t, sx(3.25) - sx(1.25), ph);
+          ctx.fillStyle = C.em; ctx.font = "600 12px sans-serif"; ctx.textAlign = "center";
+          ctx.fillText("6T 性能簇黄金均衡甜点 (1.44–2.50G)", (sx(1.25) + sx(3.25)) / 2, pad.t + 18);
+        } else {
+          ctx.fillStyle = C.light ? "rgba(5,150,105,0.08)" : "rgba(52,211,153,0.10)";
+          ctx.fillRect(sx(0.75), pad.t, sx(1.50) - sx(0.75), ph);
+          ctx.fillStyle = C.light ? "rgba(2,132,199,0.08)" : "rgba(56,189,248,0.10)";
+          ctx.fillRect(sx(1.75), pad.t, sx(2.55) - sx(1.75), ph);
+          ctx.fillStyle = C.light ? "rgba(225,29,72,0.08)" : "rgba(251,113,133,0.10)";
+          ctx.fillRect(sx(3.65), pad.t, sx(4.70) - sx(3.65), ph);
+        }
+      }
+
+      ctx.strokeStyle = C.border; ctx.lineWidth = 0.85; ctx.setLineDash([3, 3]);
+      for (let i = 0; i <= 5; i++) {
+        const yv = yMin + ((yMax - yMin) * i) / 5, y = sy(yv);
+        ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
+        ctx.fillStyle = C.muted; ctx.font = "12px monospace"; ctx.textAlign = "right";
+        ctx.fillText(yv.toFixed(0), pad.l - 8, y + 4);
+      }
+      for (let i = 0; i <= 6; i++) {
+        const xv = xMin + ((xMax - xMin) * i) / 6, x = sx(xv);
+        ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ph); ctx.stroke();
+        ctx.fillStyle = C.muted; ctx.font = "12px monospace"; ctx.textAlign = "center";
+        ctx.fillText(xv.toFixed(1), x, pad.t + ph + 18);
+      }
+      ctx.setLineDash([]);
+
+      if (showIso && curveMode !== "freq_eff") {
+        const rays = curveMode === "sc_pp" ? [5, 10, 15, 25] : [10, 20, 30];
+        ctx.save(); ctx.strokeStyle = C.muted; ctx.globalAlpha = 0.35; ctx.setLineDash([2, 4]);
+        rays.forEach(k => {
+          const xe = Math.min(xMax, yMax / k), ye = k * xe;
+          ctx.beginPath(); ctx.moveTo(sx(0), sy(0)); ctx.lineTo(sx(xe), sy(ye)); ctx.stroke();
+          ctx.fillStyle = C.muted; ctx.font = "12px monospace"; ctx.textAlign = "right";
+          ctx.fillText(`${k} G/W`, sx(xe) - 4, sy(ye) + 12);
+        });
+        ctx.restore();
+      }
+
+      ctx.fillStyle = C.muted; ctx.font = "12px sans-serif"; ctx.textAlign = "center";
+      ctx.fillText(xl, pad.l + pw / 2, h - 8);
+      ctx.save(); ctx.translate(15, pad.t + ph / 2); ctx.rotate(-Math.PI / 2);
+      ctx.fillText(yl, 0, 0); ctx.restore();
+
+      function line(arr, col, name, xf, yf, dashed) {
+        ctx.save(); ctx.strokeStyle = col; ctx.lineWidth = 2.6;
+        if (dashed) ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        arr.forEach((p, i) => { const x = sx(xf(p)), y = sy(yf(p)); i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y); });
+        ctx.stroke(); ctx.setLineDash([]);
+        arr.forEach(p => {
+          const x = sx(xf(p)), y = sy(yf(p));
+          ctx.fillStyle = col; ctx.beginPath(); ctx.arc(x, y, 4.8, 0, Math.PI * 2); ctx.fill();
+          ctx.strokeStyle = C.surface; ctx.lineWidth = 1.6; ctx.stroke();
+          curveHits.push({ px: x, py: y, pt: p, name, col });
+        });
+        ctx.restore();
+      }
+
+      if (curveMode === "sc_pp") {
+        line(SC_P0, C.pri, "性能核 policy0 (1T)", p => p.dp, p => p.gops, false);
+        line(SC_P6, C.coral, "超大核 policy6 (1T)", p => p.dp, p => p.gops, false);
+      } else if (curveMode === "mc_pp") {
+        line(MC_P0, C.pri, "性能簇 policy0 (6T)", p => p.dp, p => p.gops, false);
+        line(MC_P6, C.coral, "超大核簇 policy6 (2T)", p => p.dp, p => p.gops, false);
+      } else {
+        line(MC_P0, C.em, "性能簇 6T 能效 (GOPS/W)", p => p.f / 1000, p => p.eff, false);
+        line(MC_P6, C.pri, "超大核 2T 能效 (GOPS/W)", p => p.f / 1000, p => p.eff, false);
+        line(SC_P6, C.coral, "超大核 1T 能效 (GOPS/W)", p => p.f / 1000, p => p.eff, true);
+        const syV = v => sy((v / 2.25) * yMax);
+        ctx.save(); ctx.strokeStyle = C.amb; ctx.lineWidth = 2.0; ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        MC_P0.forEach((p, i) => { const x = sx(p.f / 1000), y = syV(p.vrel); i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y); });
+        ctx.stroke(); ctx.setLineDash([]);
+        for (let v = 0; v <= 2.25; v += 0.45) {
+          ctx.fillStyle = C.amb; ctx.font = "12px monospace"; ctx.textAlign = "left";
+          ctx.fillText(v.toFixed(2), w - pad.r + 6, syV(v) + 4);
+        }
+        ctx.restore();
+      }
+
+      const leg = curveMode === "freq_eff"
+        ? [[C.em, "P0 6T 能效"], [C.pri, "P6 2T 能效"], [C.coral, "P6 1T 能效"], [C.amb, "P0 V_rel (右轴)"]]
+        : [[C.pri, curveMode === "sc_pp" ? "性能核 P0 (CPU0-5)" : "性能簇 P0 (6T)"],
+           [C.coral, curveMode === "sc_pp" ? "超大核 P6 (CPU6-7)" : "超大核簇 P6 (2T)"]];
+      let lx = pad.l + 8; ctx.font = "600 12px sans-serif";
+      leg.forEach(([col, lbl]) => {
+        ctx.fillStyle = col; ctx.fillRect(lx, 8, 12, 10);
+        ctx.fillStyle = C.fg; ctx.textAlign = "left"; ctx.fillText(lbl, lx + 16, 17);
+        lx += ctx.measureText(lbl).width + 30;
+      });
+    }
+
+    function drawCache() {
+      const el = document.getElementById("cv-cache");
+      if (!el || !el.offsetParent) return;
+      const { ctx, w, h } = prepCanvas(el);
+      const C = colors();
+      ctx.clearRect(0, 0, w, h);
+      cacheHits = [];
+
+      const pad = { l: 58, r: 24, t: 30, b: 44 };
+      const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+      const isCyc = latMode === "raw_cyc";
+      const ds = latMode === "antidmp_ns" ? LAT_ANTIDMP : LAT_RAW;
+      const y0 = latMode === "antidmp_ns" ? ds.c0 : (isCyc ? ds.c0_c : ds.c0_ns);
+      const y6 = latMode === "antidmp_ns" ? ds.c6 : (isCyc ? ds.c6_c : ds.c6_ns);
+      const yMax = isCyc ? 400 : 140, unit = isCyc ? "Cycles" : "ns";
+      const lMin = Math.log2(16), lMax = Math.log2(65536);
+      const sx = kb => pad.l + ((Math.log2(kb) - lMin) / (lMax - lMin)) * pw;
+      const sy = v => pad.t + ph - (v / yMax) * ph;
+
+      [[16,64,"L1D 64K","rgba(52,211,153,0.10)"],[64,512,"Prime 512K","rgba(251,113,133,0.10)"],
+       [1024,12288,"L2 12MiB","rgba(56,189,248,0.09)"],[12288,24576,"SLC 8MiB","rgba(167,139,250,0.10)"]
+      ].forEach(([a,b,lbl,fill]) => {
+        ctx.fillStyle = fill; ctx.fillRect(sx(a), pad.t, sx(b) - sx(a), ph);
+        ctx.fillStyle = C.muted; ctx.font = "12px sans-serif"; ctx.textAlign = "center";
+        ctx.fillText(lbl, (sx(a) + sx(b)) / 2, pad.t + 16);
+      });
+
+      ctx.strokeStyle = C.border; ctx.lineWidth = 0.85; ctx.setLineDash([3, 3]);
+      for (let i = 0; i <= 5; i++) {
+        const yv = (yMax * i) / 5, y = sy(yv);
+        ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
+        ctx.fillStyle = C.muted; ctx.font = "12px monospace"; ctx.textAlign = "right";
+        ctx.fillText(yv.toFixed(0), pad.l - 8, y + 4);
+      }
+      [[16,"16K"],[64,"64K"],[256,"256K"],[512,"512K"],[1024,"1M"],[4096,"4M"],[12288,"12M"],[32768,"32M"],[65536,"64M"]].forEach(([kb,lbl]) => {
+        const x = sx(kb);
+        ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ph); ctx.stroke();
+        ctx.fillStyle = C.muted; ctx.font = "12px monospace"; ctx.textAlign = "center";
+        ctx.fillText(lbl, x, pad.t + ph + 18);
+      });
+      ctx.setLineDash([]);
+
+      function line(arr, col, label) {
+        ctx.strokeStyle = col; ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ds.kb.forEach((kb, i) => { const x = sx(kb), y = sy(arr[i]); i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y); });
+        ctx.stroke();
+        ds.kb.forEach((kb, i) => {
+          const x = sx(kb), y = sy(arr[i]);
+          ctx.fillStyle = col; ctx.beginPath(); ctx.arc(x, y, 4.3, 0, Math.PI * 2); ctx.fill();
+          cacheHits.push({ px: x, py: y, kb, val: arr[i], unit, label, col });
+        });
+      }
+      line(y0, C.pri, "性能核 CPU0 (@3.03GHz)");
+      line(y6, C.coral, "超大核 CPU6 (@3.65GHz)");
+
+      ctx.fillStyle = C.muted; ctx.font = "12px sans-serif"; ctx.textAlign = "center";
+      ctx.fillText("工作集大小 (Log2 刻度)", pad.l + pw / 2, h - 8);
+      ctx.save(); ctx.translate(16, pad.t + ph / 2); ctx.rotate(-Math.PI / 2);
+      ctx.fillText(`访存延迟 (${unit})`, 0, 0); ctx.restore();
+
+      ctx.fillStyle = C.pri; ctx.fillRect(pad.l + 8, 8, 12, 10);
+      ctx.fillStyle = C.fg; ctx.font = "600 12px sans-serif"; ctx.textAlign = "left";
+      ctx.fillText("性能核 CPU0 (variant=0x2)", pad.l + 24, 17);
+      ctx.fillStyle = C.coral; ctx.fillRect(pad.l + 205, 8, 12, 10);
+      ctx.fillStyle = C.fg; ctx.fillText("超大核 CPU6 (variant=0x3)", pad.l + 221, 17);
+    }
+
+    function initTables() {
+      let mh = "<thead><tr><th>Core</th>";
+      for (let j = 0; j < 8; j++) mh += `<th class="c">C${j}</th>`;
+      mh += "</tr></thead><tbody>";
+      for (let i = 0; i < 8; i++) {
+        const rt = i === 6 ? "mat-sep-top" : "";
+        mh += `<tr class="${rt}"><td style="text-align:left;font-weight:700;">C${i}${i<6?"(P0)":"(P6)"}</td>`;
+        for (let j = 0; j < 8; j++) {
+          const cl = j === 6 ? "mat-sep-left" : "";
+          const v = MAT_8X8[i][j];
+          if (i === j) mh += `<td class="${cl}" style="color:var(--muted);">—</td>`;
+          else mh += `<td class="${cl} ${v < 60 ? "mat-good" : "mat-bad"}">${v.toFixed(1)}</td>`;
+        }
+        mh += "</tr>";
+      }
+      document.getElementById("tbl-mat").innerHTML = mh + "</tbody>";
+
+      document.getElementById("tbl-mc").innerHTML = MC_ROWS.map(r =>
+        `<tr><td style="font-family:inherit;font-weight:600;">${r[0]}</td><td class="r" style="font-weight:700;">${r[1]}</td><td class="r" style="color:var(--muted);">${r[2]}</td><td class="r">${r[3]}</td><td class="r">${r[4]}</td></tr>`
+      ).join("");
+
+      document.getElementById("tbl-ab").innerHTML = AB_ROWS.map(r =>
+        `<tr><td style="font-weight:600;">${r[0]}</td><td class="r mono" style="color:var(--muted);">${r[1]}</td><td class="r mono">${r[2]}</td><td class="r mono" style="font-weight:700;">${r[3]}</td><td class="r mono ${r[5] ? "c-good" : ""}" style="${r[5]?"font-weight:700;":"color:var(--muted);"}">${r[4]}</td></tr>`
+      ).join("");
+    }
+
+    function bindHover(cvId, tipId, getPts, fmt) {
+      const cv = document.getElementById(cvId), tip = document.getElementById(tipId);
+      cv.addEventListener("mousemove", e => {
+        const rect = cv.getBoundingClientRect();
+        const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+        let best = null, bd = 26;
+        for (const p of getPts()) {
+          const d = Math.hypot(p.px - mx, p.py - my);
+          if (d < bd) { bd = d; best = p; }
+        }
+        if (!best) { tip.style.display = "none"; return; }
+        tip.innerHTML = fmt(best);
+        tip.style.display = "block";
+        tip.style.left = Math.min(rect.width - 220, Math.max(8, best.px + 12)) + "px";
+        tip.style.top = Math.max(8, best.py - 72) + "px";
+      });
+      cv.addEventListener("mouseleave", () => { tip.style.display = "none"; });
+    }
+
+    function redraw() {
+      if (activeTab === "curve") drawCurve();
+      if (activeTab === "cache") drawCache();
+    }
+
+    document.querySelectorAll(".tab-btn").forEach(b => b.addEventListener("click", () => {
+      activeTab = b.dataset.tab;
+      document.querySelectorAll(".tab-btn").forEach(x => x.classList.toggle("active", x === b));
+      document.querySelectorAll(".panel").forEach(p => p.classList.toggle("active", p.id === "panel-" + activeTab));
+      redraw();
+    }));
+    document.querySelectorAll("[data-cmode]").forEach(b => b.addEventListener("click", () => {
+      curveMode = b.dataset.cmode;
+      document.querySelectorAll("[data-cmode]").forEach(x => x.classList.toggle("active", x === b));
+      drawCurve();
+    }));
+    document.querySelectorAll("[data-lmode]").forEach(b => b.addEventListener("click", () => {
+      latMode = b.dataset.lmode;
+      document.querySelectorAll("[data-lmode]").forEach(x => x.classList.toggle("active", x === b));
+      drawCache();
+    }));
+    document.getElementById("chk-sweet").addEventListener("change", drawCurve);
+    document.getElementById("chk-iso").addEventListener("change", drawCurve);
+
+    const themeBtn = document.getElementById("theme-btn");
+    function setTheme(t) {
+      document.documentElement.setAttribute("data-theme", t);
+      themeBtn.textContent = t === "dark" ? "切换浅色" : "切换深色";
+      try { localStorage.setItem("ft-pages-theme", t); } catch (_) {}
+      redraw();
+    }
+    themeBtn.addEventListener("click", () => setTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark"));
+    try {
+      const saved = localStorage.getItem("ft-pages-theme");
+      if (saved === "light" || saved === "dark") setTheme(saved);
+    } catch (_) {}
+
+    const lb = document.getElementById("lightbox"), lbImg = document.getElementById("lb-img");
+    document.querySelectorAll("[data-zoom]").forEach(c => c.addEventListener("click", () => {
+      lbImg.src = c.dataset.zoom; lb.classList.add("open");
+    }));
+    lb.addEventListener("click", () => lb.classList.remove("open"));
+    document.addEventListener("keydown", e => { if (e.key === "Escape") lb.classList.remove("open"); });
+
+    bindHover("cv-curve", "tip-curve", () => curveHits, h => {
+      const p = h.pt;
+      return `<div style="font-weight:700;color:${h.col}">${h.name}</div>
+        <div>频率: ${(p.f / 1000).toFixed(3)} GHz (${p.src})</div>
+        <div>算力: ${p.gops.toFixed(2)} GOPS</div>
+        <div>增量功耗 ΔP: ${p.dp.toFixed(2)} W</div>
+        <div>能效比: ${p.eff.toFixed(1)} GOPS/W · V_rel: ${p.vrel.toFixed(2)}</div>
+        <div>CPU 结温: ${p.t.toFixed(1)} ℃</div>`;
+    });
+    bindHover("cv-cache", "tip-cache", () => cacheHits, h => {
+      const sz = h.kb >= 1024 ? `${(h.kb / 1024).toFixed(0)} MiB` : `${h.kb} KiB`;
+      return `<div style="font-weight:700;color:${h.col}">${h.label}</div>
+        <div>工作集: ${sz}</div>
+        <div>中位延迟: ${h.val.toFixed(2)} ${h.unit}</div>`;
+    });
+
+    initTables();
+    redraw();
+    window.addEventListener("resize", redraw);
+  </script>
+</body>
+</html>

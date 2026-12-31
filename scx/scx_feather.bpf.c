@@ -57,11 +57,12 @@ extern bool bpf_cpumask_test_cpu(u32 cpu, const struct cpumask *cpumask) __ksym;
 #define PREEMPT_PROTECT_NS  100000ULL   /* 100 us 抢占保护门槛（借鉴 hmbird_II ColorOS 17），防刚起任务被打断引发缓存抖动 */
 #define BG_STARVE_NS        33333333ULL /* 33.3 ms 后台防饥饿超时轮转（借鉴 hmbird_II DDL_LEVEL4） */
 
-/* 仿 hmbird_II 双曲线 mul_tl (70:90:10) 非对称目标负载裕量查找表（%）：
- * 极轻载保持低裕量省电，中低突发段给 130~134% 快提频，中高负载平滑收敛至 111~114% 防撞功耗墙。 */
+/* 仿 hmbird_II 双曲线 mul_tl (70:90:10) 非对称目标负载裕量查找表（%，经 SM8850 甜点标定）：
+ * 极轻载保持低裕量省电，中低突发段给 127~132% 快提频保滑动跟手，
+ * 跨过 50% 负载（电压拐点）后平滑收敛至 108~114%，把常规中高载稳在 1.79–2.50 GHz 甜点段。 */
 static const u16 asym_margin_pct[16] = {
-    115, 134, 132, 129, 126, 123, 120, 118,
-    116, 115, 114, 113, 112, 112, 111, 111
+    114, 132, 130, 127, 124, 121, 118, 116,
+    114, 112, 111, 110, 109, 109, 108, 108
 };
 
 /* ---- BPF Maps ---- */
@@ -286,12 +287,9 @@ static __always_inline u32 classify_task(struct task_struct *p, struct ft_task_c
             tier = *mapped;
     }
 
-    /* 3. 内核短突发线程归 FG（不可阻塞系统回写/中断底半部），避免进 BG 饥饿 */
-    if (flags & PF_KTHREAD) {
-        if (tctx && tctx->ewma_run_ns > 0 && tctx->ewma_run_ns <= (1500ULL * NS_PER_US))
-            return FT_TIER_CRIT;
+    /* 3. 内核线程归 FG（高于后台队列、绝不饥饿，同时避免把周期 kworker/timer 误升 CRIT 导致空闲保频或惊动超大核） */
+    if (flags & PF_KTHREAD)
         return FT_TIER_FG;
-    }
 
     /* 4. 后台分组或低优先级 batch（nice >= 10 -> static_prio >= 130）严格压在 BG */
     if (tier == FT_TIER_BG || (sprio >= 130 && !(cfg->fg_tgid && tgid == cfg->fg_tgid)))
@@ -402,8 +400,8 @@ static __always_inline void update_cpuperf(s32 cpu, struct ft_cpu_ctx *cctx,
             rel_target = cfg->launch_floor;
         else if (cfg->interactive && rel_target < cfg->touch_floor)
             rel_target = cfg->touch_floor;
-        else if (rel_target < 420 && (cctx->util_ewma >= 140 || (tctx && tctx->ewma_run_ns >= (1500ULL * NS_PER_US))))
-            rel_target = 420; /* 渲染/动画活跃期保底，避免无 evdev 触控或惯性滑动跌至最低档 */
+        else if (rel_target < 440 && (cctx->util_ewma >= 110 || (tctx && tctx->ewma_run_ns >= (1200ULL * NS_PER_US))))
+            rel_target = 440; /* 渲染/动画/惯性滑动活跃期保底，避免离手后惯性帧跌至最低档 */
         /* 排队饥饿自愈：发现关键线程等待超 1.5ms，立即给额外频率裕量 */
         if (tctx && tctx->last_wait_ns > CRIT_STARVE_NS)
             rel_target += 160;
@@ -488,9 +486,9 @@ s32 BPF_STRUCT_OPS(feather_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
     bool allow_prime = (cfg->prime_mask != 0) && (cfg->prime_cap > 0) &&
                        (cfg->mode != FT_MODE_SLEEP) && (tier != FT_TIER_BG);
     bool is_fg_app = (cfg->fg_tgid != 0 && BPF_CORE_READ(p, tgid) == cfg->fg_tgid);
-    /* 仅持续重计算（ewma_run >= 3ms 且高占空比）、冷启动前台或游戏/满速关键线程主动使用超大核，
-     * 杜绝 0.4ms 周期微唤醒频频惊动大核簇（302us 深睡恢复代价 + 2.47x 动态功耗） */
-    bool heavy_sustained = (tctx != NULL && tctx->ewma_run_ns >= (3ULL * NS_PER_MS) && util >= cfg->prime_util_thresh);
+    /* 仅持续重计算（ewma_run >= 4ms 且高占空比）、冷启动前台或游戏/满速关键线程主动使用超大核，
+     * SM8850 实测性能簇同 IPC 且能效高 2.39x，杜绝短突发惊动超大核（302us 深睡唤醒 + 179.4ns 跨簇失配） */
+    bool heavy_sustained = (tctx != NULL && tctx->ewma_run_ns >= (4ULL * NS_PER_MS) && util >= cfg->prime_util_thresh);
     bool want_prime = allow_prime &&
                       (heavy_sustained ||
                        (cfg->launching && (tier == FT_TIER_CRIT || is_fg_app)) ||
@@ -519,9 +517,11 @@ s32 BPF_STRUCT_OPS(feather_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
         if (cpu < 0)
             cpu = pick_idle_in_mask(p, cfg->perf_mask, cfg->nr_cpus, prev_cpu, cfg->compact_enable != 0);
     } else {
-        /* 日常常规/轻载任务优先紧凑落在性能簇；关键线程遇性能簇全忙且允许超大核时再溢出超大核 */
+        /* 日常常规/轻载任务优先紧凑落在性能簇共享 12MiB L2（42.5ns）；
+         * 仅关键线程/冷启动/游戏/满速期在性能簇全忙时溢出超大核，避免普通 FG 任务在触控并发期跨簇抖动（179.4ns） */
         cpu = pick_idle_in_mask(p, cfg->perf_mask, cfg->nr_cpus, prev_cpu, cfg->compact_enable != 0);
-        if (cpu < 0 && allow_prime && (tier == FT_TIER_CRIT || cfg->interactive || cfg->mode == FT_MODE_PERF))
+        if (cpu < 0 && allow_prime &&
+            (tier == FT_TIER_CRIT || cfg->launching || cfg->mode == FT_MODE_GAME || cfg->mode == FT_MODE_PERF))
             cpu = pick_idle_in_mask(p, cfg->prime_mask, cfg->nr_cpus, prev_cpu, false);
     }
 
@@ -693,13 +693,13 @@ void BPF_STRUCT_OPS(feather_dispatch, s32 cpu, struct task_struct *prev)
     bool prime = is_prime_cpu(cpu, cfg);
 
     if (prime) {
-        /* 超大核：优先消化重负载队列；仅当关键队列积压 (>=2) 或启动/游戏/满速期才协助消化 DSQ_CRIT，
-         * 避免日常单个短 UI 帧被跨簇抢走引发 L2 失配与频繁大核唤醒；绝不拉取 DSQ_BG！ */
+        /* 超大核：优先消化重负载队列；SM8850 实测跨簇一致性延迟 179.4ns（为簇内 42.5ns 的 4.2 倍），
+         * 日常仅当关键队列真正积压 (>=3) 或启动/游戏/满速期才跨簇协助消化 DSQ_CRIT；绝不拉取 DSQ_BG！ */
         if (cfg->prime_cap > 0) {
             if (scx_bpf_consume(FT_DSQ_PRIME))
                 return;
             if (cfg->launching || cfg->mode == FT_MODE_GAME || cfg->mode == FT_MODE_PERF ||
-                scx_bpf_dsq_nr_queued(FT_DSQ_CRIT) >= 2) {
+                scx_bpf_dsq_nr_queued(FT_DSQ_CRIT) >= 3) {
                 if (scx_bpf_consume(FT_DSQ_CRIT))
                     return;
             }
@@ -812,8 +812,15 @@ void BPF_STRUCT_OPS(feather_running, struct task_struct *p)
         cctx->cur_tier = tier;
         cctx->last_tier = tier;
         cctx->cur_tgid = BPF_CORE_READ(p, tgid);
-        if (tier == FT_TIER_CRIT || (cfg && cfg->launching))
-            cctx->hold_until_ns = now + (24ULL * NS_PER_MS); /* 24ms (~2~3 帧) 帧间保频防跌频 */
+        /* 交互/冷启动/游戏/满速期，或 CRIT 线程处于活跃渲染/惯性滑动（util>=96 或 run>=1ms）时
+         * 开启 24ms (~2~3 帧) 帧间保频防跌频；静态息手空闲期（kthread 已归 FG、CRIT 无活跃帧）不滞留，
+         * 兼顾 120Hz 惯性滑动 P95/P99 与静止 ~550MHz / 88%+ 深睡。 */
+        bool active_window = cfg && (cfg->interactive || cfg->launching ||
+                                     cfg->mode == FT_MODE_GAME || cfg->mode == FT_MODE_PERF);
+        bool crit_active = (tier == FT_TIER_CRIT) &&
+                           (cctx->util_ewma >= 96 || (tctx && tctx->ewma_run_ns >= (1000ULL * NS_PER_US)));
+        if ((active_window && (tier == FT_TIER_CRIT || cfg->launching)) || crit_active)
+            cctx->hold_until_ns = now + (24ULL * NS_PER_MS);
     }
     cpu_tier_mask_set(cpu, tier);
 

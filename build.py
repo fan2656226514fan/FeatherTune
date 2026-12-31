@@ -204,7 +204,7 @@ def main():
     selected.extend(project / n for n in (
         "tools/build_info.py", "tools/build_arm64.sh", "tools/build_scx.sh",
         "tools/validate_release.sh", "tools/sample.sh",
-        "tools/bench_scx_ab.sh", "tools/parse_bench_ab.py",
+        "tools/bench_scx_ab.sh", "tools/parse_bench_ab.py", "tools/sm8850_microbench.c",
         "tests/run_tests_wsl.sh", "tests/mkfake.sh", "tests/test_policy_regressions.py",
         "tests/test_scx_regressions.py", "tests/test_corealloc_regressions.py",
         "tests/test_web_bridge.py", "tests/test_packaging.py",
