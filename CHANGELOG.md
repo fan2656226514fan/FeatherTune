@@ -7,8 +7,8 @@
 个人 Fork（`fan2656226514fan/FeatherTune`）同步上游 **v6.0.1（`050f8fe`）**，完整继承下方上游 v6.0.1 / v6.0.0 / v5.x / v4.0.0 全部变更，并完成本地适配：
 
 - **更新源与发布切换至本 Fork**：`module/module.prop` 的 `updateJson`、`update.json` 的 `zipUrl`/`changelog`、README 徽章与安装链接、`tests/test_packaging.py` 断言统一指向本 Fork（修正旧版重复仓库路径导致的 404）。
-- **AaTempSpoof v16 共存说明**：v4.0 将控充拆分为 OP15Charge、v5 移除 ADPF、v6 仅保留纯调度（Hub + 弹性 `scx_feather` + Core Allocation），不再写入 `/proc/oplus-votable` 等充电节点，v3.x 的 `cvchg` 强控复位容错 / 自动伪插拔毛刺容错与三项重复功能补丁已随上游架构更替自然退役；`scx` 壳温热裕量外环自动跳过 `emul_temp>0` 注入区，与 AaTempSpoof 壳温伪装共存不冲突。
-- **旧版保留**：AaTempSpoof 兼容版 v3.3.2（含 120W 控充与毛刺状态机）完整保留在 `compat/v3.3.2-aa-tempspoof` 分支与 `local-v3.3.2-compat` / `v3.3.2` 标签，可随时回滚。
+- **与恒压充电模块共存说明**：本机充电控制由独立的「恒压充电控制」模块 `cvchg`（`v2.6.0-beta.1`，OP15Charge 系列）负责。v4.0 将控充拆分、v5 移除 ADPF、v6 仅保留纯调度（Hub + 弹性 `scx_feather` + Core Allocation），本模块不再写入 `/proc/oplus-votable` 等充电/温控节点；壳温/CPU 热裕量外环自动跳过充电模块注入的 `emul_temp>0` 壳温区，避免热裕量致盲，两者同时运行互不冲突。v3.x 的 `cvchg` 强控复位容错 / 自动伪插拔毛刺容错与三项重复功能补丁已随上游架构更替退役。
+- **旧版保留**：旧版 v3.3.2（含 120W 控充）完整保留在 `compat/v3.3.2-legacy` 分支与 `local-v3.3.2-compat` / `v3.3.2` 标签，可随时回滚。
 - **二进制与版本**：保持上游 `v6.0.1` / `versionCode=60001` 与预编译 ARM64 二进制（未改动 `rust/`、`scx/`，源码摘要与二进制绑定校验通过），重新打包发布 `FeatherTune_v6.0.1.zip`。
 
 ## v6.0.1 · 2026-12-31

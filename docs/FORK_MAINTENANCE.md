@@ -5,7 +5,7 @@
 - Fork：`https://github.com/fan2656226514fan/FeatherTune`
 - 上游远端：`upstream = https://github.com/mingzun09/FeatherTune.git`
 - 当前基线：`v6.0.1`（`050f8fe`）+ 本 Fork 元数据/文档适配提交
-- 旧版兼容基线：`compat/v3.3.2-aa-tempspoof` 分支（tag `local-v3.3.2-compat` / `v3.3.2`，基于上游 `66e54ca`）
+- 旧版兼容基线：`compat/v3.3.2-legacy` 分支（tag `local-v3.3.2-compat` / `v3.3.2`，基于上游 `66e54ca`）
 
 ## 本地改动清单（v6.0.1 起）
 
@@ -23,17 +23,19 @@
 
 > 元数据版本号保持上游 `v6.0.1` / `versionCode=60001`，预编译 ARM64 二进制（`module/bin/feather`、`module/bin/scx_feather`）直接沿用上游，`tools/build_info.py` 的源码摘要与二进制哈希绑定校验通过。
 
-## AaTempSpoof v16 兼容说明
+## 与恒压充电模块（cvchg / OP15Charge）共存说明
 
-旧版（v3.3.2 Fork）的本地补丁主要针对 `rust/cvchg.rs` 的 120W 控充：
+本 Fork 的定位是**纯调度模块，与独立恒压充电模块零冲突共存**：本机充电控制由「恒压充电控制」模块 `cvchg`（`v2.6.0-beta.1`，[OP15Charge](https://github.com/mingzun09/OP15Charge) 系列）负责，FeatherTune 只负责 CPU 调度与核心分配，不写入任何充电节点。
+
+- 上游自 **v4.0.0** 起将控充拆分至独立项目 OP15Charge，**v5.0.0** 移除 ADPF 并切换 `sched_ext`，**v6.0.0** 彻底移除硬限频/线程规则/充电控制与 WebUI 网络端口；因此 v6 不再触碰 `/proc/oplus-votable` 等充电/温控节点，不存在与恒压充电模块争抢节点的冲突面。
+- 壳温/CPU 热裕量外环（`rust/scx.rs`）会自动跳过存在 `emul_temp>0` 注入的壳温区（恒压充电/温控模块在充电时可能注入伪壳温），避免热裕量致盲；实测 `scx_thermal_guard=1` 正常工作。
+- 旧版（v3.3.2 Fork）的本地补丁主要针对 `rust/cvchg.rs` 的 120W 控充：
 
 - 外部强控复位容错（`COOL_DOWN/UFCS_CURR/FV_MAX` 的 `force_active` 被 OPLUS 充电栈复位后重新补票、抑制电流凹陷型 `TIMER_RESET`、`fallback_to_ufcs` 放宽）；
 - 自动伪插拔电源毛刺容错（9s 宽限窗、90s 会话保持窗、SVOOC→UFCS 受控回拉）；
-- 删除与 AaTempSpoof 重复的 `cvchg_shell_inject` / `charge_ctrl` 限流 / `cvchg_bypass_buck`。
+- 删除重复的 `cvchg_shell_inject` / `charge_ctrl` 限流 / `cvchg_bypass_buck`。
 
-上游自 **v4.0.0** 起将控充拆分至独立项目 [OP15Charge](https://github.com/mingzun09/OP15Charge)，**v5.0.0** 移除 ADPF 并切换 `sched_ext`，**v6.0.0** 彻底移除硬限频/线程规则/充电控制与 WebUI 网络端口，因此 v6 不再触碰任何充电节点或 `oplus-votable` 强控，与 AaTempSpoof 的伪插拔、控充复位没有冲突面。壳温/CPU 热裕量外环（`rust/scx.rs`）会自动跳过存在 `emul_temp>0` 注入的壳温区，避免被 AaTempSpoof 的壳温伪装致盲——上游已原生兼容。
-
-若后续需要 v3.x 风格的控充版 AaTempSpoof 兼容补丁，请切到 `compat/v3.3.2-aa-tempspoof` 分支（完整保留历史实现与测试），不要往 v6 纯调度主线回移植已删除模块。
+这些补丁已随上游架构更替自然退役；完整历史实现与测试保留在 `compat/v3.3.2-legacy` 分支（tag `local-v3.3.2-compat` / `v3.3.2`），不要往 v6 纯调度主线回移植已删除模块。若上游未来重新引入控充代码，再评估是否恢复旧补丁。
 
 ## 上游更新后的重新适配流程
 
@@ -86,4 +88,4 @@ gh release create vX.Y.Z dist/FeatherTune_vX.Y.Z.zip \
 2. `python -m unittest tests.test_packaging` 全过（含 updateJson、版本同步、静态 ELF、零硬限频/零充电边界检查）。
 3. `python build.py` 成功生成 `dist/FeatherTune_vX.Y.Z.zip`，zip 内 `module/bin/feather` 与 `module/bin/scx_feather` 为静态 AArch64 ELF、脚本为 LF。
 4. 发布后访问 `https://raw.githubusercontent.com/fan2656226514fan/FeatherTune/main/update.json` 返回 200 且 `zipUrl` 可下载。
-5. 真机（PLK110 / ColorOS 17 / KernelSU）刷入后确认 `feather.md` 日志出现 `daemon start`、`scx_feather` 已加载、`scx_thermal_guard` 跳过 `emul_temp>0` 壳温区；与 AaTempSpoof v16 同时启用时无充电/调度冲突。
+5. 真机（PLK110 / ColorOS 17 / KernelSU）刷入后确认 `feather.md` 日志出现 `daemon start`、`scx_feather` 已加载、`scx_thermal_guard` 跳过 `emul_temp>0` 壳温区；与 `cvchg`（恒压充电控制）/ OP15Charge 同时启用并插枪充电时无充电/调度冲突、无 `emul_temp>0` 热裕量致盲。
