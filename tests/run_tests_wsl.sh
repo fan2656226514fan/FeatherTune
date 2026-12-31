@@ -5,7 +5,7 @@
 #    FEATHER_TEST_BIN=/path/feather bash tests/run_tests_wsl.sh
 #  覆盖：拓扑/掩码、前台识别(cgroup+adj)、场景迟滞、启动窗口、触控感知、
 #        温控读回语义、漂移、socket/HTTP、厂商 boost、激进档线程属性、
-#        熄屏/电源键、崩溃回放(还原日志)、充电限流、图标与注入防护、停止标记
+#        熄屏/电源键、崩溃回放(还原日志)、纯调度零控充边界、图标与注入防护、停止标记
 # ============================================================================
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -176,20 +176,25 @@ check "上一次开机的日志被丢弃不回放" 'echo "$out" | grep -q "^rest
 "$BIN" run & DPID=$!
 wait_eval 8 '[ "$(get profile)" = daily ]'
 
-echo "== 12. 充电限流（只降不升）=="
+echo "== 12. 纯调度与去 ADPF 边界（零充电/ADPF 写接口）=="
 PS="$FAKE/sys/class/power_supply/battery"
-"$BIN" set charge_ctrl 1 >/dev/null
-echo 50 > "$PS/capacity"; echo 500 > "$PS/temp"; echo Charging > "$PS/status"
-check "50℃ 到墙 → 75%" 'wait_eval 4 "[ \"\$(rd $PS/constant_charge_current_max)\" = 4500000 ]"' "$(rd $PS/constant_charge_current_max)"
-echo 540 > "$PS/temp"
-check "54℃ → 暂停充电" 'wait_eval 4 "[ \"\$(rd $PS/input_suspend)\" = 1 ]"' "$(rd $PS/input_suspend)"
-echo 440 > "$PS/temp"
-check "回落 → 恢复充电与满电流" 'wait_eval 4 "[ \"\$(rd $PS/input_suspend)\" = 0 ] && [ \"\$(rd $PS/constant_charge_current_max)\" = 6000000 ]"' "$(rd $PS/input_suspend)/$(rd $PS/constant_charge_current_max)"
-echo 520 > "$PS/temp"; sleep 2.5; echo Discharging > "$PS/status"
-check "停止充电 → 还原" 'wait_eval 4 "[ \"\$(rd $PS/constant_charge_current_max)\" = 6000000 ] && [ \"\$(rd $PS/input_suspend)\" = 0 ]"' "$(rd $PS/constant_charge_current_max)"
-"$BIN" set charge_ctrl 0 >/dev/null
-P=$("$BIN" power)
-check "双电芯功率 37.5W" 'echo "$P" | grep -q "cells=2" && echo "$P" | grep -q "37.5W"' "$(echo "$P" | head -2)"
+out=$("$BIN" set charge_ctrl 1)
+check "charge_ctrl 配置键已移除并拒绝" 'echo "$out" | grep -q "err=unknown_key"' "$out"
+out=$("$BIN" set cvchg_enable 1)
+check "cvchg_enable 配置键已移除并拒绝" 'echo "$out" | grep -q "err=unknown_key"' "$out"
+out=$("$BIN" charge)
+check "charge 命令已移除" 'echo "$out" | grep -q "err=unknown_cmd"' "$out"
+out=$("$BIN" set adpf_enable 1)
+check "adpf_enable 配置键已移除并拒绝" 'echo "$out" | grep -q "err=unknown_key"' "$out"
+out=$("$BIN" set prop_sf_adpf 1)
+check "prop_sf_adpf 配置键已移除并拒绝" 'echo "$out" | grep -q "err=unknown_key"' "$out"
+out=$("$BIN" set game_mode adpf)
+check "game_mode=adpf 已移除并拒绝" 'echo "$out" | grep -q "err=bad_value"' "$out"
+out=$("$BIN" adpf)
+check "adpf 命令已移除" 'echo "$out" | grep -q "err=unknown_cmd"' "$out"
+out=$("$BIN" scx)
+check "scx 诊断命令可用" 'echo "$out" | grep -q "^scx "' "$out"
+check "电池限流节点零写入" '[ "$(rd $PS/constant_charge_current_max)" = 6000000 ] && [ "$(rd $PS/input_suspend)" = 0 ]' "$(rd $PS/constant_charge_current_max)/$(rd $PS/input_suspend)"
 
 echo "== 13. HTTP =="
 TOK=$(cat "$DATA/webui.token")

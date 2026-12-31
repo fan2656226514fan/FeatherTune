@@ -64,23 +64,11 @@ fn parse(text: &str) -> Vec<JournalEntry> {
     v
 }
 
-/// 按逆序安全回放条目；对 oplus-votable 强控对，若 force_active=0 失败则跳过对应的 force_val=0 写入，
-/// 并返回「未能还原成功的条目列表」供调用方保留重试，绝不静默丢弃失败项。
+/// 按逆序安全回放条目，返回「未能还原成功的条目列表」供调用方保留重试，绝不静默丢弃失败项。
 fn replay_entries(entries: &[JournalEntry], tag: &str) -> Vec<JournalEntry> {
-    let mut failed_vot_dirs: Vec<String> = Vec::new();
     let mut remain_rev: Vec<JournalEntry> = Vec::new();
     for e in entries.iter().rev() {
-        if let Some(dir) = e.path.strip_suffix("/force_val") {
-            if failed_vot_dirs.iter().any(|d| d == dir) {
-                logmsg(&format!("journal: 跳过写 {}<-{}（对应 force_active 还原失败）", e.path, e.orig));
-                remain_rev.push(e.clone());
-                continue;
-            }
-        }
-        if !crate::cvchg::write_node_chmod(&e.path, &e.orig, false) && exists(&e.path) {
-            if let Some(dir) = e.path.strip_suffix("/force_active") {
-                failed_vot_dirs.push(dir.to_string());
-            }
+        if !wrp(&e.path, &e.orig) && exists(&e.path) {
             logmsg(&format!("journal: {}失败 {} <- {}", tag, e.path, e.orig));
             remain_rev.push(e.clone());
         }
@@ -91,7 +79,6 @@ fn replay_entries(entries: &[JournalEntry], tag: &str) -> Vec<JournalEntry> {
 
 /// 启动 / 卸载时调用：把上次遗留的修改全部还原，仅在全部成功时清空日志；失败项写回磁盘待下次重试。
 pub fn replay_leftover() -> usize {
-    let adpf_n = crate::adpf::replay_leftover_journal();
     let ca_n = crate::corealloc::replay_leftover_journal();
     // 守护进程启动时已由 adopt_boot_journal() 接管同次开机的 post-fs-data 内存属性，
     // 仅在离线回放（journal-restore / 卸载 / 停用恢复）时回放 .prop.journal
@@ -103,14 +90,14 @@ pub fn replay_leftover() -> usize {
     let p = st().p.journal.clone();
     let text = match std::fs::read_to_string(&p) {
         Ok(t) => t,
-        Err(_) => return adpf_n + ca_n + prop_n,
+        Err(_) => return ca_n + prop_n,
     };
     let cur_boot = boot_id();
     let header_boot = text.lines().next().and_then(|l| l.split("boot=").nth(1)).unwrap_or("").trim().to_string();
     if cur_boot.is_empty() || header_boot != cur_boot {
         let _ = std::fs::remove_file(&p);
         logmsg("journal: 丢弃上一次开机遗留的还原日志（重启后节点已是默认值）");
-        return adpf_n + ca_n + prop_n;
+        return ca_n + prop_n;
     }
     let entries = parse(&text);
     let n = entries.len();
@@ -128,7 +115,7 @@ pub fn replay_leftover() -> usize {
     if n > 0 {
         logmsg(&format!("journal: 回放上次遗留的 {} 项修改（成功 {} / 失败 {}）", n, n - failed, failed));
     }
-    (n - failed) + adpf_n + ca_n + prop_n
+    (n - failed) + ca_n + prop_n
 }
 
 pub fn has(path: &str) -> bool {
@@ -163,17 +150,6 @@ pub fn record_current(path: &str) -> bool {
         Some(v) => record(path, &v),
         None => false,
     }
-}
-
-/// 调用方已完成节点还原并校验通过后，仅从日志移除对应条目（避免二次重复写节点）
-pub fn drop_where<F: Fn(&str) -> bool>(pred: F) -> usize {
-    let before = st().journal.len();
-    st().journal.retain(|e| !pred(&e.path));
-    let removed = before - st().journal.len();
-    if removed > 0 {
-        persist();
-    }
-    removed
 }
 
 /// 按条件还原并移除成功条目；还原失败的条目保留在日志与磁盘中待下次重试

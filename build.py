@@ -74,9 +74,9 @@ def load(arc: str, path: str):
 
 
 def validate(arc: str, data: bytes):
-    if arc == "bin/feather":
+    if arc in ("bin/feather", "bin/scx_feather"):
         if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", data, 18)[0] != 183:
-            raise SystemExit("! bin/feather must be a little-endian ELF64 AArch64 executable")
+            raise SystemExit(f"! {arc} must be a little-endian ELF64 AArch64 executable")
         phoff = struct.unpack_from("<Q", data, 32)[0]
         phsize, phcount = struct.unpack_from("<HH", data, 54)
         if phsize < 4 or phoff + phsize * phcount > len(data):
@@ -84,15 +84,7 @@ def validate(arc: str, data: bytes):
         if any(struct.unpack_from("<I", data, phoff + i * phsize)[0] == 3 for i in range(phcount)):
             raise SystemExit("! dynamic ELF interpreter is not supported")
     if arc.endswith(".ko"):
-        if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<HH", data, 16) != (1, 183):
-            raise SystemExit(f"! {arc} must be a little-endian ELF64 AArch64 relocatable kernel module")
-        import subprocess
-        proj = os.path.dirname(os.path.abspath(__file__))
-        ko_file = os.path.join(ROOT, arc)
-        symvers = os.path.join(proj, "kmod", "op15_6.12.symvers")
-        res = subprocess.run([sys.executable, os.path.join(proj, "tools", "verify_ko.py"), ko_file, symvers], capture_output=True, text=True)
-        if res.returncode != 0:
-            raise SystemExit(f"! {arc} failed 6-gate ABI/kCFI/SCS verification:\n{res.stdout}\n{res.stderr}")
+        raise SystemExit(f"! {arc}: FeatherTune v4+ is scheduling-only and must not bundle kernel modules")
     if arc == "module.prop":
         text = data.decode("utf-8", "replace")
         for k in ("id=", "version=", "versionCode="):
@@ -155,9 +147,9 @@ def main():
     required = {
         "module.prop", "customize.sh", "service.sh", "post-fs-data.sh",
         "boot-completed.sh", "action.sh", "uninstall.sh",
-        "bin/feather", "bin/ctl.sh",
+        "bin/feather", "bin/scx_feather", "bin/ctl.sh",
         "etc/build-info.json", "etc/config.ini", "etc/games.conf",
-        "etc/rules.conf", "etc/apps.conf", "etc/labels.conf",
+        "etc/rules.conf", "etc/corealloc.conf", "etc/apps.conf", "etc/labels.conf",
         "webroot/index.html", "webroot/app.js", "webroot/style.css",
     }
     if required - {a for a, _ in files}:
@@ -173,7 +165,7 @@ def main():
             zi = zipfile.ZipInfo(arc, date_time=now)
             zi.compress_type = zipfile.ZIP_DEFLATED
             zi.create_system = 3  # Unix：只有这个值，下面的 mode 才会被解压器采用
-            mode = 0o755 if (arc.endswith(".sh") or (arc.startswith("bin/") and not arc.endswith(".ko"))) else 0o644
+            mode = 0o755 if (arc.endswith(".sh") or arc.startswith("bin/")) else 0o644
             zi.external_attr = (stat.S_IFREG | mode) << 16
             z.writestr(zi, data)
             total += len(data)
@@ -203,22 +195,23 @@ def main():
         if bad:
             raise SystemExit(f"! 自检失败，仍然含 CR: {bad}")
         modes = {i.filename: (i.external_attr >> 16) & 0o777 for i in z.infolist()}
-    print(f"  self-check ok  bin/feather mode={oct(modes.get('bin/feather', 0))}")
+    print(f"  self-check ok  bin/feather mode={oct(modes.get('bin/feather', 0))}  bin/scx_feather mode={oct(modes.get('bin/scx_feather', 0))}")
     # Include corresponding source and build instructions alongside the GPL binary.
     from pathlib import Path
     project = Path(ROOT).parent
     source_out = Path(OUT_DIR) / f"FeatherTune_{v}_source.zip"
     selected = [project / n for n in ("Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "CHANGELOG.md", "update.json", "build.py")]
     selected.extend(project / n for n in (
-        "tools/build_info.py", "tools/build_arm64.sh", "tools/build_ko.sh", "tools/verify_ko.py",
+        "tools/build_info.py", "tools/build_arm64.sh", "tools/build_scx.sh",
         "tools/validate_release.sh", "tools/sample.sh",
+        "tools/bench_scx_ab.sh", "tools/parse_bench_ab.py",
         "tests/run_tests_wsl.sh", "tests/mkfake.sh", "tests/test_policy_regressions.py",
-        "tests/test_adpf_regressions.py", "tests/test_cvchg_regressions.py",
+        "tests/test_scx_regressions.py", "tests/test_corealloc_regressions.py",
         "tests/test_web_bridge.py", "tests/test_packaging.py",
     ))
-    for directory in ("rust", "kmod", "docs", ".cargo", "module"):
+    for directory in ("rust", "scx", "docs", ".cargo", "module"):
         selected.extend(p for p in (project / directory).rglob("*") if p.is_file())
-    skip_exact = {"module/bin/feather", "module/bin/cvchg.ko", "module/etc/build-info.json"}
+    skip_exact = {"module/bin/feather", "module/bin/scx_feather", "module/etc/build-info.json"}
     with zipfile.ZipFile(source_out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for path in sorted(set(selected)):
             if not path.exists():
@@ -232,7 +225,7 @@ def main():
             zi = zipfile.ZipInfo(rel, date_time=now)
             zi.compress_type = zipfile.ZIP_DEFLATED
             zi.create_system = 3
-            mode = 0o755 if (rel.endswith(".sh") or rel in ("build.py", "tools/build_info.py", "tools/verify_ko.py")) else 0o644
+            mode = 0o755 if (rel.endswith(".sh") or rel in ("build.py", "tools/build_info.py")) else 0o644
             zi.external_attr = (stat.S_IFREG | mode) << 16
             z.writestr(zi, data)
     with zipfile.ZipFile(source_out) as z:

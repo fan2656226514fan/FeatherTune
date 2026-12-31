@@ -2,33 +2,35 @@
 
 # 羽量调校 · FeatherTune
 
-**面向 Snapdragon SM8850（一加 15 等）的 Google ADPF 范式主调度、三层核心分配双引擎与多协议 120W 恒压控充模块**
+**面向 Snapdragon SM8850（一加 15 等）的 Linux 6.12 `sched_ext` 主调度与异构核能效优化模块**
 
-Zero-dependency Rust Daemon · Google ADPF Per-Task UClamp PID & Thermal Headroom · 3-Tier Core Allocation (`cpuset` + `affinity` / `hmbird`) · Event-Driven (`poll` + `inotify` + `evdev`) · Multi-Protocol 120W CV & Velocity-PI Charging · Live Charging Curve Recorder · ColorOS 17 Living Flow WebUI
+CO-RE BPF `sched_ext` (`scx_feather`) + `schedutil` Closed-Loop DVFS · Zero-Dependency Rust Daemon · 3-Tier Core Allocation (`cpuset` + `affinity` / `hmbird`) · Event-Driven (`poll` + `inotify` + `evdev`) · ColorOS 17 Living Flow WebUI
 
-[![Version](https://img.shields.io/badge/version-v3.3.2-2563eb.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v5.0.0-2563eb.svg)](CHANGELOG.md)
+[![Scheduler](https://img.shields.io/badge/primary-Linux_6.12_sched__ext-10b981.svg)](docs/SCHED_EXT_v5.md)
 [![Language](https://img.shields.io/badge/Rust-0_external_crates-dea584.svg)](Cargo.toml)
-[![Target](https://img.shields.io/badge/target-AArch64_static--pie-10b981.svg)](tools/build_arm64.sh)
+[![Target](https://img.shields.io/badge/target-AArch64_static_ELF-0ea5e9.svg)](tools/build_arm64.sh)
 [![Android](https://img.shields.io/badge/Android-15--17_(SDK_35--37)-3ddc84.svg)](docs/USAGE.md)
-[![License](https://img.shields.io/badge/license-GPL--3.0_%7C_kmod_GPL--2.0-6366f1.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-GPL--3.0-6366f1.svg)](LICENSE)
 
-[核心理念](#核心理念) · [架构一览](#架构一览) · [ADPF 主调度](#adpf-主调度闭环) · [核心分配双引擎](#核心分配双引擎core-allocation) · [调度策略](#调度策略) · [多协议恒压控充](#多协议恒压充电与温控闭环一加-15--13) · [安全与稳定](#安全与稳定边界) · [安装与使用](#安装与使用) · [构建与验证](#构建与验证) · [文档索引](#文档索引)
+[核心理念](#核心理念) · [架构一览](#架构一览) · [sched_ext 主调度](#sched_ext-主调度scx_feather) · [一加 15 实机对比](#一加-15-实机-ab-验证摘要) · [核心分配双引擎](#核心分配双引擎core-allocation) · [安全与稳定](#安全与稳定边界) · [安装与使用](#安装与使用) · [构建与验证](#构建与验证) · [文档索引](#文档索引)
 
 </div>
 
 > [!NOTE]
-> **当前版本：v3.3.2**。基于一加 15（ColorOS 17）实机 `/proc/oplus_freqreq_monitor/fqm_dump` 采样与 `oplus_bsp_game_opt.ko` 静态反汇编，在 v3.3.1（三层核心分配双引擎 + 8 组可选游戏预设 + `FdLru` 零重开采样 + UFCS 120W 极速爬坡）之上新增 **P0 只读 `freq_qos` 限频归因诊断**（`feather doctor` 按簇直接定位 `URCC/msm_performance`、`cpufreq_bouncing`、`thermal_cdev`、`scmi_limit`、`game_opt` 等限频源）与 **P1/P2 三项默认关闭的 OPLUS 原厂内核按场景协同选项**（`bouncing_guard`、`game_opt_unlimit`、`core_alloc_skip_self`，均严格 Fail-Closed 记入 `.restore.journal`，切场景/息屏/停用/崩溃 100% 原子还原，非一加机型静默跳过）。已完成 15 项 Rust 单元测试、`clippy -D warnings` 零告警、x86_64 与 AArch64 (`qemu-aarch64-static`) 全量回归测试及 `cvchg.ko` 6 道离线门禁核验。
+> **当前版本：v5.0.0（`sched_ext` 主调度重构版）**。自 `v5.0.0` 起，FeatherTune 彻底移除旧版 Google ADPF 调度代码、属性与配置，全面切换为内嵌 CO-RE BPF 调度器 **`scx_feather`（Linux 6.12 `sched_ext` + `schedutil` 异构闭环调频）**，并保留 WALT/EAS 无损回退、一加风驰（`hmbird_II`/`CameraScene`）零冲突让渡与三层核心分配双引擎。充电与快充控温请使用独立配套项目 **[OP15Charge](https://github.com/mingzun09/OP15Charge)**，二者架构解耦、互不干扰，可无缝共存。
 
 ---
 
 ## 核心理念
 
-FeatherTune v2.x 不依赖「玄学参数」或激进篡改系统机制，所有落地策略均以 **OnePlus SM8850 开源内核（WALT + `hmbird_II` / `sched_ext`）与实机 ColorOS 17（GKI 6.12）只读分析** 为依据：
+所有调度策略均基于 **OnePlus SM8850 开源内核（WALT + `hmbird_II`）、ACK Linux 6.12 `sched_ext`/`schedutil` 源码与一加 15（ColorOS 17 / GKI `6.12.69`）实机 DTBO & `ftrace` 采集**：
 
-- **日常交互优先，空闲只裁顶端**：手指在屏幕上或应用切换启动窗口（3s）内完全放开上限，保持与原厂一致的流畅度；仅在空闲期裁掉频率表顶端能效最差的高频段，并适度收紧非 `top-app` cgroup 的 `cpu.uclamp.max`。
-- **游戏不与风驰（`hmbird_II`）对抗**：默认 `game_mode=official` 进入游戏后彻底释放模块施加的全部频率上限、地板、`uclamp` 与 `boost` 修改，将选频与任务放置完整交还系统风驰框架，避免两套调度逻辑互相拉扯导致掉帧和升温。
-- **极低开销的两线程事件驱动守护进程**：主控制线程单线程 `poll()` 同时监听 `inotify`、`evdev`（触摸屏/电源键）、`NETLINK_KOBJECT_UEVENT` 与内部唤醒管；独立控制面线程（`feather-srv` + 有界工作池）承接 UNIX socket、回环 HTTP 与异步图标提取，彻底消除网络慢连接与 `pm list` 对实时调度/快充环的阻塞。
-- **可证伪、可回滚、Fail-Closed**：每个内核节点首次修改前先落盘持久化还原日志（绑定 `boot_id`）；持久化失败即拒绝写入；正常退出、禁用、卸载或守护进程被 `kill -9` 强杀均可完整还原。
+- **内核态微秒级 `sched_ext` 主控，告别用户态轮询**：内嵌针对 SM8850 6+2 异构拓扑（`policy0` `cap=762 / C_dyn=238`、`policy6` `cap=1024 / C_dyn=588`）深度定制的 `scx_feather` CO-RE BPF 调度器，通过 4 级 vtime DSQ、紧凑装箱、24ms 帧间保频与 `scx_bpf_cpuperf_set()` 直接驱动 `schedutil`，无需修改内核镜像或分区，伪回锁设备安全。
+- **日常流畅省电与复杂并发兼得**：关键渲染/输入/音频线程获虚拟截止时间奖励与 `SCX_KICK_PREEMPT` 毫秒级抢占；后台 `background`/`dex2oat` 严格隔离在性能簇子集（`CPU0..3`）并封顶，永不唤醒 `2.47×` 高动态功耗的超大核；紧凑装箱放大 `medium-cluster0` / `large-cluster1-` 深睡占比。
+- **一加风驰（`hmbird_II` / `CameraScene`）零冲突协同**：默认 `game_mode=official` 进入游戏或打开相机时，守护进程自动卸载 `scx_feather` 并原子还原 `walt`，完整让渡给 `oplusHmbirdBpfManager`；同时提供 `game_mode=scx` 供无风驰机型或 A/B 实测使用。
+- **非 SCX 内核无损回退 + 5 层 cgroup 守护保活**：不支持 `sched_ext`/BTF 的环境自动退回调优后的 WALT/EAS 触控感知护栏与核心分配；守护进程与 `service.sh` 内建 5 层 cgroup 逃逸（`cgroup2`/`freezer`/`cpuset`/`cpuctl`/`blkio`），清除 KernelSU 管理器后台不误杀。
+- **Fail-Closed 可证伪、可回滚**：所有内核节点首次写入前先落盘绑定 `boot_id` 的还原日志；`scx_feather` 带 5s 内核看门狗与 `PR_SET_PDEATHSIG` 进程联退；正常退出、禁用、卸载或 `SIGKILL` 强杀均可 100% 恢复原厂态。
 
 ---
 
@@ -38,136 +40,85 @@ FeatherTune v2.x 不依赖「玄学参数」或激进篡改系统机制，所有
 flowchart LR
     subgraph Events["事件输入（主控制环 poll + 独立 feather-srv 控制面线程）"]
         E1["evdev 只读监听<br/>触摸屏(250ms静默) / 电源键"]
-        E2["inotify + uevent 监听<br/>top-app/cgroup.procs · 配置 · 背光 · 电源插拔"]
+        E2["inotify 监听<br/>top-app/cgroup.procs · 配置 · 背光"]
         E3["独立控制面 (feather-srv)<br/>UNIX Socket (0600) · 127.0.0.1 HTTP (Token)"]
     end
 
-    subgraph Daemon["feather (Rust 静态 ELF · 0 外部依赖 · 钉低容量双核 · 50ms timer slack)"]
-        FG["前台识别<br/>cgroup + oom_score_adj<br/>(零全 /proc 扫描)"]
-        ADPF["ADPF 主调度闭环 (adpf.rs)<br/>单轴 uclamp 投票 + 非对称 PID<br/>Heuristic Boost / 热裕量外环"]
-        CA["核心分配双引擎 (corealloc.rs)<br/>静态规则 / Top-N / Auto 负载分配<br/>core_ctl 停核过滤 / 风驰自动让渡"]
-        POL["场景护栏引擎 (policy.rs)<br/>场景判定 + 迟滞状态机<br/>空闲频限护栏 / 风驰让渡"]
-        CV["多协议控充引擎 (cvchg.rs)<br/>UFCS 120W 极速爬坡 / 峰值续接<br/>设备树电芯标定 / 速度型 PI 温控"]
-        JRN["Fail-Closed 还原日志<br/>.restore / .adpf / .corealloc / .prop (boot_id)"]
+    subgraph Daemon["feather (Rust 静态 ELF · 0 外部 crate · 5 层 cgroup 逃逸)"]
+        FG["前台识别<br/>cgroup + oom_score_adj"]
+        SCX["sched_ext 主控 (scx.rs)<br/>CO-RE 生命周期 · 热裕量外环<br/>cgroup v1 inode 推送 · 风驰/相机让渡"]
+        CA["核心分配双引擎 (corealloc.rs)<br/>静态规则 / Top-N / Auto 负载分配"]
+        POL["场景护栏 (policy.rs)<br/>非 SCX 无损回退 WALT/EAS<br/>迟滞状态机 · 交互/启动窗口"]
+        JRN["Fail-Closed 还原日志<br/>.restore / .corealloc / .prop (boot_id)"]
     end
 
-    subgraph Kernel["内核接口（仅安全可控节点）"]
-        K0["sched_setattr / sched_getattr<br/>per-task uclamp_min / uclamp_max<br/>(-1 重置 / 防踩原生 PowerHAL)"]
-        K1["cpufreq freq_qos (护栏)<br/>scaling_max/min_freq<br/>(释放写 cpuinfo_max/min)"]
-        K2["隔离 cpuset + sched_setaffinity<br/>/dev/cpuset/feathertune · cgroup uclamp.max"]
-        K3["hmbird_II (默认交还)<br/>显式规则走 prefer_cpu/cluster 协同"]
-        K4["oplus-votable / cvchg.ko (可逆)<br/>UFCS/PPS 闭环 · 4 钩子默认全 0<br/>兼容限流 charge_ctrl"]
+    subgraph Kernel["内核执行面（零内核修改 / 零分区修改 / 零充电写入）"]
+        K0["scx_feather (CO-RE BPF struct_ops)<br/>4 级 vtime DSQ · Core Compaction<br/>SCX_KICK_PREEMPT · 5s Watchdog"]
+        K1["schedutil + scx_bpf_cpuperf_set<br/>异构 cap=762/1024 折算 · 24ms 帧间保频<br/>卸载原子还原 walt"]
+        K2["cpufreq 护栏 / cpuset / uclamp.max<br/>(WALT 回退与按需核心分配)"]
+        K3["OPLUS 风驰 hmbird_II / CameraScene<br/>官方游戏/相机自动让渡 · fqm_dump 归因"]
     end
 
-    E1 --> POL & ADPF
-    E2 --> FG --> POL & ADPF & CA
-    E3 --> POL & CA & CV
-    ADPF --> JRN --> K0
-    CA --> JRN
-    POL --> JRN
-    CV --> JRN
-    JRN --> K1
-    JRN --> K2
-    JRN --> K3
-    JRN --> K4
+    E1 --> POL & SCX
+    E2 --> FG --> POL & SCX & CA
+    E3 --> POL & SCX & CA
+    SCX --> JRN --> K0 --> K1
+    CA --> JRN --> K2
+    POL --> JRN --> K2 & K3
 ```
 
 ---
 
-## ADPF 主调度闭环
+## `sched_ext` 主调度（`scx_feather`）
 
-v3.0 将 Google ADPF 的核心范式沉淀为主调度引擎（详述与审计记录见 [docs/ADPF_v3.md](docs/ADPF_v3.md)），让**线程级 `uclamp` 闭环**主导流畅度与能效，全局 `scaling_max_freq` 退居空闲/熄屏兜底护栏：
+完整调研依据、场景矩阵与调优细节见 [docs/SCHED_EXT_v5.md](docs/SCHED_EXT_v5.md)：
 
 | 机制 | 设计说明 |
 | --- | --- |
-| **角色分层单轴控制** | 关键渲染链（UI 主线程、`RenderThread`、`hwuiTask`、游戏主/渲染线程、`SurfaceFlinger`/`RenderEngine`）仅写 `MIN` 轴按需抬升；纯后台 worker 线程仅写 `MAX` 轴施加 `POWER_EFFICIENCY` 压顶（留在能效簇，不唤醒超大核）；**绝对豁免 RT (`SCHED_FIFO/RR`)、`SCHED_DEADLINE`、音频/视频解码与 Binder 同步 IPC** |
-| **无锁 `schedstat` 非对称 PID** | 读取关键线程 `/proc/<pid>/task/<tid>/schedstat` 增量，过滤 C-state 微唤醒假延迟（需 `d_exec≥2ms` 或 `busy≥8%` 且 `d_delay≥1ms`），以归一化速度式非对称 PID（快升慢降）+ 12 帧 `SessionRecords` 三级抖动分级（`LIGHT`/`MODERATE`/`SEVERE`）实时调节 `uclamp.min` |
-| **多票 TTL 仲裁与热裕量外环** | 聚合触摸 `CPU_LOAD_UP`（260ms）、切换首帧 `CPU_LOAD_RESET`（600ms）、PID 稳态票与 `POWER_EFFICIENCY` 票；结合壳温/CPU 热裕量在撞温控墙前提前平滑收紧 worker 上限与 PID 天花板 |
-| **原生 PowerHAL 零冲突协同** | 写前 `sched_getattr` 核查内核现值，外部更高时零冗余写入；校验 `starttime` 防 TID 复用；释放强制传 `UCLAMP_RESET_NONE (-1)` 清除 `user_defined`；重扫淘汰线程差集即时还原；`.adpf.journal` 保障 `SIGKILL` 崩溃零残留 |
-| **低唤醒与风驰让渡** | 熄屏强制释放；亮屏空闲归 1Hz 兜底（零额外唤醒）；游戏默认 `official` 交还风驰，新增 `game_mode=adpf` 支持 ADPF 全接管游戏做 A/B 对照 |
+| **O(1) Android 分层与 4 级 vtime DSQ** | 启动时将 `/dev/cpuctl/*` 目录 `kernfs_node->id` 推送至 BPF `cg_tier_map`，结合 `SurfaceFlinger` / 前台 TGID、渲染/音频/输入线程名与执行/休眠 EWMA 实时划入 `DSQ_CRIT`、`DSQ_PERF`、`DSQ_PRIME`、`DSQ_BG` |
+| **异构大小核放置与紧凑装箱** | 运行时读取 `cpu_capacity` 与拓扑掩码；轻载在 `perf_mask`（`CPU0..5`）升序紧凑装箱放大深睡占比；仅持续重计算（`ewma_run≥3ms` 且达 `prime_util_thresh`）或冷启动/游戏/满速关键线程晋升超大核；后台严格锁在 `bg_mask`（`CPU0..3`），超大核永不拉取 `DSQ_BG` |
+| **精准异构 `cpuperf` 闭环调频** | 针对 Linux 6.12 `schedutil` 共享域 `max()` 与 `cpu_capacity=762/1024` 折算公式（`perf = rel_target × cluster_cap / 1280`），配合 `ops.init()` 全核归零、`24ms` `CRIT` 帧间保频 + 过期空闲核清扫，兼顾 120Hz 稳频与静止深睡 |
+| **无延迟抢占与零饥饿保证** | 关键任务唤醒遇核忙时主动 `SCX_KICK_PREEMPT` 优先抢占正在跑后台任务的核；单核亲和任务直投 `SCX_DSQ_LOCAL_ON`，入队校验 `cpus_mask` 交集非空，内置 `timeout_ms=5000` 内核看门狗 |
+| **热裕量与低电量自适应** | 监测 `shell_back` / CPU 温区（自动跳过 `emul_temp > 0` 壳温区，确保与 `OP15Charge` 共存不致盲），逼近温控墙前优先收紧高功耗超大核并抬升晋升阈值；熄屏设 `prime_cap=0` 彻底封停超大核 |
+
+---
+
+## 一加 15 实机 A/B 验证摘要
+
+实机环境：OnePlus 15（`PLK110`，ColorOS `V17.0.0`，Linux `6.12.69-android16-6`，`1272×2772`），使用可复现瞬态脚本 [`tools/bench_scx_ab.sh`](tools/bench_scx_ab.sh) + [`tools/parse_bench_ab.py`](tools/parse_bench_ab.py) 实测（详见 [docs/SCHED_EXT_v5.md §7](docs/SCHED_EXT_v5.md#7-一加-15-实机-ab-验证结果已验证数据)）：
+
+| 场景与核心指标 | 原厂 ColorOS 17（`walt`） | FeatherTune v5.0（`scx_feather` + `schedutil`） | 对比变化 |
+| --- | --- | --- | --- |
+| **亮屏静止**：`policy0` / `policy6` 深睡占比 | `81.5%` / `9.9%` | **`84.0%` / `99.8%`** | 性能簇 +2.5 pp，超大核近 100% 深睡 |
+| **亮屏静止**：高频（≥2.6GHz）占比 / 电池电流（USB 5V） | `0.2%` / `-142.2 mA` | **`0.0%` / `-174.7 mA`** | 零高频毛刺，待机电流低 `32.5 mA` |
+| **UI 滑动**：`gfxinfo` P95 / P99 帧时间 | `11 ms` / `14 ms` | **`10 ms` / `12 ms`** | **P95 -9.1%，P99 -14.3%** |
+| **UI 滑动**：`ftrace` 全任务 P99 / UI P99 唤醒延迟 | `533 µs` / `203 µs` | **`228 µs` / `177 µs`** | **全任务 P99 -57.2%，UI P99 -12.8%** |
+| **UI 滑动**：任务迁移 / DVFS 调频频率 / `policy0` 深睡 | `12,807` / `1588/s` / `39.5%` | **`6,380` / `536/s` / `49.7%`** | 迁移 -50.2%，调频抖动 -66.2%，深睡 +10.2 pp |
+| **应用冷启动**：计算器 / 设置中位数（`am start -W`） | `185 ms` / `159 ms` | **`187 ms` / `164 ms`** | 与原厂持平（+1.1% / +3.1%） |
+| **4 路后台并发 + 滑动**：`policy0` 均频 / 深睡 / CPU0 温升 | `2362 MHz` / `0.0%` / `37.0℃` | **`1862 MHz` / `20.5%` / `33.6℃`** | **均频 -21.2%，低温 3.4℃，高输入延迟 -41.3%** |
+| **4 线程持续重载**（1GB SHA-256 耗时） | `570 ms` | **`320 ms`** | **提速 43.9%** |
+| **风驰协同与退出还原** | — | `game_mode=official` 瞬切 `disabled+walt`，0 次看门狗退出 | 零冲突、100% 无痕还原 |
 
 ---
 
 ## 核心分配双引擎（Core Allocation）
 
-v3.3 新增与 ADPF 正交互补的 **纯 Rust 三层核心分配双引擎**（默认关闭 `core_alloc=0`，规则集中保存在 `$DATA/corealloc.conf` 并由 `inotify` 热重载）——ADPF 管**算力与频点需求（`uclamp`）**，核心分配管**物理核放置（`cpuset`/`affinity`/`prefer_*`）**：
+与 `sched_ext` 正交互补的 **纯 Rust 三层核心分配双引擎**（默认关闭 `core_alloc=0`，规则保存在 `$DATA/corealloc.conf` 并由 `inotify` 热重载）：
 
-| 维度 | 设计说明 |
-| --- | --- |
-| **层 1 · 静态包级/线程级规则** | 借鉴 `AppOptR`：支持包级兜底 `pkg=perf`、线程级多分支通配 `pkg{RenderThread\|UIThread}=prime`（多条命中按位 OR 合并）；内置运行时拓扑语义核名（`prime`/`hp-core`、`prime1`/`prime2`、`perf`/`p-core`、`mid`、`low`/`e-core`、`bg`、`all`）与数字范围自由组合，禁止 `*` 包级全局通配误伤系统进程 |
-| **层 2 · 动态 Top-1/Top-2 重线程** | 借鉴 `thread-opt`：支持 `pkg{top1:Thread-}=prime1` 与 `pkg{top2:Thread-}=prime1\|prime2`，按实时 `/proc/<pid>/task/<tid>/stat` 增量揪出匿名高负载线程分置独立超大核，自动豁免音频与 Binder IPC 线程 |
-| **层 3 · 单应用 Auto 负载分配** | 借鉴 `QixiaThreads`：支持 `pkg=auto` 与自定义阶梯 `pkg=auto(5:low\|25:perf\|60:prime)`，采用 **6 秒时间加权滑窗 + 核心容量归一化 + 自身负载扣除 (`subtract_self_loads`) + 连续 2 轮确认 + 8 秒迁移驻留防抖**，线程进入静默期自动归还租约 |
-| **双后端与风驰协同** | 非风驰（WALT/EAS）默认隔离 `/dev/cpuset/feathertune/<mask>` + `sched_setaffinity` 双写（读前短路防冗余写，`core_alloc_cpuset=0` 可退纯亲和）；一加风驰（`hmbird_II`）`game_mode=official` 下默认自动让渡（`core_alloc_game_yield=1`），仅对显式配置了独立规则的游戏切至 `prefer_cpu`/`prefer_cluster` 协同 |
-| **停核避让与双基线还原** | 实时过滤离线核与高通 `core_ctl_isolated` 停放核；严禁修改 `SCHED_FIFO/RR/DEADLINE` 线程；切前台 `0s / 1.5s / 5s` 零 eBPF 补扫捕获晚改名线程；首次写入前持久化 `(pid, tid, starttime, orig_aff, orig_cpuset)` 到 `.corealloc.journal`（防子线程继承受控目录污染基线），切出/停用/还原/崩溃后经 `journal-restore` 原子迁回原 Android cpuset 并清理空目录 |
-| **一键引擎预设与 FD LRU 采样（v3.3.1）** | 内置 8 组可选游戏/日常引擎模板（`unity_dual`、`unity_single`、`ue_game`、`ue_render`、`ue_rhi`、`ue_game_rhi`、`anon_top2`、`daily_eco`）及 `clear` 清空，WebUI 单应用弹层按包名标星推荐、按需点选生效（默认不写任何规则）；热路径 `/proc` 采样与 ADPF 共用有界 `FdLru` + `pread(0)` 零重开机制，退线程/切前台/还原全量 `close_all()` 零泄漏 |
-| **OPLUS 原厂内核按场景协同（v3.3.2）** | `feather doctor` 按需只读解析 `/proc/oplus_freqreq_monitor/fqm_dump` 逐簇归因限频源；提供 3 项默认关闭的可选协同开关（`bouncing_guard` 仅满速/ADPF/激进游戏暂关 50ms 弹跳限频、`game_opt_unlimit` 仅非风驰游戏暂清 `game_opt` 自身限频、`core_alloc_skip_self` 仅核心分配接管游戏期间拦截游戏自改绑核），全部 Fail-Closed 记入 `.restore.journal`，切出/息屏/崩溃 100% 原子还原 |
-
----
-
-## 调度策略
-
-| 场景 | 触发条件 | 空闲频率上限 (`perf` / `prime`) | 交互 / 启动期间上限 | `cpu.uclamp.max` (`bg / sys-bg / fg / top-app`) | 说明 |
-| --- | --- | --- | --- | --- | --- |
-| **日常 (`daily`)** | 亮屏默认 | `72%` / `62%`（随 `intensity` ±20%） | **100% / 100%** | `30 / 40 / 55 / 100` | 触摸或切应用 3s 内与原厂一致，离手后收紧高频 |
-| **省电 (`battery`)** | 电量 ≤ 20% 且未充电 / 手动 | `50%` / `45%` | `75%` / `65%` | `25 / 35 / 40 / 60` | 兼顾基本跟手与低电续航 |
-| **熄屏 (`sleep`)** | 熄屏 3 秒后（`screen_off_saver=1`） | `60%` / `50%` | 亮屏/电源键立即退出 | `20 / 30 / 30 / 100` | 不压 `top-app`，避免亮屏解锁与指纹识别卡顿 |
-| **游戏 (`game`)** | 精确命中 `games.conf` / 应用规则 | **100% / 100%（完全释放）** | **100% / 100%** | **交还系统** | 默认 `official` 清理全部改动交给风驰；`light`/`aggressive` 仅作实验项 |
-| **相机 (`camera`)** | 命中主流相机包名 | **100% / 100%** | **100% / 100%** | `30 / 40 / 55 / 100` | 厂商有独立 `hmbird` 相机场景，不压频 |
-| **满速 (`perf`)** | 手动指定 / 应用规则 | **100% / 100%** | **100% / 100%** | `40 / 50 / 70 / 100` | 释放全频上限，仅轻约束后台 |
-| **自定义 (`custom`)** | `apps.conf` 按应用配置 | 自定义 `20–100%` + 可选地板 | 同自定义值 | `30 / 40 / 55 / 100` | 覆盖自动场景，改动即时生效 |
-
-> [!TIP]
-> `games.conf` 已合并 AsoulOpt 公开游戏清单（328 个完整包名，严格按完整包名精确匹配，避免子串误判），也可通过 WebUI「应用」页或 `ctl.sh pkg add <包名>` 自由增删。
-
----
-
-## 多协议恒压充电与温控闭环（一加 15 / 13）
-
-移植自 [`aapplle/op13-cvchg`](https://github.com/aapplle/op13-cvchg)，直接运行在 FeatherTune 单线程事件循环内（默认关闭 `cvchg_enable=0`），面向第三方高功率快充协议提供恒压加速与闭环温控：
-
-| 机制 | 说明 |
-| --- | --- |
-| **受控与让渡协议** | 仅接管 `UFCS (15)` 与 `PPS (8)`；原厂 `SVOOC (14)`、`PD (6)`、5V 充电及 ColorOS 旁路充电（`common/plc status=3/4`）全量交还原厂 |
-| **设备树自适应标定与双芯均衡** | 启动自动读取 `oplus_spec,vbatt-ov-thr-mv` / `fv-mv` / `ufcs_full_normal_hw_vbat`；一加 15（`OV=4600mV`、`FV=4530mV`、`curr_max=10900mA`）自动收敛至 UFCS `4530mV`、PPS `4520mV`、`FAILSAFE 4550mV`；实时监测 `vbat_min_mv` 双芯压差（`>=60mV` 强制回退保守起步）与能量守恒校验的真实 USB 端口输入功率 `chg_in_w` |
-| **120W 极速爬坡与可选短时维持** | UFCS 宽电压/温度裕量分层起步（`80% / 60% / 40%`）+ `500ms` 爬坡节拍 + 深度恒流抗微分踢腿，~1.5s 锁满 `10900mA`（物理斜率由内核 `+200mA/200ms` 护航），完整命中 120W 适配器 30 秒峰值窗，同时修复 `TIMER_RESET` 后高电量盲写 `10900mA` 撞 `HARD_RED`；可选 `cvchg_peak_boost=1`（默认关闭）经 **13 道刚性门禁**（仅熄屏静默 ≥15s、`<=41.5℃`、`<60%`、`<4.39V`、芯差 `<60mV`、限 3 次、18s 未达 `9800mA` 单次熔断）在低电量期安全续接 120W 峰值并标注 `PEAK_HOLD` |
-| **速度型 PI 温控外环** | 30 秒滑动窗口斜率预测 + 非对称死区 + $I^2 R$ 电流缩放 + Anti-Windup + 温度×电压耦合动态恒压衰减（`>=45/47/48.5℃` 收紧 `-15/-30/-45mV`、1.0℃ 降温滞回）；电池温度 `≥50.0℃` 强制释放全部强控与钩子（`≤48.0℃` 恢复） |
-| **可逆内核模块 `cvchg.ko`** | 仅在 `enable=1`、`cvchg_enable=1` 且 `cvchg_kmod_enable=1` 并检测到一加充电节点时**按需延迟加载**（关闭态零内核常驻；4 处 kprobe 钩子默认全 `0`，其中 `full_hook` 按需动态注册，跨模块读取全走 `copy_from_kernel_nofault()`）；加载后绑定 `/dev/cvchg_ctl` 看门狗（守护崩溃自动归零钩子），插线期关闭仅清钩子延后至拔线/退出再 `rmmod`；通过 6 道离线 ABI/kCFI/Dynamic SCS 门禁，无 `.ko` 或不匹配时自动回退纯用户态（PPS 上限 `≤4480mV`） |
-| **崩溃兜底与充电期安全还原** | 所有 `oplus-votable`（含 `0444` 节点）与钩子写入均记入 `.restore.journal`，`SIGKILL` 强杀或卸载均可完整归还原厂；充电中点击还原提供「仅还原调度（`restore-sched`）/ 软移交全部停用」双路径，若处 `FAILSAFE` 过压期强制保留 `CHG_DISABLE=1` 直至拔线或电芯回落安全电压 |
-| **全协议充电曲线记录（`chglog.rs`）** | 移植自 `op13-cvchg`，自动记录每次充电（含原厂 SVOOC/PD 与 UFCS/PPS 闭环）的 9 列 CSV（3s 采样、内存缓冲 30s 落盘、保留最近 20 会话），服务端计算梯形积分 Ah/Wh/等效容量与极值保真降采样，独立「充电」页提供 120Hz 双缓冲 Canvas 多维交互曲线（功率/电流/温度/SOC/单芯电压）与历史会话管理 |
-
-详述、实机反汇编分析与 6 项离线 `.ko` 门禁见 [docs/CVCHG_OP15.md](docs/CVCHG_OP15.md)。
-
----
-
-## v1.x → v2.x 核心重构对比
-
-| 维度 | v1.x 旧实现 | v2.x 重构实现 |
-| --- | --- | --- |
-| **代码架构** | 单文件 `rust/cpu.rs` + 遗留 C / Shell 后端 | 22 个模块化 Rust 源码（0 外部 crate，静态 PIE ELF）+ 独立 GPL-2.0 `kmod/cvchg.c` |
-| **频率释放语义** | 依赖 `scaling_max_freq` 读回值判归属，温控降频后永久漏释放 | 直接写回 `cpuinfo_max_freq` / `cpuinfo_min_freq`，兼容 `freq_qos` 聚合语义 |
-| **前台与交互感知** | 每 10 秒 `dumpsys window` + 每秒扫 `/proc`，高开销且有锁竞争 | `inotify` 监听 `top-app/cgroup.procs` + `oom_score_adj` + `evdev` 触控/电源键 |
-| **日常功耗与流畅度** | 固定上限 + 默认关闭厂商输入加速（首帧响应变差） | 触控/启动放开上限 + 空闲裁顶；默认保留厂商输入加速（`kill_boost=0`） |
-| **快充与温控** | 伪造电池温度「充电加速」（绕过温保，高风险） | 移除温度伪装；v2.1 新增 `op13-cvchg` 移植的 UFCS/PPS 恒压 PID + 速度型 PI 温控闭环（DT 自适应、50℃ 强制归还、可逆 `cvchg.ko`） |
-| **崩溃恢复** | 仅内存快照，守护进程被杀后把改过的值误当成原值 | 持久化 `.restore.journal`（绑定 `boot_id`，支持 `0444` procfs 还原），重启/崩溃/卸载自动回放 |
-| **安全性** | APK 图标抠图经 shell 拼接；WebUI 存在 `innerHTML` XSS；`/status` 无鉴权 | 全部外部命令 `fork+execvp` 参数数组；WebUI 零 `innerHTML` + CSP；全接口 Token 鉴权 + 250ms HTTP 防慢连接阻塞 |
-| **无效/危险项清理** | 包含 SCX 下无效的 `game_bg_cpus`、`target_loads`、`cpus_reserved` | 全部移除；旧版配置升级时自动无损迁移并备份（`config.ini.v1.bak`） |
+- **层 1 · 静态包级/线程级规则**：`pkg=perf` 与多分支通配 `pkg{RenderThread|UIThread}=prime`（语义核名 `prime`/`prime1`/`prime2`/`perf`/`mid`/`low`/`bg`/`all`），禁止 `*` 全局误伤系统进程。
+- **层 2 · 动态 Top-1/Top-2 重线程**：`pkg{top2:Thread-}=prime1|prime2` 揪出国产游戏匿名高负载线程，自动豁免音频与 Binder IPC。
+- **层 3 · 单应用 Auto 负载分配**：`pkg=auto(5:low|25:perf|60:prime)`，6s 滑窗 + 核容量归一化 + 自身负载扣除 + 8s 迁移防抖。
+- **双后端 + 一键预设 + OPLUS 内核协同**：支持 8 组可选游戏/日常引擎预设、隔离 `/dev/cpuset/feathertune` + `affinity` / `hmbird` 双后端、高通 `core_ctl_isolated` 停核避让、`FdLru` 零重开采样、以及 `fqm_dump` 限频归因与 `bouncing_guard` / `game_opt_unlimit` / `core_alloc_skip_self` 可选按场景协同。
 
 ---
 
 ## 安全与稳定边界
 
-### 已落实的防护机制
-1. **Fail-Closed 还原日志**：所有写入节点前记录原始值与 `/proc/sys/kernel/random/boot_id`；写盘失败则拒绝修改硬件；`service.sh` 在守护进程异常退出后立即执行 `journal-restore`。
-2. **开机避让**：`service.sh` 等待 `sys.boot_completed=1` 与 cpufreq policy 就绪后再接管，避免把开机加速态误记为基线。
-3. **进程与通信隔离**：UNIX socket（`0600`）仅限 root；回环 HTTP 强制校验 `Host`、`Origin`、`X-Feather-Token`（除静态页面与 `/version` 外全接口鉴权），设置 `X-Frame-Options: DENY`、严格 CSP 与 250ms 读超时 / 250ms 轮询预算。
-4. **WebUI 防注入与充电期防误触**：全部列表与规则渲染改用 `document.createElement` + `textContent`，彻底杜绝恶意 `appLabel` 借 `window.ksu.exec` 提权执行命令；快充/过压保护期点击「还原频率与参数」弹出二次分流确认（仅还原调度或软移交全部停用）。
-5. **零残留卸载与跨 Shell 锁隔离**：`service.sh` 内建 `feather _lock` / `_pid-is` 规避 Android `mksh` `FD_CLOEXEC` 与 `toybox tr` `/proc` 死循环；`uninstall.sh` 停止守护、回放日志、卸载 `cvchg.ko` 后带路径护栏清空 `/data/adb/feather/`，重装零旧配置残留。
-
-### 刻意不做的事
-- **不改调速器（governor）与系统温控（thermal）**：绝不关闭或抬高系统温控墙，绝不卸载或篡改系统/厂商内核模块（仅在启用时动态管理自身可逆辅助模块 `cvchg.ko`，停用或退出即自动归零并卸载）。
-- **不写 WALT 全局阈值**：不盲改 `sched_upmigrate` / `sched_downmigrate` / `hispeed_*`，不快照瞬态 `sched_boost`。
-- **不做伪造电池温度的「充电加速」**：旧版电池温度欺骗已移除；v2.1 新增的 `cvchg`（默认 `0` 关闭）通过 `oplus-votable` 恒压 PID + 速度型 PI 温控闭环控流，保留 `>=50.0℃` 交还原厂与 51℃ 原厂过温强杀，支持 `SVOOC` / `PD` / ColorOS 旁路充电自动让渡，并按设备树电芯 OV 自动推导安全电压红线（详述见 [docs/CVCHG_OP15.md](docs/CVCHG_OP15.md)）。
-- **不做 SCX 下无效的盲目多核绑核**：`hmbird_II` 源码确认风驰生效期多核亲和会被扩回全核；默认关闭核心分配且 `game_mode=official` 自动让渡风驰，仅在非风驰场景走隔离 `cpuset + affinity`、显式风驰游戏规则走 `prefer_cpu/prefer_cluster`。
+1. **零内核/分区修改**：不刷写 `boot`/`init_boot`/`vbmeta`/`system`/`vendor`/`odm`，不携带 `.ko` 内核模块，伪回锁设备安全。
+2. **Fail-Closed 还原日志 + 5s 内核看门狗**：所有写入先落盘 `boot_id` 还原日志；`scx_feather` 随进程退出即原子卸载，`SIGKILL` 后由 `journal-restore` 恢复 `walt` 与原值。
+3. **5 层 cgroup 逃逸**：`feather _detach` 与守护进程启动时主动迁出 KernelSU Manager 应用 cgroup，防 `cgroup.kill` 与 ColorOS Hans 冻结。
+4. **控制面隔离与防 XSS**：UNIX socket（`0600`）仅限 root；回环 HTTP 强制校验 `Host`、`Origin`、`X-Feather-Token` 与严格 CSP；WebUI 零 `innerHTML`。
+5. **刻意不做的事**：不干预任何充电控制节点（交由 [OP15Charge](https://github.com/mingzun09/OP15Charge)）、不关闭或抬高系统温控墙、不盲改 WALT 全局阈值。
 
 ---
 
@@ -175,42 +126,28 @@ v3.3 新增与 ADPF 正交互补的 **纯 Rust 三层核心分配双引擎**（�
 
 ### 兼容要求
 - **系统**：Android 15–17（SDK 35–37），`arm64-v8a`
-- **ROOT 管理器**：KernelSU / KernelSU Next / SukiSU / APatch / Magisk（无需 system/vendor 挂载，兼容元模块）
-- **硬件拓扑**：运行时自动探测 cpufreq policy、频点表、核心容量与屏幕刷新率，不硬编码机型
+- **内核**：Linux 6.12+ 启用 `CONFIG_SCHED_CLASS_EXT=y` 与 BTF 时自动启用 `scx_feather` 主调度；旧内核自动无损回退至 WALT/EAS 护栏
+- **ROOT 管理器**：KernelSU / KernelSU Next / SukiSU / APatch / Magisk（无需 system 挂载）
 
 ### 安装步骤
-1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载（或自行构建）`FeatherTune_v3.3.2.zip`（已装 `v2.1.2+` 可直接在 ROOT 管理器内在线更新），刷入并重启。
-   - 覆盖升级会无损保留用户配置，逐键补全缺失配置项（含 `corealloc.conf`）并合并新版游戏名单。
-2. **打开 WebUI**：
-   - **KernelSU / SukiSU / APatch**：直接在模块列表点击「WebUI」。
-   - **Magisk（或禁用 `ksu.exec` 的环境）**：点击模块「操作」按钮，自动唤起带鉴权令牌的本地浏览器界面（`http://127.0.0.1:7891/`）。
-3. **推荐配置**：调度保持默认的 `mode=auto` + `game_mode=official` + `touch_aware=1` 即可；需要精细核池隔离或自动负载分核时，可在 WebUI「调度」页开启「核心分配双引擎」并在「应用」页为指定应用一键选定核心池/Auto 或编辑规则；需要第三方 UFCS/PPS 快充闭环时再于「充电」页开启「多协议恒压与温控闭环」（可选开启熄屏 120W 峰值短时维持）。
+1. 从 [Releases](https://github.com/mingzun09/FeatherTune/releases) 下载 `FeatherTune_v5.0.0.zip`，刷入并重启。
+   - 从 `v4.x` 覆盖升级时自动备份 `config.ini.v4.bak`，注释清理旧版 ADPF 配置项并补全 `scx_*` 配置键（`game_mode=adpf` 自动迁移为 `game_mode=scx`），保留全部应用与核心分配规则。
+2. 打开 WebUI（KernelSU / SukiSU / APatch 点「WebUI」；Magisk 点「操作」按钮打开带令牌本地页面）。
+3. 保持默认 `mode=auto` + `scx_enable=1` + `game_mode=official` + `touch_aware=1` 即可。
 
 ### 常用命令（Android Root Shell）
 ```sh
 CTL=/data/adb/modules/feather_tune/bin/ctl.sh
 
-su -c "sh $CTL status"                              # 查看实时场景、上限、ADPF、核心分配、cvchg.ko 状态与日志计数
-su -c "sh $CTL adpf"                                # 查看 ADPF 热裕量、uclamp.min/worker_max、syscall 与原生保帧计数
-su -c "sh $CTL corealloc"                           # 查看核心分配活跃租约、隔离 cpuset、停放核、FD LRU 命中与规则
-su -c "sh $CTL corealloc presets"                   # 列出 8 组可选游戏/日常核心分配预设模板
-su -c "sh $CTL corealloc preset com.tencent.tmgp.dfm ue_render" # 一键套用预设（传 clear 清空该应用全部规则）
-su -c "sh $CTL corealloc set com.tencent.mm perf"   # 为单个应用设置包级核心池（支持 perf/low/prime/auto/follow）
-su -c "sh $CTL corealloc add 'com.netease.yyslscn{top2:Thread-}=prime1|prime2'"  # 添加动态 Top-2 规则
-su -c "sh $CTL doctor"                              # 全量环境诊断（拓扑、ADPF、核心分配、fqm 限频归因、hmbird、cvchg）
-su -c "sh $CTL charge"                              # 查看电池/端口功率、设备树标定与 cvchg.ko 7/7 kprobe 健康码
-su -c "sh $CTL chglog list"                         # 列出已保存的充电曲线 CSV 会话（支持 read <file|latest> / del <file>）
-su -c "sh $CTL mode auto"                           # 切换模式：auto | daily | battery | game | perf
-su -c "sh $CTL set intensity 50"                    # 调整空闲省电强度（0~100，默认 50）
-su -c "sh $CTL set core_alloc 1"                    # 开启核心分配双引擎（0=关闭并原子迁回原 cpuset）
-su -c "sh $CTL set bouncing_guard 1"                # 可选：满速/ADPF/激进游戏暂关 cpufreq_bouncing（日常保持原厂）
-su -c "sh $CTL set game_opt_unlimit 1"              # 可选：非风驰游戏档暂清 /proc/game_opt 自身限频（不碰温控）
-su -c "sh $CTL set core_alloc_skip_self 1"          # 可选：核心分配接管游戏时阻止游戏自身覆写亲和性
-su -c "sh $CTL set cvchg_enable 1"                  # 开启多协议恒压与温控闭环（0=关闭并交还原厂）
-su -c "sh $CTL set cvchg_peak_boost 1"              # 可选开启 120W 熄屏峰值短时维持（13 道门禁，默认关闭）
-su -c "sh $CTL pkg add <包名>"                       # 将应用加入游戏名单（精确包名）
-su -c "sh $CTL restore-sched"                       # 仅还原调度/频率/核心分配并暂停调度（不中断当前充电会话）
-su -c "sh $CTL restore"                             # 安全软移交原厂充电、还原全部节点与租约并停用
+su -c "sh $CTL status"                       # 查看实时场景、频率上限、sched_ext 与核心分配状态
+su -c "sh $CTL scx"                          # 查看 scx_feather 引擎状态、拓扑掩码、热裕量与 BPF 调度统计
+su -c "sh $CTL corealloc"                    # 查看核心分配活跃租约、停放核与规则
+su -c "sh $CTL doctor"                       # 全量环境诊断（拓扑、sched_ext、核心分配、fqm 限频归因、hmbird）
+su -c "sh $CTL mode auto"                    # 切换模式：auto | daily | battery | game | perf
+su -c "sh $CTL set scx_enable 0"             # 一键热回退至 WALT/EAS（传 1 恢复 sched_ext）
+su -c "sh $CTL set scx_prime_bias 50"        # 调整超大核晋升倾向（0=最省电，50=均衡，100=最激进）
+su -c "sh $CTL set game_mode official"       # 游戏档：official（让渡风驰）| scx | light | aggressive
+su -c "sh $CTL restore"                      # 卸载 sched_ext、还原全部调速器/上限/核心分配并停用
 ```
 
 ---
@@ -220,46 +157,30 @@ su -c "sh $CTL restore"                             # 安全软移交原厂充�
 ### 目录结构
 ```text
 FeatherTune/
-├── rust/                # 23 个模块化 Rust 源码（零外部 crate）
-│   ├── main.rs          # 主控制 poll 事件循环与 CLI 入口
-│   ├── adpf.rs          # Google ADPF 范式主调度（单轴 sched_setattr、非对称 PID、热裕量、.adpf.journal）
-│   ├── corealloc.rs     # 三层核心分配双引擎（静态语义/Top-N/Auto、隔离 cpuset + affinity/hmbird、.corealloc.journal）
-│   ├── policy.rs        # 场景状态机、迟滞、交互窗口与空闲护栏
-│   ├── props.rs         # 纯内存一次性渲染/ADPF 属性白名单管理（resetprop -n + .prop.journal）
-│   ├── freq.rs          # cpufreq 上限/地板与 freq_qos 语义处理
-│   ├── fg.rs            # top-app cgroup + oom_score_adj 前台识别
-│   ├── events.rs        # inotify 事件监视
-│   ├── uevent.rs        # Linux 内核 NETLINK_KOBJECT_UEVENT 充电插拔事件监听
-│   ├── input.rs         # 只读 evdev 触摸屏与电源键监听
-│   ├── hmbird.rs        # 风驰 hmbird_II 探测与实验钩子
-│   ├── tune.rs          # cgroup uclamp.max / 静态 boost / I/O
-│   ├── journal.rs       # boot_id 绑定的 fail-closed 还原日志（支持 0444 procfs）
-│   ├── cvchg.rs         # UFCS/PPS 恒压 PID + 速度型 PI 温控闭环（DT 自动标定 & cvchg.ko 生命周期）
-│   ├── chglog.rs        # 全协议充电会话 9 列 CSV 曲线记录、梯形积分分析与极值保真降采样
-│   ├── charge.rs        # 电池遥测归一化与兼容降流保护（默认关闭）
-│   ├── net.rs           # 独立 feather-srv 控制面线程（0600 UNIX socket + 令牌认证回环 HTTP + 有界工作池）
-│   ├── icon.rs          # 线程安全缓存 + 有界后台线程 APK 图标提取（参数数组防注入）
-│   └── cfg.rs / cmd.rs / topo.rs / state.rs / util.rs
-├── kmod/                # 独立 GPL-2.0 可逆内核辅助模块 cvchg.c（含 /dev/cvchg_ctl 看门狗）与 6.12 符号 CRC 表
-├── module/              # 可刷入模块文件（service/customize/uninstall/action/webroot/etc/bin）
-├── tests/               # 假 Android 树 + 端到端 / 策略 / ADPF / 控充与曲线 / WebUI 桥 / 打包回归测试
-├── tools/               # ARM64 交叉编译、cvchg.ko 构建与 6 道离线门禁校验、只读采样脚本与全量发布验证
-├── docs/                # 重构设计、控充移植、代码审计、验证记录与使用/构建文档
-└── build.py             # LF 归一化、6 处版本同步、ELF/.ko 校验、Unix 权限打包与源码归档
+├── scx/                 # Linux 6.12 sched_ext CO-RE BPF 调度器与静态 AArch64 加载器
+│   ├── scx_feather.h    # BPF <-> 用户态 ABI 共享结构体与统计下标
+│   ├── scx_feather.bpf.c# 4 级 vtime DSQ + Core Compaction + scx_bpf_cpuperf_set 闭环调频
+│   └── scx_loader.c     # 静态链接 libbpf 1.5 内嵌加载器（PR_SET_PDEATHSIG + 行协议桥）
+├── rust/                # 19 个模块化 Rust 源码（零外部 crate）
+│   ├── main.rs          # 事件循环、CLI、_lock / _detach / _pid-is 与 5 层 cgroup 逃逸
+│   ├── scx.rs           # sched_ext 主控、schedutil 协同、cgroup inode 推送与热裕量外环
+│   ├── corealloc.rs     # 三层核心分配双引擎（静态/Top-N/Auto、cpuset+affinity/hmbird）
+│   ├── policy.rs / freq.rs / fg.rs / events.rs / input.rs / hmbird.rs / tune.rs
+│   └── battery.rs / props.rs / journal.rs / net.rs / icon.rs / cfg.rs / cmd.rs / topo.rs / state.rs / util.rs
+├── module/              # 可刷入模块（service/customize/uninstall/webroot/etc/bin/{feather,scx_feather}）
+├── tests/               # 假 Android 树 + 端到端 / 策略 / sched_ext / 核心分配 / WebUI / 打包回归测试
+├── tools/               # BPF 与 ARM64 构建脚本、摘要校验、A/B 实机基准与解析脚本、全量发布验证
+├── docs/                # sched_ext 主调度调研验证报告、重构/审计文档与构建使用说明
+└── build.py             # LF 归一化、双 ELF 静态校验、6 处版本同步、Unix 权限打包与 GPL 源码归档
 ```
 
 ### 一键验证与打包（Linux / WSL）
-需要 `rustc`（含 `aarch64-unknown-linux-gnu` target）、`aarch64-linux-gnu-gcc`、`qemu-aarch64-static`、`python3`、`node`：
-
 ```bash
-# 全量验证（clippy -D warnings + Rust 单测 + x86 全套回归 + 静态 ARM64 + qemu-aarch64 全套回归 + cvchg.ko 6 道门禁 + 打包自检）
+# 1. 重编 CO-RE BPF 调度器与静态加载器（修改 scx/ 后执行）
+bash tools/build_scx.sh
+
+# 2. 全量验证（clippy -D warnings + Rust 单测 + x86 回归 + 静态 ARM64 + qemu-aarch64 全套回归 + 打包自检）
 bash tools/validate_release.sh
-
-# 单独校验 cvchg.ko（vermagic / this_module 0x640 / 双 MODVERSIONS CRC / 严格 kCFI / PAC / Dynamic SCS）
-python3 tools/verify_ko.py module/bin/cvchg.ko kmod/op15_6.12.symvers
-
-# 打包模块 ZIP、SHA-256 校验与 GPL 对应源码包（输出至 dist/）
-python3 build.py
 ```
 
 ---
@@ -268,25 +189,14 @@ python3 build.py
 
 | 文档 | 内容 |
 | --- | --- |
-| [docs/ADPF_v3.md](docs/ADPF_v3.md) | v3.0 Google ADPF 范式主调度设计、18 项审计加固与一加 15 真机 syscall 实测 |
-| [docs/CVCHG_OP15.md](docs/CVCHG_OP15.md) | 一加 15 ColorOS 17 多协议恒压与闭环温控移植、`cvchg.ko` 6.12 适配与真机验证 |
-| [docs/REFACTOR_v2.md](docs/REFACTOR_v2.md) | v2.0 重构设计依据：内核源码硬事实、参考项目取舍与刻意不做的边界 |
-| [docs/AUDIT_v2.0.md](docs/AUDIT_v2.0.md) | 两轮代码审计完整报告（1 高危 / 10 中危 / 10 低危修复与保留边界） |
-| [docs/VALIDATION_2.0.md](docs/VALIDATION_2.0.md) | x86_64 与 AArch64（`qemu-aarch64-static`）回归记录、产物哈希与未真机验证声明 |
-| [docs/USAGE.md](docs/USAGE.md) | 详细配置项说明、WebUI 通道排查与 CLI 完整命令手册 |
-| [docs/BUILD.md](docs/BUILD.md) | 本地与交叉编译环境配置指南 |
+| [docs/SCHED_EXT_v5.md](docs/SCHED_EXT_v5.md) | **一加 15（SM8850）`sched_ext` 主调度调研、架构设计、场景矩阵与实机 A/B 验证报告** |
+| [docs/REFACTOR_v2.md](docs/REFACTOR_v2.md) | 内核源码硬事实、参考项目取舍与刻意不做的边界 |
+| [docs/AUDIT_v2.0.md](docs/AUDIT_v2.0.md) | 代码审计记录与安全边界 |
+| [docs/USAGE.md](docs/USAGE.md) | 配置项说明、WebUI 通道排查、CLI 命令与实机基准指引 |
+| [docs/BUILD.md](docs/BUILD.md) | BPF / Rust ARM64 交叉编译与测试环境说明 |
 | [docs/HMBIRD.md](docs/HMBIRD.md) | 一加风驰内核（`hmbird_II` / `sched_ext`）机制分析与对照记录 |
 | [CHANGELOG.md](CHANGELOG.md) | 全版本变更日志 |
 
----
-
-## 参考与致谢
-
-- 内核与厂商模块：[OnePlusOSS/android_kernel_oneplus_sm8850](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850/tree/oneplus/sm8850_b_16.0.0_oneplus_15) · [android_kernel_modules_and_devicetree_oneplus_sm8850](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850)
-- 充电与闭环温控参考：[aapplle/op13-cvchg](https://github.com/aapplle/op13-cvchg)（`kmod/cvchg.c` 保持独立 `GPL-2.0` 协议并保留原作者版权归属）
-- 核心分配参考：[SutoLiu/AppOptR](https://github.com/SutoLiu/AppOptR) · [cinitdev/QixiaThreads](https://github.com/cinitdev/QixiaThreads) · [reigadegr/thread-opt](https://github.com/reigadegr/thread-opt) · [murongruyan/muronggameopt](https://github.com/murongruyan/muronggameopt)
-- 开源调度参考：[uperf](https://github.com/yc9559/uperf) · [fas-rs](https://github.com/shadow3aaa/fas-rs) · [MW_CpuTurboScheduler](https://github.com/MoWei-2077/MW_CpuTurboScheduler) · [Encore Tweaks](https://github.com/Rem01Gaming/encore) · [Magisk_AsoulOpt](https://github.com/nakixii/Magisk_AsoulOpt) · [KTweak](https://github.com/tytydraco/KTweak)
-
 ## 许可协议
 
-本项目用户态守护进程、脚本与 WebUI 采用 **[GPL-3.0](LICENSE)** 开源协议；独立内核辅助模块 [`kmod/cvchg.c`](kmod/cvchg.c) 源自 [`aapplle/op13-cvchg`](https://github.com/aapplle/op13-cvchg) 并遵循 **GPL-2.0** 协议（与 Linux 内核一致）。发布二进制时同步提供对应完整源码归档（`FeatherTune_<version>_source.zip`）。
+本项目采用 **[GPL-3.0](LICENSE)** 开源协议（`scx/` 内核 BPF 调度器及加载器为 `GPL-2.0-only`）。发布二进制时同步提供对应完整源码归档（`FeatherTune_<version>_source.zip`）。

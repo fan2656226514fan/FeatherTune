@@ -10,8 +10,8 @@
 use std::fs::File;
 use std::time::Instant;
 
-pub const APP_VER: &str = "v3.3.2";
-pub const APP_VC: i32 = 30302;
+pub const APP_VER: &str = "v5.0.0";
+pub const APP_VC: i32 = 50000;
 pub const MAX_POL: usize = 8;
 pub const MAX_RULES: usize = 64;
 pub const MAX_SEEN: usize = 4096;
@@ -120,47 +120,13 @@ pub struct Cfg {
     pub io_tune: i32,
     pub log_level: i32,
     pub daemon_pin: i32,
-    pub charge_ctrl: i32,
-    pub charge_knee_soc: i32,
-    pub charge_temp_wall: i32,
-    pub charge_resume_temp: i32,
-    pub chg_curve: String,
-    pub battery_cells: i32,
-    // 多协议恒压充电加速与速度型 PI 温控闭环（默认关闭，仅 UFCS/PPS 接管，SVOOC 交还原厂）
-    pub cvchg_enable: i32,
-    pub cvchg_thermal_target: i32,
-    pub cvchg_max_temp: i32,
-    pub cvchg_resume_temp: i32,
-    pub cvchg_setpoint: i32,
-    pub cvchg_pps_setpoint: i32,
-    pub cvchg_cap_max: i32,
-    pub cvchg_pps_cap_max: i32,
-    pub cvchg_derate_floor: i32,
-    pub cvchg_kmod_enable: i32,
-    pub cvchg_ladder_hook: i32,
-    pub cvchg_full_hook: i32,
-    pub cvchg_warm_hook: i32,
-    pub cvchg_pdo_hook: i32,
-    pub cvchg_timer_reset: i32,
-    pub cvchg_peak_boost: i32,
-    pub cvchg_ufcs_enable: i32,
-    pub cvchg_vooc_enable: i32,
-    pub cvchg_pps_enable: i32,
-    pub cvchg_bypass_buck: i32,
-    pub cvchg_shell_inject: i32,
-    pub cvchg_shell_val: i32,
-    // Google ADPF 范式主调度闭环（per-task sched_setattr uclamp + 非对称 PID + 热裕量）
-    pub adpf_enable: i32,
-    pub adpf_target_fps: i32,
-    pub adpf_uclamp_min_max: i32,
-    pub adpf_worker_max: i32,
-    pub adpf_boost_load_up: i32,
-    pub adpf_boost_launch: i32,
-    pub adpf_sf_enable: i32,
-    pub adpf_thermal_headroom: i32,
-    // 纯内存一次性渲染/原生 ADPF 属性开关（默认全部关闭，不写 persist.*，还原与卸载自动清零）
-    pub prop_sf_adpf: i32,
-    pub prop_hwui_hint: i32,
+    // sched_ext (scx_feather) 主调度闭环 + 无损 WALT/EAS 回退 + 热裕量护栏
+    pub scx_enable: i32,
+    pub scx_compaction: i32,
+    pub scx_prime_bias: i32,
+    pub scx_preempt: i32,
+    pub scx_thermal_guard: i32,
+    // 纯内存一次性 GPU 渲染属性（默认关闭，不写 persist.*，还原与卸载自动清零）
     pub prop_adreno_no_aff: i32,
     // 核心分配双引擎（默认关闭；隔离 cpuset + sched_setaffinity 双写 + 双基线租约还原；风驰 official 默认让渡）
     pub core_alloc: i32,
@@ -196,44 +162,11 @@ impl Default for Cfg {
             io_tune: 0,
             log_level: 1,
             daemon_pin: 1,
-            charge_ctrl: 0,
-            charge_knee_soc: 67,
-            charge_temp_wall: 50,
-            charge_resume_temp: 45,
-            chg_curve: "36:100,38:88,40:78,42:66,44:55,50:50".into(),
-            battery_cells: 0,
-            cvchg_enable: 0,
-            cvchg_thermal_target: 450,
-            cvchg_max_temp: 500,
-            cvchg_resume_temp: 480,
-            cvchg_setpoint: 0,
-            cvchg_pps_setpoint: 0,
-            cvchg_cap_max: 0,
-            cvchg_pps_cap_max: 5000,
-            cvchg_derate_floor: 910,
-            cvchg_kmod_enable: 1,
-            cvchg_ladder_hook: 1,
-            cvchg_full_hook: 0,
-            cvchg_warm_hook: 1,
-            cvchg_pdo_hook: 1,
-            cvchg_timer_reset: 1,
-            cvchg_peak_boost: 0,
-            cvchg_ufcs_enable: 1,
-            cvchg_vooc_enable: 1,
-            cvchg_pps_enable: 1,
-            cvchg_bypass_buck: 0,
-            cvchg_shell_inject: 0,
-            cvchg_shell_val: 360,
-            adpf_enable: 1,
-            adpf_target_fps: 0,
-            adpf_uclamp_min_max: 640,
-            adpf_worker_max: 512,
-            adpf_boost_load_up: 320,
-            adpf_boost_launch: 512,
-            adpf_sf_enable: 1,
-            adpf_thermal_headroom: 1,
-            prop_sf_adpf: 0,
-            prop_hwui_hint: 0,
+            scx_enable: 1,
+            scx_compaction: 1,
+            scx_prime_bias: 50,
+            scx_preempt: 1,
+            scx_thermal_guard: 1,
             prop_adreno_no_aff: 0,
             core_alloc: 0,
             core_alloc_cpuset: 1,
@@ -308,7 +241,6 @@ pub struct Runtime {
     pub last_status: String,
     pub cap_pct: (i32, i32),
     pub reason: String,
-    pub sched_paused: bool,
     pub cfg_changed: bool,
     pub state_sig: u64,
     pub state_written: Option<Instant>,
@@ -377,31 +309,6 @@ pub struct EventState {
     pub ok: bool,
 }
 
-#[derive(Clone, Default)]
-pub struct ChgNode {
-    pub path: String,
-    pub valid: bool,
-    pub kind: i32, // 0=µA 1=mA 2=charger v2 current_now（息屏 HIDL 限流）
-}
-
-#[derive(Default)]
-pub struct ChargeState {
-    pub cur: ChgNode,
-    pub suspend: ChgNode,
-    pub ready: bool,
-    pub active: bool,
-    pub suspended: bool,
-    pub last_pct: i32,
-    pub gear: i32,
-    pub orig_cur: i64,
-    pub base_ma: i64,
-    pub v2_written: i64,
-    pub peak_w10: i64,
-    pub peak_on_w10: i64,
-    pub peak_off_w10: i64,
-    pub cells: i32,
-}
-
 // ------------------------------------------------------------------- 状态 ----
 pub struct State {
     pub p: Paths,
@@ -433,11 +340,7 @@ pub struct State {
     pub boost: BoostState,
     pub input: InputState,
     pub ev: EventState,
-    pub uev: crate::uevent::UeventState,
-    pub chg: ChargeState,
-    pub chglog: crate::chglog::ChgLogState,
-    pub cv: crate::cvchg::CvChgState,
-    pub adpf: crate::adpf::AdpfState,
+    pub scx: crate::scx::ScxState,
     pub ca: crate::corealloc::CoreAllocState,
     pub props: crate::props::PropState,
 
@@ -485,11 +388,7 @@ impl State {
             boost: BoostState::default(),
             input: InputState::default(),
             ev: EventState { ino_fd: -1, wd_topapp: -1, wd_data: -1, wd_mod: -1, wd_bright: -1, ..Default::default() },
-            uev: crate::uevent::UeventState::fresh(),
-            chg: ChargeState { last_pct: -1, ..Default::default() },
-            chglog: crate::chglog::ChgLogState::default(),
-            cv: crate::cvchg::CvChgState { last_written_ma: -1, gauge_last_ibat: -1, ..Default::default() },
-            adpf: crate::adpf::AdpfState::fresh(),
+            scx: crate::scx::ScxState::fresh(),
             ca: crate::corealloc::CoreAllocState::default(),
             props: crate::props::PropState::default(),
             apps: Vec::new(),

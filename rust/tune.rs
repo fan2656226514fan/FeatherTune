@@ -269,26 +269,24 @@ fn apply_journaled_toggle(path: &str, active: bool, target_val: &str, tag: &str)
     }
 }
 
-/// P1: 仅在 perf 满速或 game(adpf/aggressive) 场景暂关 cpufreq_bouncing 50ms 弹跳限频；
+/// P1: 仅在 perf 满速或 game(scx/aggressive) 场景暂关 cpufreq_bouncing 50ms 弹跳限频；
 /// 日常/省电/熄屏/官方风驰档立即按日志还原原厂开启态（绝不触碰任何温控节点）。
 pub fn sync_bouncing_guard(scene: &str, game_mode: &str) {
     let want = st().c.enable != 0
         && st().c.bouncing_guard != 0
-        && !st().rt.sched_paused
         && st().rt.screen
-        && (scene == "perf" || (scene == "game" && matches!(game_mode, "adpf" | "aggressive")));
+        && (scene == "perf" || (scene == "game" && matches!(game_mode, "scx" | "aggressive")));
     apply_journaled_toggle(&bouncing_enable_path(), want, "0", "cpufreq_bouncing");
 }
 
-/// P2a: 仅在非 official 游戏档（adpf/aggressive）暂清 oplus_bsp_game_opt 自身 freq_qos 限频，
-/// 防止与 FeatherTune ADPF 闭环双头限频互搏；退出后写回原值触发内核 __freq_qos_request_restore。
+/// P2a: 仅在非 official 游戏档（scx/aggressive）暂清 oplus_bsp_game_opt 自身 freq_qos 限频，
+/// 防止与 FeatherTune sched_ext/频控双头限频互搏；退出后写回原值触发内核 __freq_qos_request_restore。
 pub fn sync_game_opt_unlimit(scene: &str, game_mode: &str) {
     let want = st().c.enable != 0
         && st().c.game_opt_unlimit != 0
-        && !st().rt.sched_paused
         && st().rt.screen
         && scene == "game"
-        && matches!(game_mode, "adpf" | "aggressive");
+        && matches!(game_mode, "scx" | "aggressive");
     apply_journaled_toggle(&gameopt_unlimit_path(), want, "1", "game_opt/disable_cpufreq_limit");
 }
 
@@ -299,7 +297,6 @@ pub fn sync_skip_gameself_affinity(active: bool) {
         && st().c.enable != 0
         && st().c.core_alloc != 0
         && st().c.core_alloc_skip_self != 0
-        && !st().rt.sched_paused
         && st().rt.screen;
     apply_journaled_toggle(&skip_gameself_aff_path(), want, "1", "game_opt/skip_gameself_setaffinity");
 }

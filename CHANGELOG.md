@@ -1,6 +1,43 @@
 # 变更说明
 
-版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，ADPF 主调度设计见 [ADPF_v3.md](docs/ADPF_v3.md)，v2 重构依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)。
+版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，`sched_ext` 主调度设计与一加 15 实机 A/B 验证见 [SCHED_EXT_v5.md](docs/SCHED_EXT_v5.md)，v2 重构依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)。
+
+## v5.0.0 · 2026-12-31
+
+彻底移除旧版 Google ADPF 调度代码、临时属性与配置，全面重构为 **Linux 6.12 `sched_ext`（`scx_feather`）主调度引擎 + WALT/EAS 无损回退 + 一加风驰零冲突协同**，并在一加 15（`PLK110` / ColorOS 17 / `6.12.69`）完成全链路实机 `ftrace` / `gfxinfo` / 深睡 / 功耗与并发 A/B 验证：
+
+- **彻底剔除 Google ADPF**：
+  - 删除 `rust/adpf.rs`、`docs/ADPF_v3.md`、`tests/test_adpf_regressions.py`；
+  - 移除 `adpf_*`、`prop_sf_adpf`、`prop_hwui_hint` 配置键、`game_mode=adpf`、`adpf` 命令、`/adpf` HTTP 接口及 WebUI ADPF 控件（[`rust/props.rs`](rust/props.rs) 仅保留可选 `prop_adreno_no_aff`）；
+  - [`module/customize.sh`](module/customize.sh) 新增 `v4.x → v5.0` 自动迁移（备份 `config.ini.v4.bak`，注释清理旧 ADPF 键，将 `game_mode=adpf` 平滑迁移至 `game_mode=scx`，补全 `scx_*` 配置键并确保清理残留 `$DATA/stop`）。
+- **全新 Linux 6.12 `sched_ext` CO-RE BPF 主调度器 `scx_feather`**（[`scx/`](scx/)、[`rust/scx.rs`](rust/scx.rs)）：
+  - 新增 [`scx/scx_feather.h`](scx/scx_feather.h)、[`scx/scx_feather.bpf.c`](scx/scx_feather.bpf.c) 与静态链接 `libbpf 1.5` 的 AArch64 加载器 [`scx/scx_loader.c`](scx/scx_loader.c) → [`module/bin/scx_feather`](module/bin/scx_feather)（零动态依赖、内嵌 CO-RE BPF ELF、`PR_SET_PDEATHSIG` 进程联退、`timeout_ms=5000` 内核看门狗）；
+  - 实现 4 级 vtime DSQ（`CRIT` / `PERF` / `PRIME` / `BG`）、O(1) Android cgroup v1 `kernfs_node->id` 分类、性能簇紧凑装箱（Core Compaction）、O(1) 无锁位图抢占（`tier_cpu_mask` + 100µs 抢占保护门槛防缓存抖动）、16 级双曲线非对称目标负载表（`asym_margin_pct`）、`DSQ_BG` 33.3ms 防饥饿轮转、2048 槽静态预分配 `task_ctx_prealloc_map` 兜底池、基于实机 `cpu_capacity=762/1024` 折算的 `scx_bpf_cpuperf_set()` → `schedutil` 闭环调频、`ops.init()` 全核归零、`24ms` `CRIT` 帧间保频与过期空闲核清扫；
+  - 进入游戏（默认 `game_mode=official`）或相机场景自动卸载 `scx_feather` 并原子还原 `walt`，与 `oplusHmbirdBpfManager` 零冲突；新增 `game_mode=scx` 低时延游戏档；不支持 `sched_ext`/BTF 或关闭 `scx_enable=0` 时无损回退至 WALT/EAS；
+  - 壳温/CPU 热裕量外环自动跳过 `emul_temp > 0` 壳温区，确保与独立 [`OP15Charge`](https://github.com/mingzun09/OP15Charge) 共存不致盲。
+- **KernelSU 5 层 cgroup 逃逸与跨重启保活加固**（[`rust/util.rs`](rust/util.rs)、[`rust/main.rs`](rust/main.rs)、[`module/service.sh`](module/service.sh)）：
+  - 新增 `escape_app_cgroups()` 与 `feather _detach` 双 fork 脱壳启动器，将守护进程与监督器迁移至 `cgroup2`/`freezer`/`cpuset`/`cpuctl`/`blkio` 根层级并忽略 `SIGHUP`，彻底避免清除 KSU 管理器后台触发 `cgroup.kill` 或 ColorOS Hans 冻结；
+  - `$DATA/stop` 绑定 `boot_id`，开机 `boot` 分支自动清理上次开机遗留的过期停止标记。
+- **WebUI、测试、构建与实机基准**：
+  - WebUI 概览/调度/设置页全面切换为 `sched_ext` 控制面（主开关、紧凑装箱、关键抢占、热裕量护栏、超大核晋升倾向滑条、`SCX` 游戏档与 `/scx` 实时遥测）；
+  - 新增 [`tests/test_scx_regressions.py`](tests/test_scx_regressions.py)、[`tools/build_scx.sh`](tools/build_scx.sh)、[`tools/bench_scx_ab.sh`](tools/bench_scx_ab.sh) 与 [`tools/parse_bench_ab.py`](tools/parse_bench_ab.py)；[`tools/build_info.py`](tools/build_info.py) 与 [`build.py`](build.py) 双向绑定并校验 `bin/feather` 与 `bin/scx_feather` 静态 AArch64 ELF；
+  - 全套 WSL 双架构（x86_64 + `qemu-aarch64-static`）234 项测试全绿，并在一加 15 完成实机 A/B 验证（详见 [docs/SCHED_EXT_v5.md](docs/SCHED_EXT_v5.md)）。
+
+## v4.0.0 · 2026-12-31
+
+彻底将调度与充电拆分为两个完全独立的开源项目：**FeatherTune（纯调度优化）** 与 **[OP15Charge](https://github.com/mingzun09/OP15Charge)（一加 15 专属控充、曲线与解容）**，大幅精简守护进程与安装包体积，确保二者同时安装零冲突无缝共存：
+
+- **移除全部充电控制与内核模块**：
+  - 删除 `kmod/`（`cvchg.c`、`op15_6.12.symvers`）、`module/bin/cvchg.ko`、`rust/{cvchg,chglog,charge,uevent}.rs`、`tools/{build_ko.sh,verify_ko.py}`、`tests/test_cvchg_regressions.py` 与 `docs/CVCHG_OP15.md`；
+  - 新建严格只读的 [`rust/battery.rs`](rust/battery.rs)，仅提供 `capacity` / `temp` / `status` 读数，供低电省电场景、ADPF 热裕量兜底与概览展示，零充电节点写入；
+  - 移除 `charge_ctrl` / `charge_*` / `battery_cells` / `cvchg_*` 配置键与 `/charge`、`/chglog*`、`/power`、`/restore-sched` 接口，[`rust/journal.rs`](rust/journal.rs) 清理 `oplus-votable` 专用回放分支。
+- **与独立 `OP15Charge` 零冲突共存保护**：
+  - [`rust/adpf.rs`](rust/adpf.rs) 热裕量外环改为直接检查各壳温区同级 `emul_temp` 节点，若外部充电模块正在注入壳温则自动跳过该温区，避免致盲 ADPF；
+  - [`module/uninstall.sh`](module/uninstall.sh) 移除 `rmmod cvchg`，卸载 FeatherTune 绝不影响独立运行的充电内核模块；
+  - [`module/customize.sh`](module/customize.sh) 新增 `v3.x → v4.0` 迁移：覆盖升级时自动备份 `config.ini.v3.bak` 并注释清理遗留充电配置键，保留全部调度、应用与核心分配规则。
+- **WebUI 精简为 4 栏纯调度界面**（[`module/webroot/`](module/webroot/)）：
+  - 悬浮底栏调整为 4 栏（概览 · 调度 · 应用 · 设置），彻底移除充电页、Canvas 曲线、历史会话/删除弹层、充电流体云与控充开关；概览电池卡改为纯只读电量与供电状态展示，还原参数确认弹层简化为标准二次确认。
+- **构建、打包与回归测试同步**：[`build.py`](build.py) 显式拒绝打包任何 `.ko` 内核模块并补充 `corealloc.conf` 必填校验，全量测试通过 `clippy -D warnings`、x86_64 与 AArch64（`qemu-aarch64-static`）双架构验证。
 
 ## v3.3.2 · 2026-12-21
 

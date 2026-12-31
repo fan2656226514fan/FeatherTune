@@ -75,6 +75,7 @@ pub const O_WRONLY: CInt = 1;
 pub const EINTR: CInt = 4;
 pub const ENFILE: CInt = 23;
 pub const EMFILE: CInt = 24;
+pub const PR_SET_PDEATHSIG: CInt = 1;
 pub const PR_SET_NAME: CInt = 15;
 pub const PR_SET_TIMERSLACK: CInt = 29;
 pub const LOCK_EX: CInt = 2;
@@ -94,6 +95,71 @@ pub fn cstr(s: &str) -> Vec<u8> {
     let mut v = s.as_bytes().to_vec();
     v.push(0);
     v
+}
+
+/// 关闭所有编号 >= min_fd 的继承句柄（通过 /proc/self/fd 扫描），避免持有 KSU 管道或锁文件
+pub fn close_fds_from(min_fd: CInt) {
+    let mut fds: Vec<CInt> = Vec::new();
+    if let Ok(rd) = fs::read_dir("/proc/self/fd") {
+        for e in rd.flatten() {
+            if let Ok(fd) = e.file_name().to_string_lossy().parse::<CInt>() {
+                if fd >= min_fd {
+                    fds.push(fd);
+                }
+            }
+        }
+    }
+    for fd in fds {
+        unsafe {
+            close(fd);
+        }
+    }
+}
+
+/// 将当前进程迁移至全部已挂载 cgroup v1/v2 根层级（cgroup2 / freezer / cpuset / cpuctl / blkio），
+/// 彻底逃离 KernelSU Manager WebUI 应用 cgroup，防止划掉管理器触发 cgroup.kill 或 ColorOS Hans 冻结。
+pub fn escape_app_cgroups() {
+    if st().p.sys != "/sys" || unsafe { geteuid() } != 0 {
+        return;
+    }
+    let pid = unsafe { getpid() };
+    if pid <= 1 {
+        return;
+    }
+    let payload = format!("{}\n", pid);
+    let mut mounts: Vec<String> = Vec::new();
+    if let Some(txt) = read_all("/proc/mounts") {
+        for line in txt.lines() {
+            let mut it = line.split_whitespace();
+            let _dev = it.next();
+            let Some(mnt) = it.next() else { continue };
+            let Some(fstype) = it.next() else { continue };
+            if fstype == "cgroup" || fstype == "cgroup2" {
+                let p = format!("{}/cgroup.procs", mnt);
+                if !mounts.contains(&p) {
+                    mounts.push(p);
+                }
+            }
+        }
+    }
+    for fallback in [
+        "/sys/fs/cgroup/cgroup.procs",
+        "/dev/freezer/cgroup.procs",
+        "/dev/cpuset/cgroup.procs",
+        "/dev/cpuctl/cgroup.procs",
+        "/dev/blkio/cgroup.procs",
+    ] {
+        let s = fallback.to_string();
+        if !mounts.contains(&s) {
+            mounts.push(s);
+        }
+    }
+    for procs in mounts {
+        // 切勿带 O_TRUNC 打开 cgroup.procs；仅 O_WRONLY 写入自身 PID
+        if let Ok(mut f) = fs::OpenOptions::new().write(true).open(&procs) {
+            let _ = f.write_all(payload.as_bytes());
+        }
+    }
 }
 
 // -------------------------------------------------------------------- io ----
@@ -445,14 +511,6 @@ pub fn ts_string() -> String {
     format!("{:02}-{:02} {:02}:{:02}:{:02}", m, d, sec / 3600, (sec / 60) % 60, sec % 60)
 }
 
-pub fn file_ts_string() -> String {
-    let t = now_s() + st().tz_off;
-    let days = t.div_euclid(86400);
-    let sec = t.rem_euclid(86400);
-    let (y, m, d) = civil(days);
-    format!("{:04}{:02}{:02}_{:02}{:02}{:02}", y, m, d, sec / 3600, (sec / 60) % 60, sec % 60)
-}
-
 // ------------------------------------------------------------------- 日志 ----
 const LOG_MAX: u64 = 512 * 1024;
 
@@ -580,17 +638,6 @@ pub fn now_boottime_ms() -> u64 {
     1
 }
 
-/// 申请/释放 Android 内核短期 wakelock（仅在真实 /sys 且需要跨越 2s 关键脉冲时调用）
-pub fn acquire_wakelock(name: &str) -> bool {
-    let p = format!("{}/power/wake_lock", st().p.sys);
-    exists(&p) && wrp(&p, name)
-}
-
-pub fn release_wakelock(name: &str) -> bool {
-    let p = format!("{}/power/wake_unlock", st().p.sys);
-    exists(&p) && wrp(&p, name)
-}
-
 pub fn parse_hex(s: &str) -> u64 {
     let t = s.trim();
     let t = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
@@ -652,17 +699,12 @@ pub fn pkg_ok(pkg: &str) -> bool {
 
 /// 运行命令（参数数组，不经 shell），返回 (stdout, 退出码)。超时整组 SIGKILL。
 pub fn run_argv(argv: &[&str], timeout_ms: u64, max_out: usize) -> Option<(String, i32)> {
-    run_argv_impl(argv, timeout_ms, max_out, false).map(|(b, c)| (String::from_utf8_lossy(&b).to_string(), c))
-}
-
-/// 运行命令并将 stderr 合并到 stdout（用于捕获 insmod/rmmod 等系统工具真实报错）。
-pub fn run_argv_merged(argv: &[&str], timeout_ms: u64, max_out: usize) -> Option<(String, i32)> {
-    run_argv_impl(argv, timeout_ms, max_out, true).map(|(b, c)| (String::from_utf8_lossy(&b).to_string(), c))
+    run_argv_bytes(argv, timeout_ms, max_out).map(|(b, c)| (String::from_utf8_lossy(&b).to_string(), c))
 }
 
 /// 同上，输出保持原始字节（用于图片等二进制数据）
 pub fn run_argv_bytes(argv: &[&str], timeout_ms: u64, max_out: usize) -> Option<(Vec<u8>, i32)> {
-    run_argv_impl(argv, timeout_ms, max_out, false)
+    run_argv_impl(argv, timeout_ms, max_out)
 }
 
 /// 若 fd 落入 0..=2，将其挪到 >=3（带 CLOEXEC），避免 dup2(x, x) 不清除 O_CLOEXEC 导致子进程丢 stdio
@@ -691,7 +733,7 @@ pub unsafe fn child_reset_oom_adj() {
     }
 }
 
-fn run_argv_impl(argv: &[&str], timeout_ms: u64, max_out: usize, merge_stderr: bool) -> Option<(Vec<u8>, i32)> {
+fn run_argv_impl(argv: &[&str], timeout_ms: u64, max_out: usize) -> Option<(Vec<u8>, i32)> {
     if argv.is_empty() {
         return None;
     }
@@ -736,7 +778,7 @@ fn run_argv_impl(argv: &[&str], timeout_ms: u64, max_out: usize, merge_stderr: b
             child_reset_oom_adj();
             dup2(dn, 0);
             dup2(fds[1], 1);
-            dup2(if merge_stderr { fds[1] } else { dn }, 2);
+            dup2(dn, 2);
             execvp(ptrs[0], ptrs.as_ptr());
             execv(fallback.as_ptr(), ptrs.as_ptr());
             _exit(127);

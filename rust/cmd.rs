@@ -8,8 +8,8 @@
 use std::fs;
 use std::time::Instant;
 
+use crate::battery::*;
 use crate::cfg::*;
-use crate::charge::*;
 use crate::state::{st, APP_VC, APP_VER};
 use crate::topo::*;
 use crate::util::*;
@@ -24,12 +24,8 @@ fn pol_max(idx: isize) -> i64 {
 }
 
 /// 核心状态（WebUI 依赖这些键名；先收集外部派生读数再只读借用 st()，彻底消除重叠 &mut 别名 UB）
-pub fn core_status_with_ps(ps_opt: Option<&PowerState>) -> String {
+pub fn core_status() -> String {
     let (ip, ipr, pol_n) = (st().idx_perf, st().idx_prime, st().pol.len());
-    let ps = match ps_opt {
-        Some(p) => p.clone(),
-        None => read_power_state(),
-    };
     let cap_p = freq::cap_khz(ip);
     let cap_pr = freq::cap_khz(ipr);
     let max_p = pol_max(ip);
@@ -42,13 +38,11 @@ pub fn core_status_with_ps(ps_opt: Option<&PowerState>) -> String {
         hmbird::live()
     };
     let uclamp_act = tune::uclamp_touched();
-    let cells = battery_cells();
-    let (cl_act, cl_rows) = crate::chglog::active_status();
-    let adpf_s = crate::adpf::status_lines();
+    let scx_s = crate::scx::status_lines();
     let ca_s = crate::corealloc::status_lines();
     let props_s = crate::props::status_lines();
     let oplus_s = tune::oplus_status_lines();
-    let cvchg_s = crate::cvchg::status_lines();
+    let batt_status_live = battery_status();
 
     let s = &*st();
     let profile = if s.daemon {
@@ -61,7 +55,12 @@ pub fn core_status_with_ps(ps_opt: Option<&PowerState>) -> String {
         "stopped".to_string()
     };
     let c = &s.c;
-    let mut o = String::with_capacity(2048);
+    let batt_status = if !batt_status_live.is_empty() {
+        batt_status_live
+    } else {
+        s.rt.last_status.clone()
+    };
+    let mut o = String::with_capacity(1536);
     let mut kv = |k: &str, v: String| {
         o.push_str(k);
         o.push('=');
@@ -77,6 +76,7 @@ pub fn core_status_with_ps(ps_opt: Option<&PowerState>) -> String {
     kv("interactive", b(s.rt.interactive || s.rt.burst_until.map(|t| Instant::now() < t).unwrap_or(false)).to_string());
     kv("battery", s.rt.last_batt.to_string());
     kv("temp", s.rt.last_temp.to_string());
+    kv("batt_status", batt_status);
     kv("cap_perf", cap_p.to_string());
     kv("cap_prime", cap_pr.to_string());
     kv("cap_perf_pct", s.rt.cap_pct.0.to_string());
@@ -96,29 +96,8 @@ pub fn core_status_with_ps(ps_opt: Option<&PowerState>) -> String {
     kv("touch_dev", b(s.input.touch_ok).to_string());
     kv("key_dev", b(s.input.key_ok).to_string());
     kv("inotify", b(s.ev.ok).to_string());
-    kv("uevent", b(s.uev.ok).to_string());
     kv("fg_source", s.fg.source.to_string());
     kv("journal", s.journal.len().to_string());
-    kv("chg_mv", ps.vbat_mv.to_string());
-    kv("chg_ma", ps.ibat_ma.to_string());
-    kv("chg_w", ps.chg_w10.to_string());
-    kv("chg_in_w", ps.in_w10.to_string());
-    kv("chg_dischg_w", ps.dischg_w10.to_string());
-    kv("chg_net_dischg", b(ps.net_dischg).to_string());
-    kv("chg_proto", ps.proto);
-    kv("chg_peak", s.chg.peak_w10.to_string());
-    kv("chg_peak_on", s.chg.peak_on_w10.to_string());
-    kv("chg_peak_off", s.chg.peak_off_w10.to_string());
-    kv("plugged", b(ps.plugged).to_string());
-    kv("charging", b(ps.charging).to_string());
-    kv("cells", cells.to_string());
-    kv("chg_status", ps.status);
-    kv("chg_gear", s.chg.gear.to_string());
-    kv("chg_node", if s.chg.cur.valid { chg_kind_name(s.chg.cur.kind).to_string() } else { "none".into() });
-    kv("chg_suspend", b(s.chg.suspended).to_string());
-    kv("chg_last_pct", s.chg.last_pct.to_string());
-    kv("chglog_active", cl_act);
-    kv("chglog_rows", cl_rows.to_string());
     kv("intensity", c.intensity.to_string());
     kv("cfg_enable", c.enable.to_string());
     kv("cfg_mode", c.mode.clone());
@@ -130,61 +109,46 @@ pub fn core_status_with_ps(ps_opt: Option<&PowerState>) -> String {
     kv("cfg_kill_boost", c.kill_boost.to_string());
     kv("cfg_io", c.io_tune.to_string());
     kv("cfg_launch_boost", c.launch_boost.to_string());
-    kv("cfg_charge_ctrl", c.charge_ctrl.to_string());
     kv("cfg_game_mode", c.game_mode.clone());
     kv("cfg_log_level", c.log_level.to_string());
     kv("version", APP_VER.to_string());
-    o.push_str(&adpf_s);
+    o.push_str(&scx_s);
     o.push_str(&ca_s);
     o.push_str(&props_s);
     o.push_str(&oplus_s);
-    o.push_str(&cvchg_s);
     o
-}
-
-pub fn core_status() -> String {
-    core_status_with_ps(None)
 }
 
 fn volatile(line: &str) -> bool {
     [
-        "chg_mv=",
-        "chg_ma=",
-        "chg_w=",
-        "chg_in_w=",
-        "chg_dischg_w=",
         "temp=",
         "uptime=",
         "updated=",
         "interactive=",
-        "adpf_uclamp_min=",
-        "adpf_worker_max=",
-        "adpf_jank=",
-        "adpf_headroom=",
-        "adpf_crit_tids=",
-        "adpf_work_tids=",
-        "adpf_delay_us=",
-        "adpf_busy_pct=",
-        "adpf_syscalls=",
+        "scx_headroom=",
+        "scx_skin_mc=",
+        "scx_cpu_mc=",
+        "scx_local=",
+        "scx_global=",
+        "scx_crit=",
+        "scx_prime=",
+        "scx_bg=",
+        "scx_preempt=",
+        "scx_starve=",
+        "scx_cpuperf=",
         "core_alloc_leased=",
         "core_alloc_parked=",
         "oplus_bouncing_node=",
         "oplus_gameopt_node=",
         "oplus_skipaff_node=",
-        "cvchg_target_ma=",
-        "cvchg_ceiling_ma=",
-        "cvchg_th_pred=",
-        "cvchg_vbat_diff_mv=",
-        "cvchg_peak_active=",
-        "chglog_rows=",
     ]
     .iter()
     .any(|k| line.starts_with(k))
 }
 
-/// 只有内容（去掉易变字段）变化，或距上次写入超过 60 秒时才落盘；支持复用本拍 PowerState
-pub fn state_write_with_ps(force: bool, ps_opt: Option<&PowerState>) {
-    let mut s = core_status_with_ps(ps_opt);
+/// 只有内容（去掉易变字段）变化，或距上次写入超过 60 秒时才落盘
+pub fn state_write(force: bool) {
+    let mut s = core_status();
     let sig = s.lines().filter(|l| !volatile(l)).fold(0xcbf29ce484222325u64, |h, l| {
         l.bytes().fold(h, |h, c| (h ^ c as u64).wrapping_mul(0x100000001b3))
     });
@@ -198,10 +162,6 @@ pub fn state_write_with_ps(force: bool, ps_opt: Option<&PowerState>) {
         st().rt.state_sig = sig;
         st().rt.state_written = Some(now);
     }
-}
-
-pub fn state_write(force: bool) {
-    state_write_with_ps(force, None);
 }
 
 pub fn write_stopped_state(profile: &str) {
@@ -271,8 +231,8 @@ fn cmd_doctor() -> String {
     let mut o = format!("== FeatherTune doctor {} ==\n", APP_VER);
     o.push_str(&format!("kernel={}\n", rdline("/proc/sys/kernel/osrelease").unwrap_or("?".into())));
     o.push_str(&format!(
-        "daemon={} inotify={} uevent={} uevent_events={} touch_dev={} key_dev={} input_events={}\n",
-        b(st().daemon), b(st().ev.ok), b(st().uev.ok), st().uev.events, b(st().input.touch_ok), b(st().input.key_ok), st().input.events
+        "daemon={} inotify={} touch_dev={} key_dev={} input_events={}\n",
+        b(st().daemon), b(st().ev.ok), b(st().input.touch_ok), b(st().input.key_ok), st().input.events
     ));
     o.push_str(&masks_lines());
     for i in 0..st().pol.len() {
@@ -330,14 +290,11 @@ fn cmd_doctor() -> String {
             o.push_str(&format!("selftest {}={}\n", n, if hmbird::selftest(n, v, me) { "ok" } else { "FAIL" }));
         }
     }
-    o.push_str(&format!("battery={}% {} temp={} cells={}\n", battery_cap(), battery_status(), battery_temp(), battery_cells()));
-    charge_init();
-    o.push_str(&format!("charge ctrl={} node={} kind={} suspend_node={}\n", st().c.charge_ctrl, if st().chg.cur.valid { st().chg.cur.path.clone() } else { "-".into() }, chg_kind_name(st().chg.cur.kind), if st().chg.suspend.valid { st().chg.suspend.path.clone() } else { "-".into() }));
-    o.push_str(&crate::adpf::doctor_lines());
+    o.push_str(&format!("battery={}% {} temp={}\n", battery_cap(), battery_status(), battery_temp()));
+    o.push_str(&crate::scx::doctor_lines());
     o.push_str(&crate::corealloc::doctor_lines());
     o.push_str(&crate::props::doctor_lines());
     o.push_str(&tune::oplus_doctor_lines());
-    o.push_str(&crate::cvchg::doctor_lines());
     let pid = rdnum(&st().p.pid);
     o.push_str(&format!("daemon pid={} alive={}\n", pid.max(0), b(pid_alive(pid))));
     o
@@ -474,86 +431,6 @@ fn cmd_apps(args: &[&str], pre_pkgs: Option<&[String]>) -> String {
     out
 }
 
-fn cmd_charge() -> String {
-    charge_init();
-    let (mv, ma) = chg_read_power();
-    let cur_path = st().chg.cur.path.clone();
-    let cur_valid = st().chg.cur.valid;
-    let orig = if cur_valid {
-        journal::orig_of(&cur_path).or_else(|| rdline(&cur_path)).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let cap = battery_cap();
-    let temp = battery_temp();
-    let status = battery_status();
-    let pw10 = power_w10(mv, ma);
-    let cells = battery_cells();
-    let adap10 = adapter_power_w10();
-    let s = &*st();
-    let c = &s.chg;
-    let mut o = format!(
-        "enabled={} active={} suspended={} gear={} last_pct={}\nnode={} kind={} orig={}\nsuspend_node={}\nsoc={} temp={} status={} knee={} wall={} resume={} curve={}\npower={:.1}W cells={} vbat={}mV ibat={:+}mA adapter={:.1}W peak={:.1}W on={:.1}W off={:.1}W\n",
-        s.c.charge_ctrl,
-        b(c.active),
-        b(c.suspended),
-        c.gear,
-        c.last_pct,
-        if c.cur.valid { c.cur.path.as_str() } else { "-" },
-        chg_kind_name(c.cur.kind),
-        orig,
-        if c.suspend.valid { c.suspend.path.as_str() } else { "-" },
-        cap,
-        temp,
-        status,
-        s.c.charge_knee_soc,
-        s.c.charge_temp_wall,
-        s.c.charge_resume_temp,
-        s.c.chg_curve,
-        pw10 as f64 / 10.0,
-        cells,
-        voltage_mv(mv),
-        current_ma(ma),
-        adap10 as f64 / 10.0,
-        c.peak_w10 as f64 / 10.0,
-        c.peak_on_w10 as f64 / 10.0,
-        c.peak_off_w10 as f64 / 10.0
-    );
-    o.push_str(&crate::cvchg::doctor_lines());
-    o
-}
-
-fn cmd_power() -> String {
-    let (mv, ma) = chg_read_power();
-    let w10 = power_w10(mv, ma);
-    let mut out = format!(
-        "soc={} temp={} status={} cells={}\nbattery: vbat={}mV ibat={:+}mA → {}.{}W\n",
-        battery_cap(),
-        battery_temp(),
-        battery_status(),
-        battery_cells(),
-        voltage_mv(mv),
-        current_ma(ma),
-        w10 / 10,
-        w10 % 10
-    );
-    let dir = format!("{}/class/power_supply", st().p.sys);
-    let mut names: Vec<String> = fs::read_dir(&dir).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
-    names.sort();
-    for n in names.iter().take(12) {
-        let mut line = String::new();
-        for a in ["online", "status", "type", "voltage_now", "voltage_max", "current_now", "current_max", "capacity", "temp"] {
-            if let Some(v) = rdline(&format!("{}/{}/{}", dir, n, a)) {
-                line.push_str(&format!("{}={} ", a, v));
-            }
-        }
-        if !line.is_empty() {
-            out.push_str(&format!("{}: {}\n", n, line.trim_end()));
-        }
-    }
-    out
-}
-
 fn cmd_boost() -> String {
     let mut out = String::new();
     let walt = format!("{}/sys/walt", st().p.proc_);
@@ -577,13 +454,11 @@ fn apply_now() -> String {
         return "ok=saved daemon=down\n".into();
     }
     st().rt.cfg_changed = true;
-    crate::cvchg::on_config_changed();
     let now = Instant::now();
     policy::evaluate(now, true);
     crate::props::sync(false);
-    crate::adpf::tick(now);
+    crate::scx::sync(now, false);
     crate::corealloc::tick(now);
-    crate::cvchg::cvchg_tick(now);
     state_write(true);
     format!("applied={} perf={} prime={}\n", st().rt.cur, freq::cap_khz(st().idx_perf), freq::cap_khz(st().idx_prime))
 }
@@ -605,41 +480,21 @@ pub fn run_cmd_with_pkgs(line: &str, pre_pkgs: Option<&[String]>) -> String {
         "status" => cmd_status(),
         "doctor" | "probe" => cmd_doctor(),
         "rules" => fs::read_to_string(&st().p.rules).unwrap_or_default(),
-        "apply" => {
-            st().rt.sched_paused = false;
-            apply_now()
-        }
+        "apply" => apply_now(),
         "mode" => match args.get(1) {
             Some(m) => match cfg_set("mode", m) {
-                Ok(()) => {
-                    st().rt.sched_paused = false;
-                    apply_now()
-                }
+                Ok(()) => apply_now(),
                 Err(e) => format!("err={}\n", if e == "bad_value" { "bad_mode" } else { e }),
             },
             None => "err=usage\n".into(),
         },
         "set" => match (args.get(1), args.get(2)) {
             (Some(k), Some(v)) => match cfg_set(k, v) {
-                Ok(()) => {
-                    if matches!((*k, *v), ("enable", "1") | ("mode", _) | ("adpf_enable", "1") | ("core_alloc", "1")) {
-                        st().rt.sched_paused = false;
-                    }
-                    apply_now()
-                }
+                Ok(()) => apply_now(),
                 Err(e) => format!("err={}\n", e),
             },
             _ => "err=usage\n".into(),
         },
-        "restore-sched" => {
-            if st().daemon {
-                policy::restore_sched_only();
-                state_write(true);
-                "ok=restored_sched\n".into()
-            } else {
-                "err=daemon_down\n".into()
-            }
-        }
         "restore" => {
             if cfg_set("enable", "0").is_err() {
                 return "err=write\n".into();
@@ -687,7 +542,7 @@ pub fn run_cmd_with_pkgs(line: &str, pre_pkgs: Option<&[String]>) -> String {
             },
             None => "err=missing_pkg\n".into(),
         },
-        "adpf" => crate::adpf::doctor_lines(),
+        "scx" => crate::scx::doctor_lines(),
         "corealloc" => match args.get(1).copied().unwrap_or("status") {
             "status" | "doctor" => crate::corealloc::doctor_lines(),
             "rules" => crate::corealloc::cmd_rules_raw(),
@@ -738,17 +593,6 @@ pub fn run_cmd_with_pkgs(line: &str, pre_pkgs: Option<&[String]>) -> String {
             },
             _ => "err=usage\n".into(),
         },
-        "charge" => cmd_charge(),
-        "chglog" => match args.get(1).copied().unwrap_or("list") {
-            "list" => crate::chglog::cmd_list(),
-            "read" => crate::chglog::cmd_read(args.get(2).copied().unwrap_or("latest")),
-            "del" | "delete" => match args.get(2).copied() {
-                Some(f) => crate::chglog::cmd_delete(f),
-                None => "err=bad_file\n".into(),
-            },
-            _ => "err=usage\n".into(),
-        },
-        "power" => cmd_power(),
         "boost" => cmd_boost(),
         "masks" => masks_lines(),
         "journal" => {

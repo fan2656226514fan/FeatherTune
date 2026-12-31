@@ -3,7 +3,7 @@
 MODDIR=$(CDPATH= cd "${0%/*}" 2>/dev/null && pwd -P) || exit 0
 DATA=${FEATHER_DATA:-/data/adb/feather}
 mkdir -p "$DATA" 2>/dev/null || exit 0
-for f in config.ini games.conf rules.conf apps.conf labels.conf; do
+for f in config.ini games.conf rules.conf corealloc.conf apps.conf labels.conf; do
   [ -e "$DATA/$f" ] || cp "$MODDIR/etc/$f" "$DATA/$f" 2>/dev/null
 done
 # A deliberate manual stop (or upgrade stop) lasts until the next boot or an explicit ctl.sh start.

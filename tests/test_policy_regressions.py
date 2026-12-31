@@ -209,40 +209,24 @@ class PolicyRegressions(unittest.TestCase):
         self.assertIn("ok=deleted:", self.cmd("app del com.test.app"))
         self.assertEqual(self.status().get("profile"), "daily")
 
-    def test_charge_suspend_does_not_oscillate_when_status_changes(self):
+    def test_charging_keys_and_commands_rejected_without_touching_power_supply(self):
         ps = self.fake / "sys/class/power_supply/battery"
         usb = self.fake / "sys/class/power_supply/usb"
-        self.fg(1111, 5555)
-        self.start("daily")
-        self.cmd("set charge_ctrl 1")
         (usb / "online").write_text("1\n")
-        (ps / "capacity").write_text("50\n")
-        (ps / "temp").write_text("540\n")
-        (ps / "status").write_text("Charging\n")
-        wait_for(lambda: (ps / "input_suspend").read_text().strip() == "1", 4, "input_suspend=1")
-        # 模拟驱动在 input_suspend=1 后把 battery/status 改为 Not charging（线未拔）
-        (ps / "status").write_text("Not charging\n")
-        time.sleep(2.3)
-        self.assertEqual((ps / "input_suspend").read_text().strip(), "1", "线未拔且温度未降，不能振荡解除暂停")
-        self.assertEqual(self.status().get("chg_suspend"), "1")
-        # 拔线（usb/online=0）后必须立刻还原
-        (usb / "online").write_text("0\n")
-        wait_for(lambda: (ps / "input_suspend").read_text().strip() == "0", 4, "unplug restores suspend")
-        self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "6000000")
-
-    def test_charge_tick_respects_enable_zero(self):
-        ps = self.fake / "sys/class/power_supply/battery"
-        self.fg(1111, 5555)
-        self.start("daily")
-        self.cmd("set charge_ctrl 1")
         (ps / "capacity").write_text("50\n")
         (ps / "temp").write_text("500\n")
         (ps / "status").write_text("Charging\n")
-        wait_for(lambda: (ps / "constant_charge_current_max").read_text().strip() == "4500000", 4, "75% limit")
-        self.assertIn("ok=restored", self.cmd("restore"))
+        self.fg(1111, 5555)
+        self.start("daily")
+        for key in ("charge_ctrl", "cvchg_enable", "cvchg_thermal_target", "battery_cells",
+                    "adpf_enable", "adpf_target_fps", "prop_sf_adpf", "prop_hwui_hint"):
+            self.assertIn("err=unknown_key", self.cmd(f"set {key} 1"), key)
+        for dead_cmd in ("charge", "chglog list", "power", "restore-sched", "adpf"):
+            self.assertIn("err=unknown_cmd", self.cmd(dead_cmd), dead_cmd)
+        self.assertIn("err=bad_value", self.cmd("set game_mode adpf"))
+        time.sleep(1.2)
         self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "6000000")
-        time.sleep(2.3)
-        self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "6000000", "enable=0 时不能再次限流")
+        self.assertEqual((ps / "input_suspend").read_text().strip(), "0")
 
     def test_screen_off_drops_caps_even_with_screen_off_saver_zero(self):
         self.fg(1111, 5555)
@@ -409,60 +393,12 @@ class PolicyRegressions(unittest.TestCase):
         self.assertFalse(self.data.exists(), "uninstall.sh 必须彻底清理 $DATA 目录")
         uninstall_src = (ROOT / "module/uninstall.sh").read_text(encoding="utf-8")
         self.assertIn('"/data/adb"', uninstall_src)
-
-    def test_restore_sched_releases_cpu_keeps_charging_and_resumes(self):
-        ps = self.fake / "sys/class/power_supply/battery"
-        usb = self.fake / "sys/class/power_supply/usb"
-        self.fg(1111, 5555)
-        self.start("daily")
-        self.cmd("set charge_ctrl 1")
-        (usb / "online").write_text("1\n")
-        (ps / "capacity").write_text("50\n")
-        (ps / "temp").write_text("500\n")
-        (ps / "status").write_text("Charging\n")
-        wait_for(lambda: self.caps()[0] == "2611200", 4, "daily cap")
-        wait_for(lambda: (ps / "constant_charge_current_max").read_text().strip() == "4500000", 4, "charge limit active")
-
-        # 仅还原调度：CPU/uclamp 必须立即放开并持续保持 sched_off，但充电控制不被打断
-        self.assertIn("ok=restored_sched", self.cmd("restore-sched"))
-        self.assertEqual(self.status().get("profile"), "sched_off")
-        self.assertEqual(self.caps(), ("3628800", "4608000"))
-        self.assertEqual(self.uclamp("background"), "max")
-        self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "4500000")
-
-        time.sleep(2.2)
-        self.assertEqual(self.status().get("profile"), "sched_off", "周期 tick 不应擅自重新接管已暂停的调度")
-        self.assertEqual(self.caps(), ("3628800", "4608000"))
-        self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "4500000")
-
-        # 一键恢复启用 -> 立即回到 daily
-        self.cmd("set enable 1")
-        wait_for(lambda: self.status().get("profile") == "daily", 3, "daily resumed")
-        wait_for(lambda: self.caps()[0] == "2611200", 3, "daily cap resumed")
-
-    def test_legacy_charge_ctrl_49c_to_43c_restores_full_power(self):
-        ps = self.fake / "sys/class/power_supply/battery"
-        usb = self.fake / "sys/class/power_supply/usb"
-        self.fg(1111, 5555)
-        self.start("daily")
-        self.cmd("set charge_ctrl 1")
-        self.cmd("set charge_temp_wall 49")
-        self.cmd("set charge_resume_temp 45")
-        (usb / "online").write_text("1\n")
-        (ps / "capacity").write_text("80\n")
-        (ps / "temp").write_text("490\n")
-        (ps / "status").write_text("Charging\n")
-        wait_for(lambda: int(self.status().get("chg_last_pct", "100")) < 100, 4, "49C throttled")
-
-        # 降温回 43°C（<= charge_resume_temp=45）：应直接恢复 100%，不被 42:66 温控曲线卡死
-        (ps / "temp").write_text("430\n")
-        wait_for(lambda: self.status().get("chg_last_pct") == "100", 4, "43C recovers to 100%")
-        self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "6000000")
+        self.assertNotIn("rmmod cvchg", uninstall_src)
 
     def test_ephemeral_props_boot_toggle_restore_and_uninstall(self):
-        """Memory-only resetprop -n lifecycle: boot-props adoption, orig restore, -d unset delete, SIGKILL journal-restore, never -p/persist.*."""
+        """Memory-only resetprop -n lifecycle: boot-props adoption, orig restore, -d unset delete, SIGKILL journal-restore, never -p/persist.*, ADPF props rejected."""
         prop_db = self.root / "fake_props.db"
-        prop_db.write_text("debug.hwui.use_hint_manager=false\n", encoding="utf-8")
+        prop_db.write_text("debug.adreno.disable_backend_affinity=false\n", encoding="utf-8")
         fake_rp = self.root / "bin/resetprop"
         fake_rp.write_text(
             f"""#!/usr/bin/env python3
@@ -510,9 +446,9 @@ sys.exit(2)
             return out
 
         env = dict(self.env, FEATHER_RESETPROP=str(fake_rp))
-        # 1. Configure prop_sf_adpf=1 and prop_hwui_hint=1, simulate post-fs-data.sh early boot injection
+        # 1. Configure prop_adreno_no_aff=1, simulate post-fs-data.sh early boot injection
         conf = (self.data / "config.ini").read_text(encoding="utf-8")
-        conf += "\nprop_sf_adpf=1\nprop_hwui_hint=1\nprop_adreno_no_aff=0\n"
+        conf += "\nprop_adreno_no_aff=1\n"
         (self.data / "config.ini").write_text(conf, encoding="utf-8")
         shutil.copy(ROOT / "module/post-fs-data.sh", self.moddir / "post-fs-data.sh")
         (self.moddir / "post-fs-data.sh").chmod(0o755)
@@ -523,35 +459,30 @@ sys.exit(2)
         r_boot = subprocess.run(["sh", str(self.moddir / "post-fs-data.sh")], env=env, capture_output=True, text=True, timeout=8)
         self.assertEqual(r_boot.returncode, 0, r_boot.stdout + r_boot.stderr)
         d0 = read_db()
-        self.assertEqual(d0.get("debug.sf.enable_adpf_cpu_hint"), "true")
-        self.assertEqual(d0.get("debug.hwui.use_hint_manager"), "true")
-        self.assertNotIn("debug.adreno.disable_backend_affinity", d0)
+        self.assertEqual(d0.get("debug.adreno.disable_backend_affinity"), "true")
+        self.assertNotIn("debug.sf.enable_adpf_cpu_hint", d0)
+        self.assertNotIn("debug.hwui.use_hint_manager", d0)
         self.assertTrue((self.data / ".prop.journal").exists())
 
-        # 2. Start daemon: must adopt boot journal cleanly (prop_sf_boot=1) without wiping early boot props
+        # 2. Start daemon: must adopt boot journal cleanly without wiping early boot prop
         self.env = env
         self.fg(1111, 5555)
         self.start("daily")
         st0 = self.status()
-        self.assertEqual(st0.get("prop_sf_boot"), "1")
-        self.assertEqual(st0.get("prop_sf_live"), "true")
-        self.assertEqual(st0.get("prop_hwui_live"), "true")
-        self.assertEqual(st0.get("prop_journal"), "2")
+        self.assertEqual(st0.get("prop_adreno_live"), "true")
+        self.assertEqual(st0.get("prop_journal"), "1")
 
-        # 3. Turn OFF prop_hwui_hint -> restores EXACT original value "false"; turn ON prop_adreno_no_aff -> sets "true"
-        self.cmd("set prop_hwui_hint 0")
-        self.cmd("set prop_adreno_no_aff 1")
+        # 3. Turn OFF prop_adreno_no_aff -> restores EXACT original value "false"
+        self.cmd("set prop_adreno_no_aff 0")
         d1 = read_db()
-        self.assertEqual(d1.get("debug.hwui.use_hint_manager"), "false")
-        self.assertEqual(d1.get("debug.adreno.disable_backend_affinity"), "true")
-        self.assertEqual(d1.get("debug.sf.enable_adpf_cpu_hint"), "true")
+        self.assertEqual(d1.get("debug.adreno.disable_backend_affinity"), "false")
 
-        # 4. restore-sched deletes originally-unset props cleanly and clears .prop.journal
-        self.assertIn("ok=restored_sched", self.cmd("restore-sched"))
-        d2 = read_db()
-        self.assertNotIn("debug.sf.enable_adpf_cpu_hint", d2)
-        self.assertNotIn("debug.adreno.disable_backend_affinity", d2)
-        self.assertEqual(d2.get("debug.hwui.use_hint_manager"), "false")
+        # 4. Clear original prop (unset), turn ON -> restore must delete (-d) cleanly
+        prop_db.write_text("", encoding="utf-8")
+        self.cmd("set prop_adreno_no_aff 1")
+        self.assertEqual(read_db().get("debug.adreno.disable_backend_affinity"), "true")
+        self.assertIn("ok=restored", self.cmd("restore"))
+        self.assertNotIn("debug.adreno.disable_backend_affinity", read_db())
         self.assertFalse((self.data / ".prop.journal").exists())
 
         # 5. Re-enable, SIGKILL daemon, and run journal-restore (simulating crash/uninstall) -> 100% restored
@@ -562,10 +493,7 @@ sys.exit(2)
         self.daemon = None
         r_jr = subprocess.run([str(self.binary), "journal-restore"], env=env, capture_output=True, text=True, timeout=8)
         self.assertEqual(r_jr.returncode, 0, r_jr.stdout + r_jr.stderr)
-        d3 = read_db()
-        self.assertNotIn("debug.sf.enable_adpf_cpu_hint", d3)
-        self.assertNotIn("debug.adreno.disable_backend_affinity", d3)
-        self.assertEqual(d3.get("debug.hwui.use_hint_manager"), "false")
+        self.assertNotIn("debug.adreno.disable_backend_affinity", read_db())
         self.assertFalse((self.data / ".prop.journal").exists())
 
     def test_oplus_synergy_fqm_doctor_bouncing_and_gameopt_restore(self):
@@ -623,8 +551,8 @@ sys.exit(2)
         self.assertEqual(b_en.read_text().strip(), "1")
         self.assertEqual(go_unlim.read_text().strip(), "0")
 
-        # Switch game_mode=adpf -> BOTH engage cleanly
-        self.cmd("set game_mode adpf")
+        # Switch game_mode=scx -> BOTH engage cleanly
+        self.cmd("set game_mode scx")
         self.assertEqual(b_en.read_text().strip(), "0")
         self.assertEqual(go_unlim.read_text().strip(), "1")
         st_g = self.status()

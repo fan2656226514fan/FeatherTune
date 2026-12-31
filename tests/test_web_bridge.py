@@ -150,7 +150,7 @@ class WebBridgeTests(unittest.TestCase):
                  '/games/add?p=com.test.denied', '/games/del?p=com.test.denied',
                  '/app?op=set&p=com.test.denied&m=daily', '/app?op=del&p=com.test.denied',
                  '/apps', '/labels', '/icon?p=com.test.denied',
-                 '/icon?p=com.test.denied&r=force', '/charge?probe=1', '/doctor', '/adpf',
+                 '/icon?p=com.test.denied&r=force', '/doctor', '/scx',
                  '/corealloc', '/corealloc/rules', '/corealloc/app?p=com.test.denied',
                  '/corealloc/presets', '/corealloc/preset?p=com.test.denied&id=ue_render',
                  '/corealloc/set?p=com.test.denied&s=perf', '/corealloc/add?r=com.test.denied%3Dperf',
@@ -172,7 +172,7 @@ class WebBridgeTests(unittest.TestCase):
         self.assertNotIn('err=', body)
         self.assertRegex((self.data / 'config.ini').read_text(), r'(?m)^intensity=71$')
         for path in ('/mode?m=battery', '/apply', '/games/add?p=com.test.allowed',
-                     '/games/del?p=com.test.allowed', '/apps', '/labels', '/restore', '/doctor', '/adpf'):
+                     '/games/del?p=com.test.allowed', '/apps', '/labels', '/restore', '/doctor', '/scx'):
             status, _, body = self.request(path, headers)
             self.assertEqual(status, 200, (path, body))
             self.assertNotIn('err=', body, path)
@@ -261,36 +261,14 @@ class WebBridgeTests(unittest.TestCase):
         self.assertEqual((self.data / 'webui.token').read_text().strip(), self.token)
         self.assertEqual(stat.S_IMODE((self.data / 'webui.token').stat().st_mode), 0o600)
 
-    def test_10_restore_sched_requires_token_and_resumes(self):
-        status, _, body = self.request('/restore-sched')
-        self.assertEqual(status, 403)
-        self.assertIn('err=unauthorized', body)
-        status, _, body = self.request('/restore-sched', {'X-Feather-Token': self.token})
-        self.assertEqual(status, 200)
-        self.assertIn('ok=restored_sched', body)
-        status, _, st_body = self.request('/status', {'X-Feather-Token': self.token})
-        self.assertEqual(status, 200)
-        self.assertIn('profile=sched_off', st_body)
-        status, _, _ = self.request('/set?k=enable&v=1', {'X-Feather-Token': self.token})
-        self.assertEqual(status, 200)
-        status, _, st_body2 = self.request('/status', {'X-Feather-Token': self.token})
-        self.assertEqual(status, 200)
-        self.assertNotIn('profile=sched_off', st_body2)
-
-    def test_11_chglog_endpoints_require_token_and_reject_traversal(self):
-        for path in ('/chglog', '/chglog/read?f=latest', '/chglog/del?f=chg_20260101_000000.csv'):
-            status, _, body = self.request(path)
-            self.assertEqual(status, 403, path)
-            self.assertIn('err=unauthorized', body)
-        status, _, body = self.request('/chglog', {'X-Feather-Token': self.token})
-        self.assertEqual(status, 200)
-        self.assertIn('RESULT=ok', body)
-        status, _, body = self.request('/chglog/read?f=../config.ini', {'X-Feather-Token': self.token})
-        self.assertEqual(status, 200)
-        self.assertIn('err=bad_file', body)
-        status, _, body = self.request('/chglog/del?f=../config.ini', {'X-Feather-Token': self.token})
-        self.assertEqual(status, 400)
-        self.assertIn('err=bad_file', body)
+    def test_10_removed_charging_and_adpf_routes_return_404(self):
+        headers = {'X-Feather-Token': self.token}
+        for path in ('/charge', '/chglog', '/chglog/read?f=latest',
+                     '/chglog/del?f=chg_20260101_000000.csv', '/power', '/restore-sched', '/adpf'):
+            self.assertEqual(self.request(path)[0], 403, path)
+            status, _, body = self.request(path, headers)
+            self.assertEqual(status, 404, (path, body))
+            self.assertIn('err=not_found', body)
 
     def test_12_apprule_and_rules_endpoints(self):
         headers = {'X-Feather-Token': self.token}
@@ -514,15 +492,18 @@ function make(hash = '', store = new Map()) {
   assert.equal(f.run('state.model'), 'PLK110');
   assert.equal(fExecCalls, 1); // 首屏直接复用 bootstrap 结果，不发第二次 shell！
 
-  // 回归 5：render() 在 gov_perf 为空时绝不拼出 "/—"，并正确渲染 ADPF 状态
-  f.run("state={profile:'daily',cfg_adpf_enable:'1',adpf_active:'1',adpf_mode:'daily',adpf_uclamp_min:'320',adpf_worker_max:'480',adpf_jank:'moderate',adpf_headroom:'85',adpf_crit_tids:'4',adpf_work_tids:'3'}; render();");
+  // 回归 5：render() 在 gov_perf 为空时绝不拼出 "/—"，并正确渲染 v5.0 sched_ext 状态且无 ADPF 路由
+  f.run("state={profile:'daily',cfg_scx_enable:'1',scx_active:'1',scx_engine:'scx_feather',scx_headroom:'85',scx_crit:'420',scx_preempt:'12',scx_bg:'98'}; render();");
   assert.equal(f.nodes.get('#govText').textContent, '—');
-  assert.equal(f.nodes.get('#stAdpf').textContent, '轻抖 · daily');
-  assert(f.nodes.get('#stAdpfSub').textContent.includes('uclamp.min 320'));
-  assert.equal(f.run("httpMap('adpf')"), '/adpf');
-  assert.equal(f.run("httpMap('restore-sched')"), '/restore-sched');
+  assert.equal(f.nodes.get('#stScx').textContent, 'SCX 运行中');
+  assert(f.nodes.get('#stScxSub').textContent.includes('关键 420'));
+  assert(f.nodes.get('#stScxSub').textContent.includes('抢占 12'));
+  assert.equal(f.run("httpMap('scx')"), '/scx');
+  assert.equal(f.run("httpMap('adpf')"), null);
+  assert.equal(f.run("httpMap('restore-sched')"), null);
+  assert.equal(f.run("httpMap('chglog list')"), null);
 
-  // 回归 6：ColorOS 17 主题同步 <meta name="color-scheme"> 与充电期安全还原二次确认弹层
+  // 回归 6：ColorOS 17 主题同步 <meta name="color-scheme"> 与纯调度还原二次确认弹层
   f.run("applyTheme('dark');");
   assert.equal(f.nodes.get('meta[name="color-scheme"]').getAttribute('content'), 'dark');
   f.run("applyTheme('light');");
@@ -531,53 +512,32 @@ function make(hash = '', store = new Map()) {
   assert.equal(f.nodes.get('meta[name="color-scheme"]').getAttribute('content'), 'light dark');
 
   const g = make('#token=' + tok64);
-  g.run("TRANSPORT='http'; state={profile:'daily',runner:'running',cfg_enable:'1',cvchg_engaged:'1',cvchg_phase:'engaged',cvchg_proto:'UFCS',chg_w:'520'};");
+  g.run("TRANSPORT='http'; state={profile:'daily',runner:'running',cfg_enable:'1',battery:'78',batt_status:'Discharging'};");
   g.nodes.get('#restoreSheet').classList.add('hidden');
   await g.nodes.get('#btnRestore').listeners.click();
   assert.equal(g.nodes.get('#restoreSheet').classList.contains('hidden'), false);
   assert.equal(g.requests.length, 0);
-  await g.nodes.get('#btnRestoreSched').listeners.click();
+  await g.nodes.get('#btnRestoreAll').listeners.click();
   assert.equal(g.nodes.get('#restoreSheet').classList.contains('hidden'), true);
-  assert(g.requests.some(r => r.url.endsWith('/restore-sched')));
-  g.run("state={profile:'sched_off',runner:'running',cfg_enable:'1'}; render();");
-  assert.equal(g.nodes.get('#profileName').textContent, '调度暂停');
+  assert(g.requests.some(r => r.url.endsWith('/restore')));
+  g.run("state={profile:'off',runner:'running',cfg_enable:'0'}; render();");
+  assert.equal(g.nodes.get('#profileName').textContent, '已停用');
   assert.equal(g.nodes.get('#resumeChip').classList.contains('hidden'), false);
 
-  // 回归 7：ColorOS 17 全新 5 栏导航 + 充电曲线接口映射、CSV 解析、渐变色兼容与零 innerHTML KPI 渲染
-  assert.equal(g.run("httpMap('chglog list')"), '/chglog');
-  assert.equal(g.run("httpMap('chglog read chg_20261216_170000.csv')"), '/chglog/read?f=chg_20261216_170000.csv');
-  assert.equal(g.run("httpMap('chglog del chg_20261216_170000.csv')"), '/chglog/del?f=chg_20261216_170000.csv');
-  assert.equal(g.run("withAlpha('#0066ff', 0.22)"), 'rgba(0,102,255,0.22)');
-  assert.equal(g.run("withAlpha('rgb(0, 102, 255)', 0.22)"), 'rgba(0,102,255,0.22)');
-  g.run("TRANSPORT='demo'; showTab('charge'); loadDemoChargeCurve();");
-  assert.equal(g.run('activeTab'), 'charge');
+  // 回归 7：v4.0 纯调度 4 栏底栏与只读电池/温度状态渲染
+  assert.equal(g.run("DOCK_ORDER.join(',')"), 'home,scene,apps,settings');
+  g.run("showTab('scene');");
+  assert.equal(g.run('activeTab'), 'scene');
   assert.equal(g.nodes.get('#dock').style['--dock-idx'], '1');
-  assert.equal(g.run('chgDetail.points.length'), 60);
-  assert.equal(g.nodes.get('#csvDetailGrid').children.length, 6);
-  const parsed = g.run("parseChgCsvPayload('RESULT=ok\\nCELL_SERIES=2\\nPROTO=15\\n---BEGIN---\\n1767268800.100,50,4200,5000,360,9200,15,5000,ENGAGE\\n')");
-  assert.equal(parsed.points.length, 1);
-  assert.equal(parsed.points[0].power, 42);
-
-  // 回归 8：未插电不误判充电；连接电脑 USB（含慢充净耗）正确显示慢充态与流动脉冲状态
-  g.run("showTab('home'); state={profile:'daily',runner:'running',cfg_enable:'1',plugged:'0',charging:'0',cvchg_engaged:'0',chg_w:'85',chg_status:'Discharging',chg_mv:'4100',chg_ma:'0'}; render();");
-  assert.equal(g.nodes.get('#chargeCloud').classList.contains('hidden'), true);
-  assert.equal(g.nodes.get('#bentoWatt').textContent, '未充电');
-  assert.equal(g.nodes.get('#chgPowerBig').textContent, '0.0');
-  assert.equal(g.nodes.get('#chgProtoPill').textContent, '未插线');
-  assert.equal(g.nodes.get('#tileChargeJump').dataset.charging, '0');
-  assert.equal(g.nodes.get('#chgHero').dataset.active, '0');
-
-  g.run("state={profile:'game',runner:'running',cfg_enable:'1',plugged:'1',charging:'1',chg_net_dischg:'1',chg_proto:'USB',chg_w:'0',chg_dischg_w:'14',chg_status:'Charging',chg_mv:'4120',battery:'80'}; render();");
-  assert.equal(g.nodes.get('#chargeCloud').classList.contains('hidden'), false);
-  assert.equal(g.nodes.get('#bentoWatt').textContent, 'USB 慢充');
-  assert.equal(g.nodes.get('#chgProtoPill').textContent, 'USB 慢充');
-  assert.equal(g.nodes.get('#tileChargeJump').dataset.charging, 'slow');
-  assert.equal(g.nodes.get('#chgHero').dataset.active, '1');
-  assert.equal(g.nodes.get('#chgHero').dataset.mode, 'slow');
-  assert(g.nodes.get('#chgModeHint').textContent.includes('净耗 1.4W'));
+  g.run("showTab('home'); state={profile:'game',runner:'running',cfg_enable:'1',battery:'80',batt_status:'Charging',temp:'36'}; render();");
+  assert.equal(g.nodes.get('#bentoBattState').textContent, '充电中');
+  assert.equal(g.nodes.get('#bentoBattHint').textContent, '外接供电中');
   assert.equal(g.nodes.get('#hero').dataset.scene, 'game');
+  g.run("state={profile:'daily',runner:'running',cfg_enable:'1',battery:'18',batt_status:'Discharging',temp:'32'}; render();");
+  assert.equal(g.nodes.get('#bentoBattState').textContent, '放电中');
+  assert.equal(g.nodes.get('#bentoBattHint').textContent, '≤20% 自动省电');
 
-  // 回归 9：v3.2.0 rules/apprule 路由、exec 模式 loadRules 不调错 doctor、prime1+preempt 高亮与 #appSheet 无静默覆盖
+  // 回归 8：v3.2.0 rules/apprule 路由、exec 模式 loadRules 不调错 doctor、prime1+preempt 高亮与 #appSheet 无静默覆盖
   assert.equal(g.run("httpMap('rules')"), '/rules');
   assert.equal(g.run("httpMap('apprule com.test.custom')"), '/apprule?p=com.test.custom');
   g.run("renderRules('* GameThread prime1+preempt\\n* AudioOut low');");
@@ -608,17 +568,7 @@ function make(hash = '', store = new Map()) {
   await h.nodes.get('#sheetClose').listeners.click();
   assert(!execLog.some(c => c.includes("'set'") || c.includes("'del'")));
 
-  // 回归 10：v3.2.1 120W 峰值短时维持开关、端口输入功率与双芯压差 UI 渲染
-  g.run("state={profile:'daily',runner:'running',cfg_enable:'1',plugged:'1',charging:'1',chg_net_dischg:'0',chg_proto:'UFCS',chg_w:'934',chg_in_w:'1046',chg_mv:'4285',chg_ma:'10900',battery:'32',cfg_cvchg_enable:'1',cfg_cvchg_timer_reset:'1',cfg_cvchg_peak_boost:'1',cvchg_phase:'engaged',cvchg_engaged:'1',cvchg_proto:'UFCS',cvchg_target_ma:'10900',cvchg_ceiling_ma:'10900',cvchg_setpoint_mv:'4530',cvchg_peak_boost_cnt:'1',cvchg_peak_active:'1',cvchg_vbat_diff_mv:'22'}; render();");
-  assert(g.nodes.get('#chgModeHint').textContent.includes('120W 满载冲刺'));
-  assert(g.nodes.get('#chgModeHint').textContent.includes('端口输入 104.6W'));
-  assert(g.nodes.get('#cvPeakSub').textContent.includes('1/3 次'));
-  assert(g.nodes.get('#cvSub').textContent.includes('芯差 22mV'));
-  assert.equal(g.run("NOTE_EVENT_MAP.PEAK_HOLD"), '120W 峰值续接');
-  g.run("state.cfg_cvchg_timer_reset='0'; render();");
-  assert(g.nodes.get('#cvPeakSub').textContent.includes('UFCS 掉档自动重协商'));
-
-  // 回归 11：v3.3.0 核心分配双引擎路由、实时状态、规则增删 XSS 防护与单应用弹层核心池同步
+  // 回归 9：v3.3.0 核心分配双引擎路由、实时状态、规则增删 XSS 防护与单应用弹层核心池同步
   assert.equal(g.run("httpMap('corealloc')"), '/corealloc');
   assert.equal(g.run("httpMap('corealloc rules')"), '/corealloc/rules');
   assert.equal(g.run("httpMap('corealloc app com.tencent.mm')"), '/corealloc/app?p=com.tencent.mm');
@@ -685,7 +635,7 @@ function make(hash = '', store = new Map()) {
   assert(g.nodes.get('#gameOptUnlimitSub').textContent.includes('自动跳过'));
   assert(g.nodes.get('#caSkipAffSub').textContent.includes('自动跳过'));
 
-  console.log('PASS WebUI fragment/session token, authenticated fetch, no false success, string callbacks, errors/timeouts/cleanup, shell quoting, KSU io/bootstrap fast-path, ColorOS 17 restore guard, chglog curve and DOM XSS safety');
+  console.log('PASS WebUI fragment/session token, authenticated fetch, no false success, string callbacks, errors/timeouts/cleanup, shell quoting, KSU io/bootstrap fast-path, ColorOS 17 pure-scheduler 4-tab UI, corealloc presets and DOM XSS safety');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 '''
 

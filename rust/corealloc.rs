@@ -1175,7 +1175,7 @@ pub fn on_app_switch(now: Instant, pid: i64, pkg: &str) {
 }
 
 pub fn next_wake(now: Instant) -> Option<Instant> {
-    if st().c.enable == 0 || st().c.core_alloc == 0 || st().rt.sched_paused || !st().rt.screen {
+    if st().c.enable == 0 || st().c.core_alloc == 0 || !st().rt.screen {
         return None;
     }
     let d1 = st().ca.next_due;
@@ -1189,7 +1189,7 @@ pub fn next_wake(now: Instant) -> Option<Instant> {
 
 pub fn tick(now: Instant) {
     load_rules();
-    if st().c.enable == 0 || st().c.core_alloc == 0 || st().rt.sched_paused || !st().rt.screen || st().rt.cur == "off" || st().rt.cur == "sleep" {
+    if st().c.enable == 0 || st().c.core_alloc == 0 || !st().rt.screen || st().rt.cur == "off" || st().rt.cur == "sleep" {
         if !st().ca.leases.is_empty() || !st().ca.active_pkg.is_empty() {
             restore_all();
         }

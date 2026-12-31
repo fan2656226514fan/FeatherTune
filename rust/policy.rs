@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::cfg::*;
 use crate::state::st;
 use crate::util::*;
-use crate::{charge, fg, freq, hmbird, tune};
+use crate::{fg, freq, hmbird, tune};
 
 pub struct Spec {
     pub idle: (i32, i32),
@@ -119,7 +119,7 @@ pub fn decide(screen: bool) -> (String, String) {
 
 /// 迟滞：进游戏/亮屏要快，出游戏/熄屏要稳
 fn hysteresis_ms(cur: &str, want: &str) -> u64 {
-    let instant = cur.is_empty() || cur == "off" || cur == "sched_off" || st().c.mode != "auto" || want == "game" || cur == "sleep";
+    let instant = cur.is_empty() || cur == "off" || st().c.mode != "auto" || want == "game" || cur == "sleep";
     if instant {
         0
     } else if cur == "game" || want == "sleep" {
@@ -147,7 +147,7 @@ pub fn apply_profile(name: &str) {
     }
     let game = name == "game";
     let gm = game_mode();
-    if st().c.kill_boost != 0 && !(game && (gm == "official" || gm == "adpf")) {
+    if st().c.kill_boost != 0 && !(game && (gm == "official" || gm == "scx")) {
         if !tune::boost_attempted() {
             tune::boost_off();
         }
@@ -180,33 +180,38 @@ pub fn apply_profile(name: &str) {
     tune::sync_game_opt_unlimit(name, &gm);
     st().rt.cur = name.to_string();
     st().rt.app_sig = current_app_sig();
-    // ADPF 主调度协同：off / sleep / 非 adpf 游戏档立即释放全部 per-task 投票，避免与风驰冲突
-    if name == "off" || name == "sleep" || (game && gm != "adpf") || st().c.adpf_enable == 0 {
-        crate::adpf::restore_all();
-    } else {
-        crate::adpf::tick(Instant::now());
-    }
+    let now = Instant::now();
+    // sched_ext 主调度同步：game(official)/camera 自动释放并恢复 walt，其余活跃场景挂载/热更新 scx_feather
+    crate::scx::sync(now, false);
     // 核心分配双引擎协同：off / sleep / 关闭态立即释放全部租约并归还 cpuset
     if name == "off" || name == "sleep" || st().c.core_alloc == 0 {
         crate::corealloc::restore_all();
     } else {
-        crate::corealloc::tick(Instant::now());
+        crate::corealloc::tick(now);
     }
     // 强制重算上限（自定义应用之间切换或规则修改时百分比可能不同）
     st().rt.cap_pct = (-1, -1);
-    update_caps(Instant::now());
+    update_caps(now);
 }
 
 /// 根据场景 + 交互状态计算并写入上限（只在值变化时写）
 pub fn update_caps(now: Instant) {
     let name = st().rt.cur.clone();
-    if name.is_empty() || name == "off" || name == "sched_off" || st().rt.sched_paused {
+    if name.is_empty() || name == "off" {
         return;
     }
     let sp = spec(&name);
     let boosting = st().rt.burst_until.map(|t| now < t).unwrap_or(false);
-    let lift = (boosting || st().rt.interactive || crate::adpf::needs_cap_lift()) && name != "custom";
-    let (pp, pr) = if lift { (sp.idle.0.max(sp.touch.0), sp.idle.1.max(sp.touch.1)) } else { sp.idle };
+    let lift = (boosting || st().rt.interactive) && name != "custom";
+    let (mut pp, mut pr) = if lift { (sp.idle.0.max(sp.touch.0), sp.idle.1.max(sp.touch.1)) } else { sp.idle };
+    // WALT/EAS 回退或非满速场景接入平滑热裕量护栏（scx_feather 挂载期由内核态 cpuperf 精细控制）
+    if !crate::scx::is_attached() && name != "game" && name != "perf" && name != "camera" && name != "custom" {
+        let ts = crate::scx::thermal_cap_scale();
+        if ts < 100 {
+            pp = (pp * ts / 100).max(25);
+            pr = (pr * ts / 100).max(25);
+        }
+    }
     if st().rt.cap_pct == (pp, pr) && st().req_max.iter().any(|&v| v > 0) == (pp < 100 || pr < 100) {
         return;
     }
@@ -218,32 +223,9 @@ pub fn update_caps(now: Instant) {
     logv(&format!("caps: {} perf={}% prime={}%{}", name, pp, pr, if lift { "（交互放开）" } else { "" }));
 }
 
-/// 仅还原调度相关改动（CPU 上限/地板、ADPF 线程 uclamp、cgroup、boost、hmbird、I/O），
-/// 不中断当前正在进行的充电闭环或过压/高温充电保护；并保持调度暂停直至用户恢复启用或切换场景。
-pub fn restore_sched_only() {
-    crate::adpf::restore_all();
-    crate::corealloc::restore_all();
-    crate::props::restore_all();
-    tune::uclamp_restore();
-    tune::boost_restore();
-    hmbird::restore();
-    freq::release_all();
-    tune::io_tune(false);
-    tune::oplus_synergy_restore_all();
-    st().rt.sched_paused = true;
-    st().rt.cur = "sched_off".into();
-    st().rt.reason = "restore-sched".into();
-    st().rt.interactive = false;
-    st().rt.touch_down = false;
-    st().rt.burst_until = None;
-    st().rt.cap_pct = (100, 100);
-    logmsg("restore-sched: 已还原全部调度与频率修改并暂停调度（保留当前充电会话）");
-}
-
 /// 完整还原（停用、退出、restore 命令）
 pub fn restore_all() {
-    st().rt.sched_paused = false;
-    crate::adpf::restore_all();
+    crate::scx::shutdown();
     crate::corealloc::restore_all();
     crate::props::restore_all();
     tune::uclamp_restore();
@@ -252,23 +234,20 @@ pub fn restore_all() {
     freq::release_all();
     tune::io_tune(false);
     tune::oplus_synergy_restore_all();
-    crate::cvchg::cvchg_restore_all();
-    charge::charge_restore();
-    let left = if crate::cvchg::is_failsafe_guard_active() {
-        crate::journal::restore_where(|p| !p.contains("/CHG_DISABLE/"))
-    } else {
-        crate::journal::restore_all()
-    };
+    let left = crate::journal::restore_all();
     if left > 0 {
         logv(&format!("restore: 额外还原 {} 项", left));
     }
+    st().rt.interactive = false;
+    st().rt.touch_down = false;
+    st().rt.burst_until = None;
     st().rt.cap_pct = (100, 100);
     logmsg("restore: 已还原模块的全部修改");
 }
 
 // ------------------------------------------------------------ 事件处理 ----
 pub fn on_touch(now: Instant, down: Option<bool>) {
-    if st().c.enable == 0 || st().c.touch_aware == 0 || st().rt.sched_paused {
+    if st().c.enable == 0 || st().c.touch_aware == 0 {
         return;
     }
     st().rt.touch_last = Some(now);
@@ -278,9 +257,7 @@ pub fn on_touch(now: Instant, down: Option<bool>) {
     if !st().rt.interactive && down != Some(false) {
         st().rt.interactive = true;
         update_caps(now);
-    }
-    if down != Some(false) {
-        crate::adpf::on_touch(now);
+        crate::scx::on_fast_event(now);
     }
 }
 
@@ -307,6 +284,7 @@ pub fn interactive_deadline(now: Instant) -> Option<Instant> {
         st().rt.interactive = false;
         st().rt.touch_down = false;
         update_caps(now);
+        crate::scx::on_fast_event(now);
         None
     } else {
         Some(end)
@@ -318,6 +296,7 @@ pub fn burst_deadline(now: Instant) -> Option<Instant> {
         Some(t) if now >= t => {
             st().rt.burst_until = None;
             update_caps(now);
+            crate::scx::on_fast_event(now);
             None
         }
         other => other,
@@ -343,12 +322,6 @@ pub fn evaluate(now: Instant, force: bool) -> Option<Instant> {
         }
         return None;
     }
-    if st().rt.sched_paused {
-        if st().rt.cur != "sched_off" {
-            restore_sched_only();
-        }
-        return None;
-    }
     let scr = screen_on();
     if scr != st().rt.screen {
         st().rt.screen = scr;
@@ -358,10 +331,10 @@ pub fn evaluate(now: Instant, force: bool) -> Option<Instant> {
             st().rt.interactive = false;
             st().rt.touch_down = false;
             st().rt.burst_until = None;
-            crate::adpf::restore_all();
             crate::corealloc::restore_all();
             tune::oplus_synergy_restore_all();
             update_caps(now);
+            crate::scx::on_fast_event(now);
         } else {
             st().rt.cfg_changed = true;
         }
@@ -375,6 +348,7 @@ pub fn evaluate(now: Instant, force: bool) -> Option<Instant> {
         if st().c.launch_boost != 0 {
             st().rt.burst_until = Some(now + Duration::from_millis(st().c.boost_ms as u64));
             update_caps(now);
+            crate::scx::on_fast_event(now);
         }
     }
     let cur = st().rt.cur.clone();
@@ -407,13 +381,13 @@ pub fn evaluate(now: Instant, force: bool) -> Option<Instant> {
         applied_profile = true;
     }
     if app_switched {
-        // 在 apply_profile 完成后触发 ADPF 首帧票与核心分配切入（含 0s/1.5s/5s 晚改名增量补扫）
+        // 在 apply_profile 完成后触发 sched_ext 前台 TGID 刷新与核心分配切入
         let tpid = fg::top_pid();
-        crate::adpf::on_app_switch(now, tpid, st().c.launch_boost != 0);
+        crate::scx::on_fast_event(now);
         crate::corealloc::on_app_switch(now, tpid, &fgp);
         crate::corealloc::tick(now);
     } else if applied_profile {
-        // apply_profile 内部已调用 adpf::tick 与 corealloc::tick
+        // apply_profile 内部已调用 scx::sync 与 corealloc::tick
     }
     st().rt.cfg_changed = false;
     // 遵循单应用白名单 AppRule.threads 覆盖，并在 custom 或 game(aggressive) 场景生效

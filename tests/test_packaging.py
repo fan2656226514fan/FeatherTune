@@ -22,10 +22,13 @@ def elf(machine=183, interpreter=False):
 class Packaging(unittest.TestCase):
     def test_static_aarch64(self):
         build.validate('bin/feather', elf())
+        build.validate('bin/scx_feather', elf())
     def test_wrong_architecture(self):
         with self.assertRaises(SystemExit): build.validate('bin/feather', elf(62))
+        with self.assertRaises(SystemExit): build.validate('bin/scx_feather', elf(62))
     def test_interpreter_rejected(self):
         with self.assertRaises(SystemExit): build.validate('bin/feather', elf(interpreter=True))
+        with self.assertRaises(SystemExit): build.validate('bin/scx_feather', elf(interpreter=True))
     def test_invalid_program_header(self):
         with self.assertRaises(SystemExit): build.validate('bin/feather', elf()[:70])
     def test_missing_elf(self):
@@ -40,6 +43,7 @@ class Packaging(unittest.TestCase):
     def test_rust_sources_bound(self):
         from tools import build_info
         self.assertEqual(len(build_info.source_digest()), 64)
+        self.assertEqual(len(build_info.scx_source_digest()), 64)
     def test_update_json_matches_module_prop(self):
         import json
         v, c = build.version()
@@ -56,5 +60,29 @@ class Packaging(unittest.TestCase):
         self.assertFalse((ROOT / 'module/bin/featherd-daemon.sh').exists())
         self.assertFalse((ROOT / 'module/bin/sample.sh').exists())
         self.assertTrue((ROOT / 'tools/sample.sh').exists())
+        # v5.0 纯调度 + sched_ext 边界：严禁残留充电模块或任何 Google ADPF 源码/配置/测试
+        for removed in (
+            'kmod', 'module/bin/cvchg.ko', 'rust/cvchg.rs', 'rust/chglog.rs',
+            'rust/charge.rs', 'rust/uevent.rs', 'docs/CVCHG_OP15.md',
+            'tools/build_ko.sh', 'tools/verify_ko.py',
+            'rust/adpf.rs', 'docs/ADPF_v3.md', 'tests/test_adpf_regressions.py',
+        ):
+            self.assertFalse((ROOT / removed).exists(), removed)
+        for required in (
+            'rust/battery.rs', 'rust/scx.rs',
+            'scx/scx_feather.h', 'scx/scx_feather.bpf.c', 'scx/scx_loader.c',
+            'module/bin/scx_feather', 'tests/test_scx_regressions.py',
+        ):
+            self.assertTrue((ROOT / required).exists(), required)
+        build.validate('bin/scx_feather', (ROOT / 'module/bin/scx_feather').read_bytes())
+        cfg = (ROOT / 'module/etc/config.ini').read_text(encoding='utf-8')
+        for forbidden in (
+            'cvchg_enable', 'charge_ctrl', 'charge_curve', 'battery_cells',
+            'adpf_enable', 'adpf_target_fps', 'prop_sf_adpf', 'prop_hwui_hint',
+        ):
+            self.assertNotIn(forbidden, cfg)
+        self.assertIn('scx_enable=1', cfg)
+        with self.assertRaises(SystemExit):
+            build.validate('bin/cvchg.ko', b'\x7fELF\x02\x01' + b'\x00' * 64)
 
 if __name__ == '__main__': unittest.main(verbosity=2)

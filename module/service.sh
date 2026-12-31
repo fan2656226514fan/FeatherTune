@@ -60,7 +60,8 @@ wait_lock_free() {
   return 1
 }
 stop_all() {
-  : > "$STOP" || return 1
+  boot_id=$(cat "${FEATHER_PROC_ROOT:-/proc}/sys/kernel/random/boot_id" 2>/dev/null)
+  printf '%s\n' "${boot_id:-stopped}" > "$STOP" || return 1
   sup=$(read_pid "$SUPPID")
   pid_is "$sup" supervisor && kill "$sup" 2>/dev/null
   daemon=$(read_pid "$DATA/featherd-daemon.pid")
@@ -123,7 +124,8 @@ supervise() {
     [ -n "$child" ] && wait "$child" 2>/dev/null
     [ "$(cat "$SUPPID" 2>/dev/null)" = "$$" ] && rm -f "$SUPPID"
   }
-  trap 'exit 0' TERM INT HUP
+  trap '' HUP
+  trap 'exit 0' TERM INT
   trap cleanup EXIT
   wait_boot || return 0
   tries=0
@@ -174,6 +176,15 @@ enable_in_config() {
     fi
   fi
 }
+clear_stale_boot_stop() {
+  [ -e "$STOP" ] || return 0
+  [ -e "$MODDIR/disable" ] || [ -e "$MODDIR/remove" ] && return 0
+  cur_boot=$(cat "${FEATHER_PROC_ROOT:-/proc}/sys/kernel/random/boot_id" 2>/dev/null)
+  prev_boot=$(cat "$STOP" 2>/dev/null)
+  if [ -n "$cur_boot" ] && [ "$prev_boot" != "$cur_boot" ]; then
+    rm -f "$STOP" 2>/dev/null
+  fi
+}
 start_supervisor() {
   should_stop && return 0
   shell=$(readlink "/proc/$$/exe" 2>/dev/null)
@@ -181,7 +192,9 @@ start_supervisor() {
     */busybox) set -- "$shell" sh "$MODDIR/service.sh" --supervise ;;
     *) set -- sh "$MODDIR/service.sh" --supervise ;;
   esac
-  if command -v setsid >/dev/null 2>&1; then
+  if [ -x "$BIN/feather" ]; then
+    _FEATHER_CTRL_LOCKED= _FEATHER_SUP_LOCKED= "$BIN/feather" _detach "$@"
+  elif command -v setsid >/dev/null 2>&1; then
     _FEATHER_CTRL_LOCKED= _FEATHER_SUP_LOCKED= setsid "$@" </dev/null >/dev/null 2>&1 &
   else
     _FEATHER_CTRL_LOCKED= _FEATHER_SUP_LOCKED= "$@" </dev/null >/dev/null 2>&1 &
@@ -212,7 +225,8 @@ case "${1:-boot}" in
   stop) stop_all ;;
   restart) check_not_disabled && stop_all && enable_in_config && rm -f "$STOP" && start_supervisor ;;
   start) check_not_disabled && enable_in_config && rm -f "$STOP" && start_supervisor ;;
-  ensure|boot) start_supervisor ;;
+  boot) clear_stale_boot_stop; start_supervisor ;;
+  ensure) start_supervisor ;;
   --supervise) supervise ;;
   *) echo "usage: service.sh [start|stop|restart|ensure]" >&2; exit 2 ;;
 esac

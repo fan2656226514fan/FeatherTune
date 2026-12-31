@@ -13,7 +13,6 @@ enum Kind {
     Int(i64, i64),
     Enum(&'static [&'static str]),
     Csv(usize, i64, i64), // 逗号分隔的 n 个整数
-    Curve,
 }
 
 const KEYS: &[(&str, Kind)] = &[
@@ -28,7 +27,7 @@ const KEYS: &[(&str, Kind)] = &[
     ("boost_ms", Kind::Int(500, 10000)),
     ("kill_boost", Kind::Bool),
     ("thread_opt", Kind::Bool),
-    ("game_mode", Kind::Enum(&["official", "adpf", "light", "aggressive"])),
+    ("game_mode", Kind::Enum(&["official", "scx", "light", "aggressive"])),
     ("game_min_pct", Kind::Int(0, 90)),
     ("hmbird_tune", Kind::Bool),
     ("hmbird_coeff", Kind::Csv(2, 8, 4096)),
@@ -38,44 +37,11 @@ const KEYS: &[(&str, Kind)] = &[
     ("io_tune", Kind::Bool),
     ("log_level", Kind::Int(0, 2)),
     ("daemon_pin", Kind::Bool),
-    ("charge_ctrl", Kind::Bool),
-    ("charge_knee_soc", Kind::Int(0, 100)),
-    ("charge_temp_wall", Kind::Int(35, 55)),
-    ("charge_resume_temp", Kind::Int(30, 50)),
-    ("charge_curve", Kind::Curve),
-    ("battery_cells", Kind::Int(0, 4)),
-    ("cvchg_enable", Kind::Bool),
-    ("cvchg_thermal_target", Kind::Int(350, 490)),
-    ("cvchg_max_temp", Kind::Int(400, 500)),
-    ("cvchg_resume_temp", Kind::Int(350, 490)),
-    ("cvchg_setpoint", Kind::Int(0, 4580)),
-    ("cvchg_pps_setpoint", Kind::Int(0, 4580)),
-    ("cvchg_cap_max", Kind::Int(0, 13700)),
-    ("cvchg_pps_cap_max", Kind::Int(500, 5000)),
-    ("cvchg_derate_floor", Kind::Int(300, 2000)),
-    ("cvchg_kmod_enable", Kind::Bool),
-    ("cvchg_ladder_hook", Kind::Bool),
-    ("cvchg_full_hook", Kind::Bool),
-    ("cvchg_warm_hook", Kind::Bool),
-    ("cvchg_pdo_hook", Kind::Bool),
-    ("cvchg_timer_reset", Kind::Bool),
-    ("cvchg_peak_boost", Kind::Bool),
-    ("cvchg_ufcs_enable", Kind::Bool),
-    ("cvchg_vooc_enable", Kind::Bool),
-    ("cvchg_pps_enable", Kind::Bool),
-    ("cvchg_bypass_buck", Kind::Bool),
-    ("cvchg_shell_inject", Kind::Bool),
-    ("cvchg_shell_val", Kind::Int(350, 450)),
-    ("adpf_enable", Kind::Bool),
-    ("adpf_target_fps", Kind::Int(0, 240)),
-    ("adpf_uclamp_min_max", Kind::Int(128, 1024)),
-    ("adpf_worker_max", Kind::Int(180, 1024)),
-    ("adpf_boost_load_up", Kind::Int(0, 1024)),
-    ("adpf_boost_launch", Kind::Int(0, 1024)),
-    ("adpf_sf_enable", Kind::Bool),
-    ("adpf_thermal_headroom", Kind::Bool),
-    ("prop_sf_adpf", Kind::Bool),
-    ("prop_hwui_hint", Kind::Bool),
+    ("scx_enable", Kind::Bool),
+    ("scx_compaction", Kind::Bool),
+    ("scx_prime_bias", Kind::Int(0, 100)),
+    ("scx_preempt", Kind::Bool),
+    ("scx_thermal_guard", Kind::Bool),
     ("prop_adreno_no_aff", Kind::Bool),
     ("core_alloc", Kind::Bool),
     ("core_alloc_cpuset", Kind::Bool),
@@ -100,40 +66,11 @@ pub fn validate(key: &str, val: &str) -> Result<(), &'static str> {
     }
     let ok = match kind {
         Kind::Bool => val == "0" || val == "1",
-        Kind::Int(lo, hi) => {
-            if key == "adpf_target_fps" {
-                int_ok(val, 0, 0) || int_ok(val, 30, 240)
-            } else if key == "cvchg_setpoint" {
-                int_ok(val, 0, 0) || int_ok(val, 4300, 4580)
-            } else if key == "cvchg_pps_setpoint" {
-                int_ok(val, 0, 0) || int_ok(val, 4200, 4580)
-            } else if key == "cvchg_cap_max" {
-                int_ok(val, 0, 0) || int_ok(val, 500, 13700)
-            } else {
-                int_ok(val, *lo, *hi)
-            }
-        }
+        Kind::Int(lo, hi) => int_ok(val, *lo, *hi),
         Kind::Enum(list) => list.contains(&val),
         Kind::Csv(n, lo, hi) => {
             let parts: Vec<&str> = val.split(',').collect();
             parts.len() == *n && parts.iter().all(|p| int_ok(p.trim(), *lo, *hi))
-        }
-        Kind::Curve => {
-            let mut prev = i64::MIN;
-            let mut count = 0usize;
-            val.split(',').all(|t| match t.split_once(':') {
-                Some((a, b)) => {
-                    if let (Ok(ta), Ok(pb)) = (a.trim().parse::<i64>(), b.trim().parse::<i64>()) {
-                        let valid = (0..=90).contains(&ta) && (20..=100).contains(&pb) && ta > prev;
-                        prev = ta;
-                        count += 1;
-                        valid
-                    } else {
-                        false
-                    }
-                }
-                None => false,
-            }) && count > 0
         }
     };
     if ok {
@@ -150,51 +87,11 @@ fn clamp_cfg(c: &mut Cfg) {
     c.game_min_pct = c.game_min_pct.clamp(0, 90);
     c.log_level = c.log_level.clamp(0, 2);
     c.hmbird_frame = c.hmbird_frame.clamp(-1, 240);
-    c.charge_knee_soc = c.charge_knee_soc.clamp(0, 100);
-    c.charge_temp_wall = c.charge_temp_wall.clamp(35, 55);
-    c.charge_resume_temp = c.charge_resume_temp.clamp(30, (c.charge_temp_wall - 1).clamp(30, 50));
-    c.battery_cells = c.battery_cells.clamp(0, 4);
-    c.cvchg_enable = if c.cvchg_enable != 0 { 1 } else { 0 };
-    c.cvchg_thermal_target = c.cvchg_thermal_target.clamp(350, 490);
-    c.cvchg_max_temp = c.cvchg_max_temp.clamp(400, 500);
-    c.cvchg_resume_temp = c.cvchg_resume_temp.clamp(350, (c.cvchg_max_temp - 10).max(350));
-    if c.cvchg_setpoint != 0 {
-        c.cvchg_setpoint = c.cvchg_setpoint.clamp(4300, 4580);
-    }
-    if c.cvchg_pps_setpoint != 0 {
-        c.cvchg_pps_setpoint = c.cvchg_pps_setpoint.clamp(4200, 4580);
-    }
-    if c.cvchg_cap_max != 0 {
-        c.cvchg_cap_max = c.cvchg_cap_max.clamp(500, 13700);
-    }
-    c.cvchg_pps_cap_max = c.cvchg_pps_cap_max.clamp(500, 5000);
-    c.cvchg_derate_floor = c.cvchg_derate_floor.clamp(300, 2000);
-    c.cvchg_kmod_enable = if c.cvchg_kmod_enable != 0 { 1 } else { 0 };
-    c.cvchg_ladder_hook = if c.cvchg_ladder_hook != 0 { 1 } else { 0 };
-    c.cvchg_full_hook = if c.cvchg_full_hook != 0 { 1 } else { 0 };
-    c.cvchg_warm_hook = if c.cvchg_warm_hook != 0 { 1 } else { 0 };
-    c.cvchg_pdo_hook = if c.cvchg_pdo_hook != 0 { 1 } else { 0 };
-    c.cvchg_timer_reset = if c.cvchg_timer_reset != 0 { 1 } else { 0 };
-    c.cvchg_peak_boost = if c.cvchg_peak_boost != 0 { 1 } else { 0 };
-    c.cvchg_ufcs_enable = if c.cvchg_ufcs_enable != 0 { 1 } else { 0 };
-    c.cvchg_vooc_enable = if c.cvchg_vooc_enable != 0 { 1 } else { 0 };
-    c.cvchg_pps_enable = if c.cvchg_pps_enable != 0 { 1 } else { 0 };
-    if c.cvchg_ufcs_enable == 0 && c.cvchg_vooc_enable == 0 && c.cvchg_pps_enable == 0 {
-        c.cvchg_pps_enable = 1;
-    }
-    c.cvchg_bypass_buck = if c.cvchg_bypass_buck != 0 { 1 } else { 0 };
-    c.cvchg_shell_inject = if c.cvchg_shell_inject != 0 { 1 } else { 0 };
-    c.cvchg_shell_val = c.cvchg_shell_val.clamp(350, 450);
-    c.adpf_enable = if c.adpf_enable != 0 { 1 } else { 0 };
-    c.adpf_target_fps = if c.adpf_target_fps <= 0 { 0 } else { c.adpf_target_fps.clamp(30, 240) };
-    c.adpf_uclamp_min_max = c.adpf_uclamp_min_max.clamp(128, 1024);
-    c.adpf_worker_max = c.adpf_worker_max.clamp(180, 1024);
-    c.adpf_boost_load_up = c.adpf_boost_load_up.clamp(0, 1024);
-    c.adpf_boost_launch = c.adpf_boost_launch.clamp(0, 1024);
-    c.adpf_sf_enable = if c.adpf_sf_enable != 0 { 1 } else { 0 };
-    c.adpf_thermal_headroom = if c.adpf_thermal_headroom != 0 { 1 } else { 0 };
-    c.prop_sf_adpf = if c.prop_sf_adpf != 0 { 1 } else { 0 };
-    c.prop_hwui_hint = if c.prop_hwui_hint != 0 { 1 } else { 0 };
+    c.scx_enable = if c.scx_enable != 0 { 1 } else { 0 };
+    c.scx_compaction = if c.scx_compaction != 0 { 1 } else { 0 };
+    c.scx_prime_bias = c.scx_prime_bias.clamp(0, 100);
+    c.scx_preempt = if c.scx_preempt != 0 { 1 } else { 0 };
+    c.scx_thermal_guard = if c.scx_thermal_guard != 0 { 1 } else { 0 };
     c.prop_adreno_no_aff = if c.prop_adreno_no_aff != 0 { 1 } else { 0 };
     c.core_alloc = if c.core_alloc != 0 { 1 } else { 0 };
     c.core_alloc_cpuset = if c.core_alloc_cpuset != 0 { 1 } else { 0 };
@@ -205,7 +102,7 @@ fn clamp_cfg(c: &mut Cfg) {
     if !["auto", "daily", "battery", "game", "perf", "sleep"].contains(&c.mode.as_str()) {
         c.mode = "auto".into();
     }
-    if !["official", "adpf", "light", "aggressive"].contains(&c.game_mode.as_str()) {
+    if !["official", "scx", "light", "aggressive"].contains(&c.game_mode.as_str()) {
         c.game_mode = "official".into();
     }
 }
@@ -253,44 +150,11 @@ pub fn cfg_load() -> bool {
                 "io_tune" => c.io_tune = b(0),
                 "log_level" => c.log_level = b(1),
                 "daemon_pin" => c.daemon_pin = b(1),
-                "charge_ctrl" => c.charge_ctrl = b(0),
-                "charge_knee_soc" => c.charge_knee_soc = b(67),
-                "charge_temp_wall" => c.charge_temp_wall = b(50),
-                "charge_resume_temp" => c.charge_resume_temp = b(45),
-                "charge_curve" => c.chg_curve = v.to_string(),
-                "battery_cells" => c.battery_cells = b(0),
-                "cvchg_enable" => c.cvchg_enable = b(0),
-                "cvchg_thermal_target" => c.cvchg_thermal_target = b(450),
-                "cvchg_max_temp" => c.cvchg_max_temp = b(500),
-                "cvchg_resume_temp" => c.cvchg_resume_temp = b(480),
-                "cvchg_setpoint" => c.cvchg_setpoint = b(0),
-                "cvchg_pps_setpoint" => c.cvchg_pps_setpoint = b(0),
-                "cvchg_cap_max" => c.cvchg_cap_max = b(0),
-                "cvchg_pps_cap_max" => c.cvchg_pps_cap_max = b(5000),
-                "cvchg_derate_floor" => c.cvchg_derate_floor = b(910),
-                "cvchg_kmod_enable" => c.cvchg_kmod_enable = b(1),
-                "cvchg_ladder_hook" => c.cvchg_ladder_hook = b(1),
-                "cvchg_full_hook" => c.cvchg_full_hook = b(0),
-                "cvchg_warm_hook" => c.cvchg_warm_hook = b(1),
-                "cvchg_pdo_hook" => c.cvchg_pdo_hook = b(1),
-                "cvchg_timer_reset" => c.cvchg_timer_reset = b(1),
-                "cvchg_peak_boost" => c.cvchg_peak_boost = b(0),
-                "cvchg_ufcs_enable" => c.cvchg_ufcs_enable = b(1),
-                "cvchg_vooc_enable" => c.cvchg_vooc_enable = b(1),
-                "cvchg_pps_enable" => c.cvchg_pps_enable = b(1),
-                "cvchg_bypass_buck" => c.cvchg_bypass_buck = b(0),
-                "cvchg_shell_inject" => c.cvchg_shell_inject = b(0),
-                "cvchg_shell_val" => c.cvchg_shell_val = b(360),
-                "adpf_enable" => c.adpf_enable = b(1),
-                "adpf_target_fps" => c.adpf_target_fps = b(0),
-                "adpf_uclamp_min_max" => c.adpf_uclamp_min_max = b(640),
-                "adpf_worker_max" => c.adpf_worker_max = b(512),
-                "adpf_boost_load_up" => c.adpf_boost_load_up = b(320),
-                "adpf_boost_launch" => c.adpf_boost_launch = b(512),
-                "adpf_sf_enable" => c.adpf_sf_enable = b(1),
-                "adpf_thermal_headroom" => c.adpf_thermal_headroom = b(1),
-                "prop_sf_adpf" => c.prop_sf_adpf = b(0),
-                "prop_hwui_hint" => c.prop_hwui_hint = b(0),
+                "scx_enable" => c.scx_enable = b(1),
+                "scx_compaction" => c.scx_compaction = b(1),
+                "scx_prime_bias" => c.scx_prime_bias = b(50),
+                "scx_preempt" => c.scx_preempt = b(1),
+                "scx_thermal_guard" => c.scx_thermal_guard = b(1),
                 "prop_adreno_no_aff" => c.prop_adreno_no_aff = b(0),
                 "core_alloc" => c.core_alloc = b(0),
                 "core_alloc_cpuset" => c.core_alloc_cpuset = b(1),
@@ -298,9 +162,9 @@ pub fn cfg_load() -> bool {
                 "core_alloc_skip_self" => c.core_alloc_skip_self = b(0),
                 "bouncing_guard" => c.bouncing_guard = b(0),
                 "game_opt_unlimit" => c.game_opt_unlimit = b(0),
-                // v1.x 已移除的功能：温度伪装（安全风险）、游戏 cpuset（风驰下无效）、GPU 空操作
+                // 已移除的旧版配置项（忽略并仅打日志）
                 "accel_ctrl" | "accel_tbat" | "accel_stop_temp" | "accel_resume_temp" | "accel_gentle"
-                | "accel_gauge" | "game_bg_cpus" | "gpu_tune"
+                | "accel_gauge" | "game_bg_cpus" | "gpu_tune" | "charge_ctrl" | "cvchg_enable"
                     if v != "0" =>
                 {
                     legacy.push(key.to_string());
@@ -310,29 +174,12 @@ pub fn cfg_load() -> bool {
         }
     }
     clamp_cfg(&mut c);
-    // 曲线只保留升序、合法的点（v1.2.6 的 ",43:0" 尾巴会被丢弃）
-    let mut out = String::new();
-    let mut last_t = i64::MIN;
-    for tok in c.chg_curve.split(',') {
-        if let Some((a, b)) = tok.split_once(':') {
-            if let (Ok(t), Ok(p)) = (a.trim().parse::<i64>(), b.trim().parse::<i64>()) {
-                if t >= last_t && t <= 90 && (20..=100).contains(&p) {
-                    last_t = t;
-                    if !out.is_empty() {
-                        out.push(',');
-                    }
-                    out.push_str(&format!("{}:{}", t, p));
-                }
-            }
-        }
-    }
-    c.chg_curve = if out.is_empty() { Cfg::default().chg_curve } else { out };
     st().c = c;
     if was_loaded && st().daemon {
         st().rt.cfg_changed = true;
     }
     if !legacy.is_empty() && st().daemon {
-        logmsg(&format!("cfg: 以下旧版功能已在 v2.0 移除并忽略：{}", legacy.join(",")));
+        logmsg(&format!("cfg: 以下旧版配置项已移除并忽略：{}", legacy.join(",")));
     }
     true
 }

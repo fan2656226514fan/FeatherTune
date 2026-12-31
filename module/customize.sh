@@ -9,7 +9,7 @@ if ! command -v abort >/dev/null 2>&1; then
   return 1 2>/dev/null || exit 1
 fi
 [ -n "${MODPATH:-}" ] || abort "MODPATH 为空，安装环境异常"
-ui_print "- 羽量调校 FeatherTune v3.3.2"
+ui_print "- 羽量调校 FeatherTune v5.0.0"
 ABI=$(getprop ro.product.cpu.abi 2>/dev/null)
 SDK=$(getprop ro.build.version.sdk 2>/dev/null)
 [ "$ABI" = "arm64-v8a" ] || abort "仅支持 arm64-v8a；当前 ABI: ${ABI:-unknown}"
@@ -31,7 +31,7 @@ ui_print "- 无需 system 挂载；可与元模块共存"
 
 [ -f "$MODPATH/bin/feather" ] || abort "安装包缺少守护进程 bin/feather"
 chmod 0755 "$MODPATH/bin/feather" "$MODPATH"/*.sh "$MODPATH"/bin/*.sh 2>/dev/null || abort "无法设置可执行权限"
-[ -f "$MODPATH/bin/cvchg.ko" ] && chmod 0644 "$MODPATH/bin/cvchg.ko" 2>/dev/null
+[ -f "$MODPATH/bin/scx_feather" ] && chmod 0755 "$MODPATH/bin/scx_feather" 2>/dev/null
 V=$(FEATHER_DATA="$MODPATH/.version-check" FEATHER_MODDIR="$MODPATH" "$MODPATH/bin/feather" version 2>/dev/null)
 RC=$?
 rm -rf "$MODPATH/.version-check" 2>/dev/null
@@ -75,62 +75,34 @@ if [ -f "$CONF" ] && ! has_key touch_aware; then
   ui_print "  · 移除充电温度伪装与游戏 cpuset 收窄"
   ui_print "  · 恢复厂商触控加速，新增触控感知上限"
 fi
-# v2.0/v2.1 → v3.2 无损补全多协议恒压闭环缺失配置键（逐键校验，保留用户已有值）
+# v3.x → v4.0 清理已独立拆分至 OP15Charge 的充电配置键（先备份，保留全部调度配置）
+if [ -f "$CONF" ] && grep -Eq '^[[:space:]]*(charge_ctrl|charge_knee_soc|charge_temp_wall|charge_resume_temp|charge_curve|battery_cells|cvchg_[a-z0-9_]+)[[:space:]]*=' "$CONF"; then
+  [ -e "$DATA/config.ini.v3.bak" ] || cp "$CONF" "$DATA/config.ini.v3.bak" 2>/dev/null
+  sed -i -E 's/^[[:space:]]*((charge_ctrl|charge_knee_soc|charge_temp_wall|charge_resume_temp|charge_curve|battery_cells|cvchg_[a-z0-9_]+)[[:space:]]*=)/# v4.0 已拆分至独立项目 OP15Charge: \1/' "$CONF"
+  ui_print "- 已清理 v3.x 充电配置项（充电功能已独立至 OP15Charge，备份: config.ini.v3.bak）"
+fi
+# v4.x → v5.0 移除旧版 Google ADPF 配置项并补全 sched_ext 主调度配置键（保留用户其余调度配置）
+if [ -f "$CONF" ] && grep -Eq '^[[:space:]]*(adpf_[a-z0-9_]+|prop_sf_adpf|prop_hwui_hint)[[:space:]]*=' "$CONF"; then
+  [ -e "$DATA/config.ini.v4.bak" ] || cp "$CONF" "$DATA/config.ini.v4.bak" 2>/dev/null
+  sed -i -E 's/^[[:space:]]*((adpf_[a-z0-9_]+|prop_sf_adpf|prop_hwui_hint)[[:space:]]*=)/# v5.0 已移除并替换为 sched_ext: \1/' "$CONF"
+  sed -i 's/^[[:space:]]*game_mode[[:space:]]*=[[:space:]]*adpf([[:space:]]|#|$)/game_mode=scx\1/' "$CONF" 2>/dev/null || \
+    sed -i 's/^game_mode=adpf$/game_mode=scx/' "$CONF"
+  ui_print "- 已清理旧版 ADPF 配置项（备份: config.ini.v4.bak）"
+fi
 if [ -f "$CONF" ]; then
-  cv_missing=""
-  for kv in \
-    cvchg_enable=0 cvchg_thermal_target=450 cvchg_max_temp=500 cvchg_resume_temp=480 \
-    cvchg_setpoint=0 cvchg_pps_setpoint=0 cvchg_cap_max=0 cvchg_pps_cap_max=5000 \
-    cvchg_derate_floor=910 cvchg_kmod_enable=1 cvchg_ladder_hook=1 cvchg_full_hook=0 \
-    cvchg_warm_hook=1 cvchg_pdo_hook=1 cvchg_timer_reset=1 cvchg_peak_boost=0 cvchg_ufcs_enable=1 \
-    cvchg_vooc_enable=1 cvchg_pps_enable=1 cvchg_bypass_buck=0 \
-    cvchg_shell_inject=0 cvchg_shell_val=360
-  do
+  scx_missing=""
+  for kv in scx_enable=1 scx_compaction=1 scx_prime_bias=50 scx_preempt=1 scx_thermal_guard=1 prop_adreno_no_aff=0; do
     k=${kv%%=*}
-    has_key "$k" || cv_missing="${cv_missing}${kv}
+    has_key "$k" || scx_missing="${scx_missing}${kv}
 "
   done
-  if [ -n "$cv_missing" ]; then
+  if [ -n "$scx_missing" ]; then
     {
       echo ""
-      echo "# --- 多协议恒压充电加速与速度型 PI 温控闭环（自动补全缺失项）---"
-      printf '%s' "$cv_missing"
+      echo "# --- v5.0 新增：Linux 6.12 sched_ext 主调度闭环（非 SCX 自动回退 WALT/EAS）---"
+      printf '%s' "$scx_missing"
     } >> "$CONF"
-    ui_print "- 已无损补全多协议恒压控充配置项"
-  fi
-fi
-# v2.x → v3.0 无损补全 ADPF 主调度配置段（保留用户已有键值，升级前备份）
-if [ -f "$CONF" ] && ! has_key adpf_enable; then
-  [ -e "$DATA/config.ini.v2.bak" ] || cp "$CONF" "$DATA/config.ini.v2.bak" 2>/dev/null
-  {
-    echo ""
-    echo "# --- v3.0 新增：Google ADPF 范式主调度闭环（默认开启）---"
-    echo "adpf_enable=1"
-    has_key adpf_target_fps || echo "adpf_target_fps=0"
-    has_key adpf_uclamp_min_max || echo "adpf_uclamp_min_max=640"
-    has_key adpf_worker_max || echo "adpf_worker_max=512"
-    has_key adpf_boost_load_up || echo "adpf_boost_load_up=320"
-    has_key adpf_boost_launch || echo "adpf_boost_launch=512"
-    has_key adpf_sf_enable || echo "adpf_sf_enable=1"
-    has_key adpf_thermal_headroom || echo "adpf_thermal_headroom=1"
-  } >> "$CONF"
-  ui_print "- 已补全 v3.0 ADPF 主调度闭环配置段（备份: config.ini.v2.bak）"
-fi
-# v3.0/v3.1.x → v3.1.3+ 无损补全纯内存一次性属性配置段（默认全关，保留用户已有键值）
-if [ -f "$CONF" ]; then
-  prop_missing=""
-  for kv in prop_sf_adpf=0 prop_hwui_hint=0 prop_adreno_no_aff=0; do
-    k=${kv%%=*}
-    has_key "$k" || prop_missing="${prop_missing}${kv}
-"
-  done
-  if [ -n "$prop_missing" ]; then
-    {
-      echo ""
-      echo "# --- 纯内存一次性渲染/原生 ADPF 属性（默认全关，还原/卸载自动清零）---"
-      printf '%s' "$prop_missing"
-    } >> "$CONF"
-    ui_print "- 已补全纯内存一次性属性配置段（默认全关）"
+    ui_print "- 已补全 v5.0 sched_ext 主调度配置项"
   fi
 fi
 # v3.2 → v3.3 无损补全核心分配双引擎与 OPLUS 内核协同配置键（默认关闭，保留用户已有键值）
@@ -164,6 +136,7 @@ if [ -f "$DATA/games.conf" ] && [ -f "$MODPATH/etc/games.conf" ]; then
   [ "$added" -gt 0 ] && ui_print "- 游戏名单新增 $added 个包名"
 fi
 [ -e "$DATA/feather.log" ] || touch "$DATA/feather.log" 2>/dev/null
+rm -f "$DATA/stop" 2>/dev/null
 ui_print "- 安装完成，重启后生效；也可运行 bin/ctl.sh start"
 ui_print "- KernelSU/APatch: WebUI；Magisk: 操作按钮打开浏览器界面"
 # 不 exit：交还安装器完成清理

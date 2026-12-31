@@ -1,24 +1,22 @@
 // ============================================================================
-//  FeatherTune · 羽量调校 v3.2 —— 事件驱动双线程解耦守护进程
+//  FeatherTune · 羽量调校 v5.0 —— sched_ext 主调度事件驱动双线程守护进程
 //
 //  Target : Snapdragon SM8850（OnePlus 15 等），运行时探测拓扑，不写死机型
 //  Host   : Android 15~17 arm64 · KernelSU / Magisk / APatch · 静态 ELF
 //
 //  结构：
-//    * 主控制线程（featherd-daemon）：poll 等待 wake_pipe / inotify / uevent / evdev，
-//      零阻塞执行 ADPF 闭环、场景频控与多协议恒压控充；
+//    * 主控制线程（featherd-daemon）：poll 等待 wake_pipe / inotify / evdev，
+//      零阻塞驱动 Linux 6.12 sched_ext（scx_feather）+ schedutil、三层核心分配
+//      与非 SCX 环境的 WALT/EAS 无损回退；
 //    * 服务线程（feather-srv）：独立承载 UNIX socket / 127.0.0.1 HTTP、Slowloris 超时、
 //      静态资源、异步抠图与耗时子命令（pm list），与主线程通过有界通道通信。
 // ============================================================================
 #![allow(static_mut_refs)]
 
-mod adpf;
+mod battery;
 mod cfg;
-mod charge;
-mod chglog;
 mod cmd;
 mod corealloc;
-mod cvchg;
 mod events;
 mod fg;
 mod freq;
@@ -29,10 +27,10 @@ mod journal;
 mod net;
 mod policy;
 mod props;
+mod scx;
 mod state;
 mod topo;
 mod tune;
-mod uevent;
 mod util;
 
 use std::fs;
@@ -91,12 +89,12 @@ fn stop_marked() -> bool {
 }
 
 fn refresh_battery() {
-    let b = charge::battery_cap();
+    let b = battery::battery_cap();
     if b > 0 {
         st().rt.last_batt = b;
     }
-    st().rt.last_temp = charge::battery_temp();
-    st().rt.last_status = charge::battery_status();
+    st().rt.last_temp = battery::battery_temp();
+    st().rt.last_status = battery::battery_status();
 }
 
 fn reload_cfg() -> bool {
@@ -133,12 +131,14 @@ fn run_daemon() -> i32 {
     st().daemon = true;
     unsafe {
         signal(SIGPIPE, SIG_IGN);
+        signal(SIGHUP, SIG_IGN);
         signal(SIGTERM, on_sig as extern "C" fn(i32) as usize);
         signal(SIGINT, on_sig as extern "C" fn(i32) as usize);
-        signal(SIGHUP, on_sig as extern "C" fn(i32) as usize);
+        prctl(PR_SET_PDEATHSIG, 0, 0, 0, 0);
         // 50ms timer slack：允许内核把我们的定时唤醒与其它唤醒合并（Android 对后台任务也这么做）
         prctl(PR_SET_TIMERSLACK, 50_000_000, 0, 0, 0);
     }
+    escape_app_cgroups();
     let _ = fs::write("/proc/self/oom_score_adj", b"-1000");
     let inherited = std::env::var("PATH").unwrap_or_default();
     std::env::set_var("PATH", if inherited.is_empty() { TOOL_PATH.to_string() } else { format!("{}:{}", inherited, TOOL_PATH) });
@@ -174,7 +174,6 @@ fn run_daemon() -> i32 {
     ));
 
     events::init();
-    uevent::init();
     input::scan();
 
     let mut wake_fds = [-1 as CInt; 2];
@@ -195,10 +194,8 @@ fn run_daemon() -> i32 {
     let start_now = Instant::now();
     let mut hyst_due = policy::evaluate(start_now, true);
     props::sync(false);
-    adpf::tick(start_now);
+    scx::sync(start_now, true);
     corealloc::tick(start_now);
-    cvchg::cvchg_tick(start_now);
-    let mut last_plugged = charge::read_power_state().plugged;
     cmd::state_write(true);
 
     let mut tick: u64 = 0;
@@ -210,7 +207,7 @@ fn run_daemon() -> i32 {
         let timer_due = policy::timers(now);
         // ---- 计算本轮最多睡多久 ----
         let mut wake = next_tick;
-        for d in [hyst_due, fg_due, timer_due, adpf::next_wake(now), corealloc::next_wake(now), cvchg::next_wake(now), input::next_unmute(now), st().rt.screen_recheck.iter().min().copied()].into_iter().flatten() {
+        for d in [hyst_due, fg_due, timer_due, corealloc::next_wake(now), input::next_unmute(now), st().rt.screen_recheck.iter().min().copied()].into_iter().flatten() {
             wake = wake.min(d);
         }
         let dur = wake.saturating_duration_since(now);
@@ -224,10 +221,6 @@ fn run_daemon() -> i32 {
             fds.push(PollFd { fd: events::fd(), events: POLLIN, revents: 0 });
             kinds.push((2, 0));
         }
-        if uevent::fd() >= 0 {
-            fds.push(PollFd { fd: uevent::fd(), events: POLLIN, revents: 0 });
-            kinds.push((4, 0));
-        }
         for (fd, idx) in input::poll_set(now) {
             fds.push(PollFd { fd, events: POLLIN, revents: 0 });
             kinds.push((3, idx));
@@ -238,7 +231,6 @@ fn run_daemon() -> i32 {
         }
         let now = Instant::now();
         let mut input_ready: Vec<usize> = Vec::new();
-        let mut power_evt = false;
         let mut quit = false;
         if n > 0 {
             for (f, (kind, idx)) in fds.iter().zip(kinds.iter()) {
@@ -277,22 +269,11 @@ fn run_daemon() -> i32 {
                             break;
                         }
                         if fl.cfg && reload_cfg() {
-                            cvchg::on_config_changed();
                             props::sync(false);
                             hyst_due = policy::evaluate(now, false);
                         }
                         if fl.fg || fl.screen {
                             fg_due = Some(fg_due.unwrap_or(now + Duration::from_millis(60)));
-                        }
-                    }
-                    4 => {
-                        if err_ev {
-                            logmsg("uevent: netlink fd 异常，关闭并回退 sysfs 轮询");
-                            uevent::shutdown();
-                            continue;
-                        }
-                        if uevent::drain() {
-                            power_evt = true;
                         }
                     }
                     _ => input_ready.push(*idx),
@@ -332,30 +313,8 @@ fn run_daemon() -> i32 {
             hyst_due = None;
             eval = true;
         }
-        if power_evt {
-            let ps = charge::read_power_state();
-            let plug_changed = ps.plugged != last_plugged;
-            last_plugged = ps.plugged;
-            if !ps.status.is_empty() {
-                st().rt.last_status = ps.status.clone();
-            }
-            // 仅在插拔边沿或 cvchg 定时器到期时驱动 cvchg_tick，杜绝 power_supply uevent 洪泛加速 PID / 防抖拍数！
-            if plug_changed || cvchg::next_wake(now).map(|t| now >= t).unwrap_or(true) {
-                cvchg::cvchg_tick(now);
-            }
-            let eff_chg = ps.charging || (st().chg.suspended && ps.plugged);
-            charge::charge_tick(eff_chg, st().rt.screen);
-            chglog::tick_with_ps(&ps);
-            cmd::state_write_with_ps(false, Some(&ps));
-        }
-        if adpf::next_wake(now).map(|t| now >= t).unwrap_or(false) {
-            adpf::tick(now);
-        }
         if corealloc::next_wake(now).map(|t| now >= t).unwrap_or(false) {
             corealloc::tick(now);
-        }
-        if cvchg::next_wake(now).map(|t| now >= t).unwrap_or(false) {
-            cvchg::cvchg_tick(now);
         }
         if now >= next_tick {
             tick += 1;
@@ -366,14 +325,13 @@ fn run_daemon() -> i32 {
                 break;
             }
             if reload_cfg() {
-                cvchg::on_config_changed();
                 props::sync(false);
             }
             if tick % 10 == 1 {
                 refresh_battery();
             }
             eval = true;
-            last_plugged = housekeeping(tick, now);
+            housekeeping(tick, now);
         }
         if eval {
             hyst_due = policy::evaluate(now, false);
@@ -388,9 +346,6 @@ fn run_daemon() -> i32 {
         close(wake_wr);
     }
     policy::restore_all();
-    cvchg::cvchg_shutdown();
-    chglog::shutdown();
-    uevent::shutdown();
     cmd::write_stopped_state("stopped");
     let _ = fs::remove_file(&st().p.sock);
     if crate::util::rdnum(&st().p.pid) == unsafe { getpid() } as i64 {
@@ -401,29 +356,10 @@ fn run_daemon() -> i32 {
     0
 }
 
-fn housekeeping(tick: u64, now: Instant) -> bool {
-    if adpf::next_wake(now).map(|t| now >= t).unwrap_or(true) {
-        adpf::tick(now);
-    }
+fn housekeeping(tick: u64, now: Instant) {
+    scx::sync(now, false);
     if corealloc::next_wake(now).map(|t| now >= t).unwrap_or(true) {
         corealloc::tick(now);
-    }
-    if cvchg::next_wake(now).map(|t| now >= t).unwrap_or(true) {
-        cvchg::cvchg_tick(now);
-    }
-    let ps = charge::read_power_state();
-    if !ps.status.is_empty() {
-        st().rt.last_status = ps.status.clone();
-    }
-    let charging_now = ps.charging;
-    let plugged_suspended = st().chg.suspended && ps.plugged;
-    let effective_charging = charging_now || plugged_suspended;
-    charge::charge_tick(effective_charging, st().rt.screen);
-    chglog::tick_with_ps(&ps);
-    if charging_now && !ps.net_dischg && tick % 5 == 0 {
-        charge::power_sample(true, st().rt.screen);
-    } else if !effective_charging && st().chg.peak_w10 != 0 {
-        charge::power_sample(false, st().rt.screen);
     }
     if tick % 10 == 0 && st().req_max.iter().any(|&v| v > 0) {
         freq::drift_check();
@@ -432,7 +368,6 @@ fn housekeeping(tick: u64, now: Instant) -> bool {
         mkdir_p(&st().p.data.clone());
         input::rescan_if_needed();
     }
-    ps.plugged
 }
 
 // -------------------------------------------------------------------- CLI ----
@@ -478,6 +413,8 @@ fn cli_daemonize() -> i32 {
         return 1;
     }
     if p > 0 {
+        let mut st_code: CInt = 0;
+        let _ = unsafe { waitpid(p, &mut st_code, 0) };
         for _ in 0..20 {
             std::thread::sleep(Duration::from_millis(100));
             let np = rdnum(&st().p.pid);
@@ -491,6 +428,16 @@ fn cli_daemonize() -> i32 {
     }
     unsafe {
         setsid();
+        signal(SIGHUP, SIG_IGN);
+        prctl(PR_SET_PDEATHSIG, 0, 0, 0, 0);
+        // 二次 fork 过继给 PID 1 init，彻底脱离调用方会话与管理器 cgroup
+        let p2 = fork();
+        if p2 < 0 {
+            _exit(1);
+        }
+        if p2 > 0 {
+            _exit(0);
+        }
         let _ = chdir(cstr("/").as_ptr());
         if let Ok(f) = fs::OpenOptions::new().read(true).write(true).open("/dev/null") {
             let fd = f.as_raw_fd();
@@ -508,12 +455,72 @@ fn cli_daemonize() -> i32 {
                 std::mem::forget(f);
             }
         }
+        close_fds_from(3);
+        escape_app_cgroups();
+        let _ = fs::write("/proc/self/oom_score_adj", b"-1000");
         if let (Some(e), Some(r)) = (exe_c.as_ref(), run_c.as_ref()) {
             let argv = [e.as_ptr(), r.as_ptr(), std::ptr::null()];
             execv(e.as_ptr(), argv.as_ptr());
         }
         // 无 binfmt_misc 的 qemu-user 等环境 execv 可能返回 ENOEXEC，回落到直接运行
         _exit(run_daemon());
+    }
+}
+
+/// 独立脱壳启动器（供 service.sh 启动监督器）：双 fork + setsid + 忽略 SIGHUP + 清 PDEATHSIG
+/// + 关 FD>=3 + 迁移全部 5 层 cgroup 根目录，确保清除 KernelSU Manager 后台不误杀守护进程。
+fn do_detach(args: &[String]) -> i32 {
+    if args.is_empty() {
+        return 2;
+    }
+    let cargs: Vec<std::ffi::CString> = match args.iter().map(|s| std::ffi::CString::new(s.as_str()).ok()).collect() {
+        Some(v) => v,
+        None => return 2,
+    };
+    let mut ptrs: Vec<*const std::ffi::c_char> = cargs.iter().map(|c| c.as_ptr()).collect();
+    ptrs.push(std::ptr::null());
+
+    let p1 = unsafe { fork() };
+    if p1 < 0 {
+        return 1;
+    }
+    if p1 > 0 {
+        let mut st_code: CInt = 0;
+        let _ = unsafe { waitpid(p1, &mut st_code, 0) };
+        return 0;
+    }
+    unsafe {
+        setsid();
+        signal(SIGHUP, SIG_IGN);
+        prctl(PR_SET_PDEATHSIG, 0, 0, 0, 0);
+        let p2 = fork();
+        if p2 < 0 {
+            _exit(1);
+        }
+        if p2 > 0 {
+            _exit(0);
+        }
+        let _ = chdir(cstr("/").as_ptr());
+        if let Ok(f) = fs::OpenOptions::new().read(true).write(true).open("/dev/null") {
+            let fd = f.as_raw_fd();
+            if fd != 0 {
+                dup2(fd, 0);
+            }
+            if fd != 1 {
+                dup2(fd, 1);
+            }
+            if fd != 2 {
+                dup2(fd, 2);
+            }
+            if fd <= 2 {
+                std::mem::forget(f);
+            }
+        }
+        close_fds_from(3);
+        escape_app_cgroups();
+        let _ = fs::write("/proc/self/oom_score_adj", b"-1000");
+        execvp(ptrs[0], ptrs.as_ptr());
+        _exit(127);
     }
 }
 
@@ -677,11 +684,12 @@ fn do_pid_is(args: &[String]) -> i32 {
 fn cli_main() -> i32 {
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() < 2 {
-        println!("usage: feather <run|start|stop|restart|status|doctor|adpf|corealloc|mode|set|apply|restore|restore-sched|journal-restore|reset|pkg|apps|app|log|charge|chglog|power|boost|masks|journal|version>");
+        println!("usage: feather <run|start|stop|restart|status|doctor|scx|corealloc|mode|set|apply|restore|journal-restore|reset|pkg|apps|app|log|boost|masks|journal|version>");
         return 2;
     }
     match argv[1].as_str() {
         "_lock" => return do_lock(&argv[2..]),
+        "_detach" => return do_detach(&argv[2..]),
         "_pid-is" => return do_pid_is(&argv[2..]),
         "boot-props" => return props::boot_props_cli(),
         "run" => return run_daemon(),

@@ -98,7 +98,7 @@ class FakeSm8850Env:
         # Configs
         write_text(
             self.data / "config.ini",
-            "enable=1\nmode=auto\nadpf_enable=0\ncore_alloc=0\ncore_alloc_cpuset=1\ncore_alloc_game_yield=1\n",
+            "enable=1\nmode=auto\nscx_enable=0\ncore_alloc=0\ncore_alloc_cpuset=1\ncore_alloc_game_yield=1\n",
         )
         write_text(self.data / "games.conf", "com.tencent.tmgp.sgame\ncom.netease.yyslscn\n")
         write_text(self.data / "rules.conf", "")

@@ -211,7 +211,7 @@ pub fn masks_lines() -> String {
     o
 }
 
-/// 面板最高刷新率（用于 ADPF 帧时间目标与 light/aggressive 实验档）
+/// 面板最高刷新率（用于 sched_ext 帧预算推导与 light/aggressive 实验档）
 pub fn detect_refresh() {
     if st().refresh != 0 {
         return;
