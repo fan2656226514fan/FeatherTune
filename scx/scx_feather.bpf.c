@@ -53,7 +53,7 @@ extern bool bpf_cpumask_test_cpu(u32 cpu, const struct cpumask *cpumask) __ksym;
 #define NS_PER_US           1000ULL
 #define NS_PER_MS           1000000ULL
 #define CPU_UTIL_WINDOW_NS  (16ULL * NS_PER_MS)
-#define CRIT_STARVE_NS      1500000ULL  /* 1.5 ms 排队即判定关键线程饥饿并自愈 */
+#define CRIT_STARVE_NS      3000000ULL  /* 3.0 ms 排队才判定关键线程真实帧预算威胁（120Hz=8.33ms），避免正常并发微排队误触高频爆发 */
 #define PREEMPT_PROTECT_NS  100000ULL   /* 100 us 抢占保护门槛（借鉴 hmbird_II ColorOS 17），防刚起任务被打断引发缓存抖动 */
 #define BG_STARVE_NS        33333333ULL /* 33.3 ms 后台防饥饿超时轮转（借鉴 hmbird_II DDL_LEVEL4） */
 
@@ -400,11 +400,11 @@ static __always_inline void update_cpuperf(s32 cpu, struct ft_cpu_ctx *cctx,
             rel_target = cfg->launch_floor;
         else if (cfg->interactive && rel_target < cfg->touch_floor)
             rel_target = cfg->touch_floor;
-        else if (rel_target < 440 && (cctx->util_ewma >= 110 || (tctx && tctx->ewma_run_ns >= (1200ULL * NS_PER_US))))
-            rel_target = 440; /* 渲染/动画/惯性滑动活跃期保底，避免离手后惯性帧跌至最低档 */
-        /* 排队饥饿自愈：发现关键线程等待超 1.5ms，立即给额外频率裕量 */
+        else if (rel_target < 330 && (cctx->util_ewma >= 110 || (tctx && tctx->ewma_run_ns >= (1200ULL * NS_PER_US))))
+            rel_target = 330; /* 渲染/动画/惯性滑动活跃期保底 (~1.20GHz)，防帧间跌底同时避免 1.7GHz 过高悬停 */
+        /* 排队饥饿自愈：关键线程等待超 3.0ms 真实威胁帧周期时，立即给额外频率裕量 */
         if (tctx && tctx->last_wait_ns > CRIT_STARVE_NS)
-            rel_target += 160;
+            rel_target += 180;
     } else if (tier == FT_TIER_BG) {
         if (cfg->bg_cap > 0 && rel_target > cfg->bg_cap)
             rel_target = cfg->bg_cap;
@@ -419,6 +419,23 @@ static __always_inline void update_cpuperf(s32 cpu, struct ft_cpu_ctx *cctx,
         raw_cap = 200; /* 仅用于不可避免落到超大核的单核 kthread 兜底 */
     if (raw_cap > 1024)
         raw_cap = 1024;
+    /* 弹性软甜点突破（软而不死）：
+     *   1) 关键线程真实排队饥饿 (>3.0ms) 时弹性上探保帧（日常 perf<=84% / prime<=79%，游戏/启动 100%）；
+     *   2) 非后台持续重计算任务（ewma_run>=8ms 且 util>=760）在日常/非省电模式弹性直通全速，
+     *      彻底消除旧版硬限频或静态低档压伤持续算力吞吐的缺陷，而后台任务永不突破 bg_cap。 */
+    bool crit_starved = (tier == FT_TIER_CRIT && tctx && tctx->last_wait_ns > CRIT_STARVE_NS);
+    bool heavy_compute = (tier != FT_TIER_BG && tctx &&
+                          tctx->ewma_run_ns >= (8ULL * NS_PER_MS) && tctx->util >= 760 &&
+                          cfg->mode != FT_MODE_BATTERY);
+    if ((crit_starved || heavy_compute) && cfg->mode != FT_MODE_SLEEP) {
+        u32 elastic_ceil = prime
+            ? ((heavy_compute || cfg->launching || cfg->mode == FT_MODE_GAME || cfg->mode == FT_MODE_PERF) ? 1024 : 810)
+            : ((heavy_compute || cfg->launching || cfg->mode == FT_MODE_GAME || cfg->mode == FT_MODE_PERF) ? 1024 : 860);
+        if (cfg->thermal_headroom < 50 && elastic_ceil > raw_cap)
+            elastic_ceil = raw_cap + ((elastic_ceil - raw_cap) * cfg->thermal_headroom) / 50;
+        if (raw_cap < elastic_ceil)
+            raw_cap = elastic_ceil;
+    }
     if (rel_target > raw_cap)
         rel_target = raw_cap;
 
@@ -518,8 +535,10 @@ s32 BPF_STRUCT_OPS(feather_select_cpu, struct task_struct *p, s32 prev_cpu, u64 
             cpu = pick_idle_in_mask(p, cfg->perf_mask, cfg->nr_cpus, prev_cpu, cfg->compact_enable != 0);
     } else {
         /* 日常常规/轻载任务优先紧凑落在性能簇共享 12MiB L2（42.5ns）；
-         * 仅关键线程/冷启动/游戏/满速期在性能簇全忙时溢出超大核，避免普通 FG 任务在触控并发期跨簇抖动（179.4ns） */
-        cpu = pick_idle_in_mask(p, cfg->perf_mask, cfg->nr_cpus, prev_cpu, cfg->compact_enable != 0);
+         * CRIT 关键线程优先复用空闲 prev_cpu 保留 64KiB L1D 热缓存（compact=false），
+         * FG 普通任务按紧凑顺序装箱最大化深睡占比；仅 CRIT/启动/游戏/满速允许溢出超大核 */
+        bool use_compact = (tier != FT_TIER_CRIT) && (cfg->compact_enable != 0);
+        cpu = pick_idle_in_mask(p, cfg->perf_mask, cfg->nr_cpus, prev_cpu, use_compact);
         if (cpu < 0 && allow_prime &&
             (tier == FT_TIER_CRIT || cfg->launching || cfg->mode == FT_MODE_GAME || cfg->mode == FT_MODE_PERF))
             cpu = pick_idle_in_mask(p, cfg->prime_mask, cfg->nr_cpus, prev_cpu, false);
@@ -699,7 +718,7 @@ void BPF_STRUCT_OPS(feather_dispatch, s32 cpu, struct task_struct *prev)
             if (scx_bpf_consume(FT_DSQ_PRIME))
                 return;
             if (cfg->launching || cfg->mode == FT_MODE_GAME || cfg->mode == FT_MODE_PERF ||
-                scx_bpf_dsq_nr_queued(FT_DSQ_CRIT) >= 3) {
+                scx_bpf_dsq_nr_queued(FT_DSQ_CRIT) >= 4) {
                 if (scx_bpf_consume(FT_DSQ_CRIT))
                     return;
             }

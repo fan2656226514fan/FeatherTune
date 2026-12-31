@@ -1,18 +1,15 @@
 // ============================================================================
-//  cfg.rs —— config.ini / apps.conf / labels.conf / games.conf / rules.conf
-//            解析、校验与写回（mtime 变化才重新解析）
+//  cfg.rs —— config.ini / apps.conf / labels.conf / games.conf 解析与校验
 // ============================================================================
 use std::fs;
 
-use crate::state::{st, AppRule, Cfg, Label, Rule, MAX_APPS, MAX_GAMES, MAX_LABELS, MAX_RULES};
+use crate::state::{st, AppRule, Cfg, Label, MAX_APPS, MAX_GAMES, MAX_LABELS};
 use crate::util::*;
 
-/// 可写配置键与取值校验。WebUI / HTTP / CLI 的 `set` 只能改这里列出的键。
 enum Kind {
     Bool,
     Int(i64, i64),
     Enum(&'static [&'static str]),
-    Csv(usize, i64, i64), // 逗号分隔的 n 个整数
 }
 
 const KEYS: &[(&str, Kind)] = &[
@@ -25,30 +22,18 @@ const KEYS: &[(&str, Kind)] = &[
     ("touch_hold_ms", Kind::Int(300, 10000)),
     ("launch_boost", Kind::Bool),
     ("boost_ms", Kind::Int(500, 10000)),
-    ("kill_boost", Kind::Bool),
-    ("thread_opt", Kind::Bool),
-    ("game_mode", Kind::Enum(&["official", "scx", "light", "aggressive"])),
-    ("game_min_pct", Kind::Int(0, 90)),
-    ("hmbird_tune", Kind::Bool),
-    ("hmbird_coeff", Kind::Csv(2, 8, 4096)),
-    ("hmbird_high_ratio", Kind::Csv(2, 1, 100)),
-    ("hmbird_heavy", Kind::Csv(3, 0, 4096)),
-    ("hmbird_frame_per_sec", Kind::Int(-1, 240)),
-    ("io_tune", Kind::Bool),
+    ("game_mode", Kind::Enum(&["official", "scx"])),
     ("log_level", Kind::Int(0, 2)),
     ("daemon_pin", Kind::Bool),
+    ("hub_dynamic", Kind::Bool),
+    ("hub_starve_guard", Kind::Bool),
     ("scx_enable", Kind::Bool),
     ("scx_compaction", Kind::Bool),
     ("scx_prime_bias", Kind::Int(0, 100)),
     ("scx_preempt", Kind::Bool),
     ("scx_thermal_guard", Kind::Bool),
-    ("prop_adreno_no_aff", Kind::Bool),
     ("core_alloc", Kind::Bool),
-    ("core_alloc_cpuset", Kind::Bool),
     ("core_alloc_game_yield", Kind::Bool),
-    ("core_alloc_skip_self", Kind::Bool),
-    ("bouncing_guard", Kind::Bool),
-    ("game_opt_unlimit", Kind::Bool),
 ];
 
 fn int_ok(v: &str, lo: i64, hi: i64) -> bool {
@@ -58,7 +43,6 @@ fn int_ok(v: &str, lo: i64, hi: i64) -> bool {
     }
 }
 
-/// 校验 key=value；返回 Err(原因)
 pub fn validate(key: &str, val: &str) -> Result<(), &'static str> {
     let kind = KEYS.iter().find(|(k, _)| *k == key).map(|(_, k)| k).ok_or("unknown_key")?;
     if val.is_empty() || val.len() > 128 || val.contains(['\n', '\r', '#', '=']) {
@@ -68,10 +52,6 @@ pub fn validate(key: &str, val: &str) -> Result<(), &'static str> {
         Kind::Bool => val == "0" || val == "1",
         Kind::Int(lo, hi) => int_ok(val, *lo, *hi),
         Kind::Enum(list) => list.contains(&val),
-        Kind::Csv(n, lo, hi) => {
-            let parts: Vec<&str> = val.split(',').collect();
-            parts.len() == *n && parts.iter().all(|p| int_ok(p.trim(), *lo, *hi))
-        }
     };
     if ok {
         Ok(())
@@ -84,30 +64,24 @@ fn clamp_cfg(c: &mut Cfg) {
     c.intensity = c.intensity.clamp(0, 100);
     c.touch_hold_ms = c.touch_hold_ms.clamp(300, 10000);
     c.boost_ms = c.boost_ms.clamp(500, 10000);
-    c.game_min_pct = c.game_min_pct.clamp(0, 90);
     c.log_level = c.log_level.clamp(0, 2);
-    c.hmbird_frame = c.hmbird_frame.clamp(-1, 240);
+    c.hub_dynamic = if c.hub_dynamic != 0 { 1 } else { 0 };
+    c.hub_starve_guard = if c.hub_starve_guard != 0 { 1 } else { 0 };
     c.scx_enable = if c.scx_enable != 0 { 1 } else { 0 };
     c.scx_compaction = if c.scx_compaction != 0 { 1 } else { 0 };
     c.scx_prime_bias = c.scx_prime_bias.clamp(0, 100);
     c.scx_preempt = if c.scx_preempt != 0 { 1 } else { 0 };
     c.scx_thermal_guard = if c.scx_thermal_guard != 0 { 1 } else { 0 };
-    c.prop_adreno_no_aff = if c.prop_adreno_no_aff != 0 { 1 } else { 0 };
     c.core_alloc = if c.core_alloc != 0 { 1 } else { 0 };
-    c.core_alloc_cpuset = if c.core_alloc_cpuset != 0 { 1 } else { 0 };
     c.core_alloc_game_yield = if c.core_alloc_game_yield != 0 { 1 } else { 0 };
-    c.core_alloc_skip_self = if c.core_alloc_skip_self != 0 { 1 } else { 0 };
-    c.bouncing_guard = if c.bouncing_guard != 0 { 1 } else { 0 };
-    c.game_opt_unlimit = if c.game_opt_unlimit != 0 { 1 } else { 0 };
     if !["auto", "daily", "battery", "game", "perf", "sleep"].contains(&c.mode.as_str()) {
         c.mode = "auto".into();
     }
-    if !["official", "scx", "light", "aggressive"].contains(&c.game_mode.as_str()) {
+    if !["official", "scx"].contains(&c.game_mode.as_str()) {
         c.game_mode = "official".into();
     }
 }
 
-/// 读 config.ini；文件未变化返回 false
 pub fn cfg_load() -> bool {
     let pconf = st().p.conf.clone();
     let mt = Some(mtime(&pconf));
@@ -138,33 +112,23 @@ pub fn cfg_load() -> bool {
                 "touch_hold_ms" => c.touch_hold_ms = b(1500),
                 "launch_boost" => c.launch_boost = b(1),
                 "boost_ms" => c.boost_ms = b(3000),
-                "kill_boost" => c.kill_boost = b(0),
-                "thread_opt" => c.thread_opt = b(1),
                 "game_mode" => c.game_mode = v.to_string(),
-                "game_min_pct" => c.game_min_pct = b(42),
-                "hmbird_tune" => c.hmbird_tune = b(0),
-                "hmbird_coeff" => c.hm_coeff = v.to_string(),
-                "hmbird_high_ratio" => c.hm_high = v.to_string(),
-                "hmbird_heavy" => c.hm_heavy = v.to_string(),
-                "hmbird_frame_per_sec" => c.hmbird_frame = b(0),
-                "io_tune" => c.io_tune = b(0),
                 "log_level" => c.log_level = b(1),
                 "daemon_pin" => c.daemon_pin = b(1),
+                "hub_dynamic" => c.hub_dynamic = b(1),
+                "hub_starve_guard" => c.hub_starve_guard = b(1),
                 "scx_enable" => c.scx_enable = b(1),
                 "scx_compaction" => c.scx_compaction = b(1),
                 "scx_prime_bias" => c.scx_prime_bias = b(50),
                 "scx_preempt" => c.scx_preempt = b(1),
                 "scx_thermal_guard" => c.scx_thermal_guard = b(1),
-                "prop_adreno_no_aff" => c.prop_adreno_no_aff = b(0),
                 "core_alloc" => c.core_alloc = b(0),
-                "core_alloc_cpuset" => c.core_alloc_cpuset = b(1),
                 "core_alloc_game_yield" => c.core_alloc_game_yield = b(1),
-                "core_alloc_skip_self" => c.core_alloc_skip_self = b(0),
-                "bouncing_guard" => c.bouncing_guard = b(0),
-                "game_opt_unlimit" => c.game_opt_unlimit = b(0),
-                // 已移除的旧版配置项（忽略并仅打日志）
+                // 已精简移除的旧版/多余配置项（静默忽略并记录一次日志）
                 "accel_ctrl" | "accel_tbat" | "accel_stop_temp" | "accel_resume_temp" | "accel_gentle"
                 | "accel_gauge" | "game_bg_cpus" | "gpu_tune" | "charge_ctrl" | "cvchg_enable"
+                | "game_min_pct" | "thread_opt" | "kill_boost" | "io_tune" | "hmbird_tune"
+                | "prop_adreno_no_aff" | "bouncing_guard" | "game_opt_unlimit" | "core_alloc_skip_self"
                     if v != "0" =>
                 {
                     legacy.push(key.to_string());
@@ -179,12 +143,11 @@ pub fn cfg_load() -> bool {
         st().rt.cfg_changed = true;
     }
     if !legacy.is_empty() && st().daemon {
-        logmsg(&format!("cfg: 以下旧版配置项已移除并忽略：{}", legacy.join(",")));
+        logmsg(&format!("cfg: 已忽略精简移除的旧配置项：{}", legacy.join(",")));
     }
     true
 }
 
-/// 写一项配置（先校验），原子替换文件
 pub fn cfg_set(key: &str, val: &str) -> Result<(), &'static str> {
     validate(key, val)?;
     let pconf = st().p.conf.clone();
@@ -243,10 +206,8 @@ pub fn apps_load() -> bool {
         st().apps.push(AppRule {
             pkg: f[0].to_string(),
             mode: f[1].to_string(),
-            perf: num(2, 100).clamp(20, 100),
-            prime: num(3, 100).clamp(20, 100),
-            floor: num(4, 0).clamp(0, 95),
-            threads: num(5, 1),
+            perf: num(2, 100).clamp(32, 100),
+            prime: num(3, 100).clamp(32, 100),
         });
     }
     if was_loaded && st().daemon {
@@ -318,54 +279,7 @@ pub fn is_game(pkg: &str) -> bool {
     !pkg.is_empty() && st().games.iter().any(|g| g == pkg)
 }
 
-// ------------------------------------------------------------------ rules ----
-pub fn rules_load() -> bool {
-    let pr = st().p.rules.clone();
-    let mt = Some(mtime(&pr));
-    if st().rules_mtime == mt {
-        return false;
-    }
-    let was_loaded = st().rules_mtime.is_some();
-    st().rules_mtime = mt;
-    st().rules.clear();
-    let text = fs::read_to_string(&pr).unwrap_or_default();
-    for line in text.lines() {
-        if st().rules.len() >= MAX_RULES {
-            break;
-        }
-        let s = line.split('#').next().unwrap_or("").trim();
-        if s.is_empty() {
-            continue;
-        }
-        // 第一个字段是包名或 *，最后一个字段是目标，中间整段是正则（可含空格）
-        let Some(last) = s.rfind([' ', '\t']) else { continue };
-        let tgt = s[last + 1..].trim();
-        let head = s[..last].trim_end();
-        let Some(sp) = head.find([' ', '\t']) else { continue };
-        let pkg = head[..sp].to_string();
-        let pat = head[sp..].trim().to_string();
-        if pat.is_empty() || tgt.is_empty() || (pkg != "*" && !pkg_ok(&pkg)) {
-            continue;
-        }
-        if !crate::hmbird::target_valid(tgt) {
-            logmsg(&format!("rules: 跳过未知目标 '{}'", tgt));
-            continue;
-        }
-        let re = Regex::new(&pat);
-        if !re.valid {
-            logmsg(&format!("rules: 正则无效，跳过 '{}'", pat));
-            continue;
-        }
-        st().rules.push(Rule { pkg, pat, target: tgt.to_string(), re });
-    }
-    if was_loaded && st().daemon {
-        st().rt.cfg_changed = true;
-    }
-    true
-}
-
 // ------------------------------------------------------------- build.prop ----
-/// 机型/系统信息：先扫 build.prop，缺的再 getprop 补齐（只在启动时做一次）
 pub fn read_buildprops() {
     fn set_prop(k: &str, v: &str) {
         let v = v.trim();

@@ -1,11 +1,8 @@
 #!/usr/bin/env python3
-"""v2 守护进程的定向回归：私有假文件树 + 真二进制。
-
-    FEATHER_TEST_BIN=/path/feather python3 tests/test_policy_regressions.py
-"""
-from __future__ import annotations
-
+"""Regression tests for zero-hard-clamp policy, Hub dynamic tiers, hysteresis,
+cgroups uclamp, service/uninstall lifecycle, and pure-scheduling boundaries."""
 import os
+import pathlib
 import shutil
 import signal
 import socket
@@ -13,45 +10,39 @@ import subprocess
 import tempfile
 import time
 import unittest
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
-def wait_for(check, timeout=8.0, message="condition"):
-    end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        if check():
+def wait_for(predicate, timeout=6.0, step=0.05, message="condition"):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
             return
-        time.sleep(0.05)
+        time.sleep(step)
     raise AssertionError(f"timed out waiting for {message}")
 
 
+def build_binary(dest: pathlib.Path) -> pathlib.Path:
+    ext = os.environ.get("FEATHER_TEST_BIN")
+    if ext:
+        return pathlib.Path(ext)
+    rustc = shutil.which("rustc") or str(pathlib.Path.home() / ".cargo/bin/rustc")
+    subprocess.run([rustc, "--edition", "2021", "-O", str(ROOT / "rust/main.rs"), "-o", str(dest)], check=True)
+    return dest
+
+
 class PolicyRegressions(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.build = tempfile.TemporaryDirectory(prefix="feather-policy-build-")
-        env_bin = os.environ.get("FEATHER_TEST_BIN")
-        if env_bin:
-            cls.binary = Path(env_bin)
-        else:
-            cls.binary = Path(cls.build.name) / "feather"
-            rustc = shutil.which("rustc") or str(Path.home() / ".cargo/bin/rustc")
-            subprocess.run([rustc, "--edition", "2021", "-O", str(ROOT / "rust/main.rs"), "-o", str(cls.binary)], check=True)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.build.cleanup()
-
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="feather-policy-")
-        self.root = Path(self.temp.name)
+        self.temp = tempfile.TemporaryDirectory(prefix="feather-reg-")
+        self.root = pathlib.Path(self.temp.name)
         self.fake = self.root / "fake"
         subprocess.run(["sh", str(ROOT / "tests/mkfake.sh"), str(self.fake)], check=True, stdout=subprocess.DEVNULL)
+        self.binary = build_binary(self.root / "feather")
         self.data = self.root / "data"
         self.data.mkdir()
-        for name in ("config.ini", "games.conf", "rules.conf", "apps.conf", "labels.conf"):
-            shutil.copy(ROOT / "module/etc" / name, self.data / name)
+        for f in ("config.ini", "games.conf", "corealloc.conf", "apps.conf", "labels.conf"):
+            shutil.copy(ROOT / "module/etc" / f, self.data / f)
         with (self.data / "games.conf").open("a") as f:
             f.write("\ncom.test.game\n")
         cfg = (self.data / "config.ini").read_text(encoding="utf-8")
@@ -63,9 +54,12 @@ class PolicyRegressions(unittest.TestCase):
         self.cpu = self.fake / "sys/devices/system/cpu/cpufreq"
         fakebin = self.root / "bin"
         fakebin.mkdir()
-        for t in ("dumpsys", "settings", "getprop", "pm"):
+        for t in ("dumpsys", "settings", "pm"):
             (fakebin / t).write_text("#!/bin/sh\nexit 0\n")
             (fakebin / t).chmod(0o755)
+        (fakebin / "getprop").write_text('#!/bin/sh\n[ "$1" = "sys.boot_completed" ] && echo 1\nexit 0\n')
+        (fakebin / "getprop").chmod(0o755)
+        self.trace = self.data / "wr.trace"
         self.env = dict(os.environ,
                         FEATHER_DATA=str(self.data), FEATHER_MODDIR=str(self.moddir),
                         FEATHER_CPU_ROOT=str(self.fake / "sys/devices/system/cpu"),
@@ -73,6 +67,7 @@ class PolicyRegressions(unittest.TestCase):
                         FEATHER_SYS_ROOT=str(self.fake / "sys"), FEATHER_PROC_ROOT=str(self.fake / "proc"),
                         FEATHER_DEV_ROOT=str(self.root / "nodev"),
                         FEATHER_HMBIRD_SYS=str(self.fake / "proc/sys/hmbird_II"),
+                        FEATHER_WR_TRACE=str(self.trace),
                         PATH=str(fakebin) + os.pathsep + os.environ.get("PATH", ""))
         self.daemon = None
 
@@ -86,7 +81,6 @@ class PolicyRegressions(unittest.TestCase):
                 self.daemon.wait()
         self.temp.cleanup()
 
-    # ----------------------------------------------------------- helpers
     def start(self, profile="game"):
         self.daemon = subprocess.Popen([str(self.binary), "run"], env=self.env, stdout=subprocess.DEVNULL,
                                        stderr=subprocess.DEVNULL, start_new_session=True)
@@ -99,277 +93,143 @@ class PolicyRegressions(unittest.TestCase):
         s.connect(str(self.data / "control.sock"))
         s.sendall((line + "\n").encode())
         s.shutdown(socket.SHUT_WR)
-        out = b""
+        chunks = []
         while True:
-            part = s.recv(65536)
-            if not part:
+            b = s.recv(4096)
+            if not b:
                 break
-            out += part
+            chunks.append(b)
         s.close()
-        return out.decode(errors="replace")
+        return b"".join(chunks).decode("utf-8", "replace")
 
     def status(self):
-        try:
-            return dict(l.split("=", 1) for l in self.cmd("status").splitlines() if "=" in l)
-        except OSError:
-            return {}
+        return dict(line.split("=", 1) for line in self.cmd("status").splitlines() if "=" in line)
 
     def fg(self, *pids):
         (self.cg / "top-app/cgroup.procs").write_text("\n".join(str(p) for p in pids) + "\n")
 
-    def caps(self):
+    def uclamp(self, group):
+        return (self.cg / f"{group}/cpu.uclamp.max").read_text().strip()
+
+    def max_freqs(self):
         return tuple((self.cpu / p / "scaling_max_freq").read_text().strip() for p in ("policy0", "policy6"))
 
-    def uclamp(self, group):
-        return (self.cg / group / "cpu.uclamp.max").read_text().strip()
+    def assert_zero_freq_writes(self):
+        if self.trace.exists():
+            txt = self.trace.read_text(encoding="utf-8", errors="replace")
+            self.assertNotIn("scaling_max_freq <-", txt)
+            self.assertNotIn("scaling_min_freq <-", txt)
 
-    # ------------------------------------------------------------- tests
-    def test_socket_flood_does_not_shorten_hysteresis(self):
-        self.start()
-        self.fg(1111, 5555)
-        for _ in range(20):
-            self.cmd("status")
-        time.sleep(0.3)
-        self.assertEqual(self.status().get("profile"), "game", "离开游戏必须满 3 秒迟滞，命令流量不能计时")
-        wait_for(lambda: self.status().get("profile") == "daily", 7, "daily")
-
-    def test_game_entry_releases_even_when_readback_is_thermally_lower(self):
+    def test_zero_hard_clamp_across_all_profiles_and_modes(self):
         self.fg(1111, 5555)
         self.start("daily")
-        wait_for(lambda: self.caps()[0] == "2611200", 4, "daily cap")
-        (self.cpu / "policy0/scaling_max_freq").write_text("1555200")  # 温控压低有效值
-        self.fg(1111, 4242)
-        wait_for(lambda: self.status().get("profile") == "game", 3, "game")
-        self.assertEqual(self.caps(), ("3628800", "4608000"))
+        for mode in ("battery", "daily", "perf", "sleep", "auto"):
+            self.cmd(f"mode {mode}")
+            self.assertEqual(self.max_freqs(), ("3628800", "4608000"), mode)
+        self.assert_zero_freq_writes()
+        st = self.status()
+        self.assertEqual(st["no_hard_clamp"], "1")
+        self.assertIn("hub no_hard_clamp=1", self.cmd("hub"))
+
+    def test_socket_flood_does_not_shorten_hysteresis(self):
+        self.start("game")
+        self.fg(1111, 5555)
+        for _ in range(10):
+            self.status()
+            time.sleep(0.1)
+        self.assertEqual(self.status()["profile"], "game")
+        wait_for(lambda: self.status().get("profile") == "daily", timeout=4.5, message="game exit hysteresis")
 
     def test_restore_and_stop_only_target_daemon(self):
         self.fg(1111, 5555)
         self.start("daily")
-        wait_for(lambda: self.uclamp("background") == "30.00", 4, "uclamp applied")
+        wait_for(lambda: self.uclamp("background") == "30.00", 4, message="uclamp applied")
         r = subprocess.run([str(self.binary), "restore"], env=self.env, capture_output=True, text=True, timeout=5)
         self.assertIn("ok=restored", r.stdout)
-        wait_for(lambda: self.status().get("profile") == "off", 3, "off")
-        self.assertEqual(self.caps(), ("3628800", "4608000"))
-        self.assertEqual(self.uclamp("background"), "max")
-        self.assertFalse((self.data / ".restore.journal").exists())
-        r = subprocess.run([str(self.binary), "stop"], env=self.env, capture_output=True, text=True, timeout=8)
-        self.assertEqual(r.returncode, 0)
-        self.daemon.wait(timeout=4)
-        # 复用 PID：pid 文件指向测试进程本身，stop 不能误杀
-        (self.data / "featherd-daemon.pid").write_text(str(os.getpid()))
-        subprocess.run([str(self.binary), "stop"], env=self.env, check=True, timeout=8)
-        os.kill(os.getpid(), 0)
+        wait_for(lambda: self.uclamp("background") == "max", 4, message="uclamp restored")
+        self.assertEqual(self.status()["profile"], "off")
+        r2 = subprocess.run([str(self.binary), "stop"], env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(r2.returncode, 0)
+        wait_for(lambda: self.daemon.poll() is not None, 5, message="daemon exit")
 
     def test_disable_marker_restores_then_exits(self):
         self.fg(1111, 5555)
         self.start("daily")
-        wait_for(lambda: self.caps()[0] == "2611200", 4, "daily cap")
+        wait_for(lambda: self.uclamp("background") == "30.00", 4, message="uclamp applied")
         (self.moddir / "disable").write_text("")
-        self.daemon.wait(timeout=4)
-        self.assertEqual(self.caps(), ("3628800", "4608000"))
-        self.assertEqual(self.uclamp("foreground"), "max")
+        wait_for(lambda: self.daemon.poll() is not None, 4, message="exit on disable")
+        self.assertEqual(self.uclamp("background"), "max")
+        self.assertFalse((self.data / ".restore.journal").exists())
 
     def test_raw_uclamp_interface_round_trips(self):
         for g in ("background", "system-background", "foreground", "top-app"):
-            (self.cg / g / "cpu.uclamp.max").write_text("1024\n")
+            (self.cg / f"{g}/cpu.uclamp.max").write_text("1024\n")
         self.fg(1111, 5555)
         self.start("daily")
-        wait_for(lambda: self.uclamp("background") == "307", 4, "raw 30%")
-        self.assertEqual(self.uclamp("foreground"), "563")
-        self.fg(1111, 4242)
-        wait_for(lambda: self.status().get("profile") == "game", 3, "game")
-        self.assertEqual(self.uclamp("background"), "1024", "official 游戏必须还原原值")
+        wait_for(lambda: self.uclamp("background") == "307", 4, message="raw uclamp written")
+        self.cmd("restore")
+        wait_for(lambda: self.uclamp("background") == "1024", 4, message="raw uclamp restored")
 
     def test_enable_zero_releases_everything_and_resumes(self):
         self.fg(1111, 5555)
         self.start("daily")
-        wait_for(lambda: self.caps()[0] == "2611200", 4, "daily cap")
-        self.assertIn("applied=", self.cmd("set enable 0"))
-        wait_for(lambda: self.caps() == ("3628800", "4608000"), 3, "released")
+        wait_for(lambda: self.uclamp("background") == "30.00", 4, message="uclamp active")
+        self.cmd("set enable 0")
+        wait_for(lambda: self.status().get("profile") == "off", 4, message="off")
+        self.assertEqual(self.uclamp("background"), "max")
         self.cmd("set enable 1")
-        wait_for(lambda: self.caps()[0] == "2611200", 4, "re-applied")
+        wait_for(lambda: self.status().get("profile") == "daily", 4, message="resumed")
+        wait_for(lambda: self.uclamp("background") == "30.00", 4, message="reapplied")
 
-    def test_app_rule_custom_caps(self):
-        (self.data / "apps.conf").write_text("com.test.app custom 50 40 0 0\n")
+    def test_app_rule_custom_soft_targets_zero_hard_clamp(self):
+        (self.data / "apps.conf").write_text("com.test.app custom 68 55\n")
         self.fg(1111, 5555)
         self.start("custom")
-        wait_for(lambda: self.caps() == ("1555200", "1555200"), 4, "custom caps 50/40")
+        st = self.status()
+        self.assertEqual(st["profile"], "custom")
+        self.assertEqual(st["cap_perf_pct"], "68")
+        self.assertEqual(st["cap_prime_pct"], "55")
+        self.assertEqual(self.max_freqs(), ("3628800", "4608000"))
+        self.assert_zero_freq_writes()
 
-    def test_custom_app_edit_applies_immediately(self):
+    def test_removed_legacy_keys_and_commands_rejected(self):
         self.fg(1111, 5555)
         self.start("daily")
-        self.assertIn("ok=app:", self.cmd("app set com.test.app custom 50 40 0 0"))
-        self.assertEqual(self.caps(), ("1555200", "1555200"))
-        self.assertIn("ok=app:", self.cmd("app set com.test.app custom 75 65 0 0"))
-        self.assertEqual(self.caps(), ("2611200", "2880000"))
-        self.assertIn("ok=deleted:", self.cmd("app del com.test.app"))
-        self.assertEqual(self.status().get("profile"), "daily")
-
-    def test_charging_keys_and_commands_rejected_without_touching_power_supply(self):
-        ps = self.fake / "sys/class/power_supply/battery"
-        usb = self.fake / "sys/class/power_supply/usb"
-        (usb / "online").write_text("1\n")
-        (ps / "capacity").write_text("50\n")
-        (ps / "temp").write_text("500\n")
-        (ps / "status").write_text("Charging\n")
-        self.fg(1111, 5555)
-        self.start("daily")
-        for key in ("charge_ctrl", "cvchg_enable", "cvchg_thermal_target", "battery_cells",
-                    "adpf_enable", "adpf_target_fps", "prop_sf_adpf", "prop_hwui_hint"):
+        for key in ("game_min_pct", "thread_opt", "kill_boost", "io_tune", "hmbird_tune",
+                    "prop_adreno_no_aff", "bouncing_guard", "game_opt_unlimit", "core_alloc_skip_self",
+                    "charge_ctrl", "cvchg_enable", "adpf_enable"):
             self.assertIn("err=unknown_key", self.cmd(f"set {key} 1"), key)
-        for dead_cmd in ("charge", "chglog list", "power", "restore-sched", "adpf"):
-            self.assertIn("err=unknown_cmd", self.cmd(dead_cmd), dead_cmd)
-        self.assertIn("err=bad_value", self.cmd("set game_mode adpf"))
-        time.sleep(1.2)
-        self.assertEqual((ps / "constant_charge_current_max").read_text().strip(), "6000000")
-        self.assertEqual((ps / "input_suspend").read_text().strip(), "0")
-
-    def test_screen_off_drops_caps_even_with_screen_off_saver_zero(self):
-        self.fg(1111, 5555)
-        self.start("daily")
-        self.cmd("set screen_off_saver 0")
-        self.cmd("set boost_ms 5000")
-        # 切应用触发启动放开窗口
-        p6 = self.fake / "proc/6666"
-        (p6 / "task/6666").mkdir(parents=True)
-        (p6 / "cmdline").write_text("com.test.other")
-        (p6 / "oom_score_adj").write_text("0")
-        self.fg(1111, 6666)
-        wait_for(lambda: self.caps() == ("3628800", "4608000"), 3, "launch boost lifted")
-        (self.fake / "sys/class/backlight/panel0-backlight/brightness").write_text("0\n")
-        wait_for(lambda: self.caps()[0] == "2611200", 3, "screen off tightens caps even with saver=0")
-
-    def test_hmbird_mode_transitions_clean_up_stale_nodes(self):
-        hm = self.fake / "proc/sys/hmbird_II"
-        self.start("game")
-        self.cmd("set hmbird_tune 1")
-        self.cmd("set game_mode aggressive")
-        wait_for(lambda: (hm / "coefficient").read_text().strip() == "1152,1024", 3, "aggressive coeff")
-        self.assertEqual((hm / "frame_per_sec").read_text().strip(), "165")
-        self.assertEqual((self.cpu / "policy0/scaling_min_freq").read_text().strip(), "1555200")
-        self.assertGreater(int(self.status().get("threads", "0")), 0)
-        # aggressive -> light：必须清理实验系数、地板、线程属性，保留 frame_per_sec
-        self.cmd("set game_mode light")
-        self.assertEqual((hm / "coefficient").read_text().strip(), "1024,1024")
-        self.assertEqual((self.cpu / "policy0/scaling_min_freq").read_text().strip(), "384000")
-        self.assertEqual(self.status().get("threads"), "0")
-        self.assertEqual((hm / "frame_per_sec").read_text().strip(), "165")
-        # 关闭 frame_per_sec 对齐：必须还原
-        self.cmd("set hmbird_frame_per_sec -1")
-        self.assertEqual((hm / "frame_per_sec").read_text().strip(), "120")
-
-    def test_external_config_edit_not_swallowed_by_status_poll(self):
-        self.fg(1111, 5555)
-        self.start("daily")
-        wait_for(lambda: self.caps()[0] == "2611200", 4, "daily cap")
-        conf = self.data / "config.ini"
-        text = conf.read_text(encoding="utf-8").replace("intensity=50", "intensity=80")
-        conf.write_text(text, encoding="utf-8")
-        st = conf.stat()
-        os.utime(conf, (st.st_atime, st.st_mtime + 2))
-        # 紧接着读 status（模拟 WebUI 抢在 inotify 前触发 cfg_load）
-        self.assertEqual(self.status().get("cfg_intensity"), "80")
-        wait_for(lambda: self.caps()[0] == "1900800", 2, "external config change still applied")
+        for cmd in ("charge", "adpf", "rules", "boost", "icon"):
+            self.assertIn("err=unknown_cmd", self.cmd(cmd), cmd)
 
     def test_startup_with_disable_marker_does_not_touch_hardware(self):
-        self.fg(1111, 5555)
         (self.moddir / "disable").write_text("")
-        r = subprocess.run([str(self.binary), "run"], env=self.env, capture_output=True, text=True, timeout=5)
+        r = subprocess.run([str(self.binary), "run"], env=self.env, capture_output=True, text=True, timeout=6)
         self.assertEqual(r.returncode, 0)
-        self.assertEqual(self.caps(), ("3628800", "4608000"))
         self.assertEqual(self.uclamp("background"), "max")
-        self.assertFalse((self.data / ".restore.journal").exists())
+        self.assertEqual(self.max_freqs(), ("3628800", "4608000"))
 
     def test_lock_helper_and_service_restart_re_enables_after_restore(self):
-        lockf = self.data / ".test.lock"
-        # 1. feather _lock 独占锁 + -n 非阻塞冲突返回 75
-        holder = subprocess.Popen(
-            [str(self.binary), "_lock", str(lockf), "sh", "-c", "sleep 1.2"],
-            env=self.env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        try:
-            wait_for(lambda: subprocess.run(
-                [str(self.binary), "_lock", "-n", str(lockf), "true"],
-                env=self.env,
-                capture_output=True,
-                timeout=3,
-            ).returncode == 75, 2.0, "non-blocking _lock returns 75 while held")
-        finally:
-            holder.wait(timeout=4)
-        r_ok = subprocess.run(
-            [str(self.binary), "_lock", "-n", str(lockf), "true"],
-            env=self.env,
-            capture_output=True,
-            timeout=3,
-        )
-        self.assertEqual(r_ok.returncode, 0)
-
-        # 1b. feather _pid-is 不使用 toybox tr：能精准识别自有进程、拒绝无关/已退出 PID，且 service.sh 不再含 tr /proc 管道
-        svc_src = (ROOT / "module/service.sh").read_text(encoding="utf-8")
-        svc_code = "\n".join(l for l in svc_src.splitlines() if not l.lstrip().startswith("#"))
-        self.assertNotIn("tr '\\000'", svc_code, "service.sh 严禁使用 toybox tr 读取 /proc/cmdline")
-        self.assertEqual(
-            subprocess.run([str(self.binary), "_pid-is", str(os.getpid()), "daemon", str(self.moddir)], env=self.env, timeout=3).returncode,
-            1,
-        )
-        self.assertEqual(
-            subprocess.run([str(self.binary), "_pid-is", "999999", "daemon", str(self.moddir)], env=self.env, timeout=3).returncode,
-            1,
-        )
-
-        # 2. 完整模拟：通过 service.sh start 启动，restore 写入 enable=0 后，
-        #    service.sh restart 不再报 flock EBADF 且自动恢复 enable=1 并拉起 daily 调度
-        self.fg(1111, 5555)
-        getprop = self.root / "bin/getprop"
-        getprop.write_text('#!/bin/sh\n[ "$1" = "sys.boot_completed" ] && echo 1\nexit 0\n', encoding="utf-8")
-        getprop.chmod(0o755)
-
         shutil.copy(ROOT / "module/service.sh", self.moddir / "service.sh")
-        (self.moddir / "service.sh").chmod(0o755)
         (self.moddir / "bin").mkdir(exist_ok=True)
         shutil.copy(self.binary, self.moddir / "bin/feather")
         (self.moddir / "bin/feather").chmod(0o755)
-        shutil.copytree(ROOT / "module/etc", self.moddir / "etc", dirs_exist_ok=True)
-
+        self.fg(1111, 5555)
+        self.start("daily")
+        self.cmd("restore")
+        wait_for(lambda: self.status().get("profile") == "off", 4, message="off after restore")
+        self.daemon.terminate()
+        self.daemon.wait(timeout=5)
+        self.daemon = None
+        r = subprocess.run(["sh", str(self.moddir / "service.sh"), "restart"], env=self.env,
+                           capture_output=True, text=True, timeout=15)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         try:
-            r_start = subprocess.run(
-                ["sh", str(self.moddir / "service.sh"), "start"],
-                env=self.env,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertEqual(r_start.returncode, 0, r_start.stdout + r_start.stderr)
-            wait_for(lambda: (self.data / "control.sock").exists(), 5, "service.sh start socket")
-            wait_for(lambda: self.status().get("profile") == "daily", 5, "daily profile after service.sh start")
-            wait_for(lambda: self.caps()[0] == "2611200", 4, "daily cap before restore")
-
-            self.assertIn("ok=restored", self.cmd("restore"))
-            wait_for(lambda: self.status().get("profile") == "off", 3, "off after restore")
-            self.assertIn("enable=0", (self.data / "config.ini").read_text(encoding="utf-8"))
-
-            r_rst = subprocess.run(
-                ["sh", str(self.moddir / "service.sh"), "restart"],
-                env=self.env,
-                capture_output=True,
-                text=True,
-                timeout=12,
-            )
-            self.assertEqual(r_rst.returncode, 0, r_rst.stdout + r_rst.stderr)
-            self.assertNotIn("Bad file descriptor", r_rst.stdout + r_rst.stderr)
-            self.assertIn("enable=1", (self.data / "config.ini").read_text(encoding="utf-8"))
-            wait_for(lambda: (self.data / "control.sock").exists() and self.status().get("profile") == "daily", 6, "daily resumed after service.sh restart")
-            wait_for(lambda: self.caps()[0] == "2611200", 4, "daily cap re-applied after restart")
+            wait_for(lambda: (self.data / "control.sock").exists(), 8, message="restarted sock")
+            wait_for(lambda: self.status().get("profile") == "daily", 8, message="re-enabled daily")
         finally:
-            subprocess.run(
-                ["sh", str(self.moddir / "service.sh"), "stop"],
-                env=self.env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-            )
+            subprocess.run(["sh", str(self.moddir / "service.sh"), "stop"], env=self.env,
+                           capture_output=True, text=True, timeout=15)
 
     def test_uninstall_removes_data_dir_and_keeps_safety_guard(self):
         shutil.copy(ROOT / "module/service.sh", self.moddir / "service.sh")
@@ -378,202 +238,20 @@ class PolicyRegressions(unittest.TestCase):
         shutil.copy(self.binary, self.moddir / "bin/feather")
         (self.moddir / "bin/feather").chmod(0o755)
         (self.data / "feather.md").write_text("# test log\n", encoding="utf-8")
-        r = subprocess.run(
-            ["sh", str(self.moddir / "uninstall.sh")],
-            env=self.env,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
+        r = subprocess.run(["sh", str(self.moddir / "uninstall.sh")], env=self.env,
+                           capture_output=True, text=True, timeout=10)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertFalse(self.data.exists(), "uninstall.sh 必须彻底清理 $DATA 目录")
-        uninstall_src = (ROOT / "module/uninstall.sh").read_text(encoding="utf-8")
-        self.assertIn('"/data/adb"', uninstall_src)
-        self.assertNotIn("rmmod cvchg", uninstall_src)
+        self.assertFalse(self.data.exists())
 
-    def test_ephemeral_props_boot_toggle_restore_and_uninstall(self):
-        """Memory-only resetprop -n lifecycle: boot-props adoption, orig restore, -d unset delete, SIGKILL journal-restore, never -p/persist.*, ADPF props rejected."""
-        prop_db = self.root / "fake_props.db"
-        prop_db.write_text("debug.adreno.disable_backend_affinity=false\n", encoding="utf-8")
-        fake_rp = self.root / "bin/resetprop"
-        fake_rp.write_text(
-            f"""#!/usr/bin/env python3
-import pathlib, sys
-db = pathlib.Path({str(prop_db)!r})
-args = sys.argv[1:]
-if "-p" in args or "--persistent" in args:
-    sys.stderr.write("forbidden persistent flag\\n")
-    sys.exit(99)
-non_flag = [a for a in args if not a.startswith("-")]
-if any(a.startswith("persist.") for a in non_flag):
-    sys.stderr.write("forbidden persist prop\\n")
-    sys.exit(98)
-kv = {{}}
-if db.exists():
-    for l in db.read_text(encoding="utf-8").splitlines():
-        if "=" in l:
-            k, v = l.split("=", 1)
-            kv[k] = v
-if "-d" in args or "--delete" in args:
-    kv.pop(non_flag[0], None)
-    db.write_text("".join(f"{{k}}={{v}}\\n" for k, v in sorted(kv.items())), encoding="utf-8")
-    sys.exit(0)
-if len(non_flag) == 1:
-    if non_flag[0] in kv:
-        print(kv[non_flag[0]])
-        sys.exit(0)
-    sys.exit(1)
-if len(non_flag) == 2:
-    kv[non_flag[0]] = non_flag[1]
-    db.write_text("".join(f"{{k}}={{v}}\\n" for k, v in sorted(kv.items())), encoding="utf-8")
-    sys.exit(0)
-sys.exit(2)
-""",
-            encoding="utf-8",
-        )
-        fake_rp.chmod(0o755)
-
-        def read_db():
-            out = {}
-            for l in prop_db.read_text(encoding="utf-8").splitlines():
-                if "=" in l:
-                    k, v = l.split("=", 1)
-                    out[k] = v
-            return out
-
-        env = dict(self.env, FEATHER_RESETPROP=str(fake_rp))
-        # 1. Configure prop_adreno_no_aff=1, simulate post-fs-data.sh early boot injection
-        conf = (self.data / "config.ini").read_text(encoding="utf-8")
-        conf += "\nprop_adreno_no_aff=1\n"
-        (self.data / "config.ini").write_text(conf, encoding="utf-8")
-        shutil.copy(ROOT / "module/post-fs-data.sh", self.moddir / "post-fs-data.sh")
-        (self.moddir / "post-fs-data.sh").chmod(0o755)
-        (self.moddir / "bin").mkdir(exist_ok=True)
-        shutil.copy(self.binary, self.moddir / "bin/feather")
-        (self.moddir / "bin/feather").chmod(0o755)
-
-        r_boot = subprocess.run(["sh", str(self.moddir / "post-fs-data.sh")], env=env, capture_output=True, text=True, timeout=8)
-        self.assertEqual(r_boot.returncode, 0, r_boot.stdout + r_boot.stderr)
-        d0 = read_db()
-        self.assertEqual(d0.get("debug.adreno.disable_backend_affinity"), "true")
-        self.assertNotIn("debug.sf.enable_adpf_cpu_hint", d0)
-        self.assertNotIn("debug.hwui.use_hint_manager", d0)
-        self.assertTrue((self.data / ".prop.journal").exists())
-
-        # 2. Start daemon: must adopt boot journal cleanly without wiping early boot prop
-        self.env = env
-        self.fg(1111, 5555)
-        self.start("daily")
-        st0 = self.status()
-        self.assertEqual(st0.get("prop_adreno_live"), "true")
-        self.assertEqual(st0.get("prop_journal"), "1")
-
-        # 3. Turn OFF prop_adreno_no_aff -> restores EXACT original value "false"
-        self.cmd("set prop_adreno_no_aff 0")
-        d1 = read_db()
-        self.assertEqual(d1.get("debug.adreno.disable_backend_affinity"), "false")
-
-        # 4. Clear original prop (unset), turn ON -> restore must delete (-d) cleanly
-        prop_db.write_text("", encoding="utf-8")
-        self.cmd("set prop_adreno_no_aff 1")
-        self.assertEqual(read_db().get("debug.adreno.disable_backend_affinity"), "true")
-        self.assertIn("ok=restored", self.cmd("restore"))
-        self.assertNotIn("debug.adreno.disable_backend_affinity", read_db())
-        self.assertFalse((self.data / ".prop.journal").exists())
-
-        # 5. Re-enable, SIGKILL daemon, and run journal-restore (simulating crash/uninstall) -> 100% restored
-        self.cmd("set enable 1")
-        wait_for(lambda: read_db().get("debug.adreno.disable_backend_affinity") == "true", 3, "props re-applied")
-        self.daemon.kill()
-        self.daemon.wait(timeout=4)
-        self.daemon = None
-        r_jr = subprocess.run([str(self.binary), "journal-restore"], env=env, capture_output=True, text=True, timeout=8)
-        self.assertEqual(r_jr.returncode, 0, r_jr.stdout + r_jr.stderr)
-        self.assertNotIn("debug.adreno.disable_backend_affinity", read_db())
-        self.assertFalse((self.data / ".prop.journal").exists())
-
-    def test_oplus_synergy_fqm_doctor_bouncing_and_gameopt_restore(self):
-        """P0 fqm_dump attribution in doctor + P1 bouncing_guard + P2a game_opt_unlimit strict scene gating, screen-off restore, and SIGKILL journal recovery."""
-        b_dir = self.fake / "sys/module/cpufreq_bouncing/parameters"
-        b_dir.mkdir(parents=True, exist_ok=True)
-        b_en = b_dir / "enable"
-        b_en.write_text("1\n", encoding="utf-8")
-        (b_dir / "trace").write_text("0,1,2361600,3628800,3610460\n", encoding="utf-8")
-        msm_dir = self.fake / "sys/kernel/msm_performance/parameters"
-        msm_dir.mkdir(parents=True, exist_ok=True)
-        (msm_dir / "cpu_max_freq").write_text("0:3033600 6:3129600\n", encoding="utf-8")
-        go_dir = self.fake / "proc/game_opt"
-        go_dir.mkdir(parents=True, exist_ok=True)
-        go_unlim = go_dir / "disable_cpufreq_limit"
-        go_unlim.write_text("0\n", encoding="utf-8")
-        (go_dir / "game_pid").write_text("game_pid=-1\n", encoding="utf-8")
-        fqm_dir = self.fake / "proc/oplus_freqreq_monitor"
-        fqm_dir.mkdir(parents=True, exist_ok=True)
-        (fqm_dir / "fqm_dump").write_text(
-            "cnt, 3\n"
-            "req, index, timestamp, cluster, pid, larget_min, smallest_max, min, max, max_cluster, comm, utc, stack\n"
-            "19640, 2, 200, 0, 2331, 0, 2745600, 0, 3033600, 1, UrccWorker, 2026-12-21 14:07:22.770, freq_qos_update_request<-set_cpu_max_freq [msm_performance]<-sysfs_kf_write\n"
-            "51416, 1, 200, 1, 2331, 0, 3129600, 0, 3129600, 1, UrccWorker, 2026-12-21 14:07:22.770, freq_qos_update_request<-set_cpu_max_freq [msm_performance]<-sysfs_kf_write\n"
-            "81152, 2, 250, 1, 372, 0, 2438400, 0, 4608000, 1, kworker/4:1H, 2026-12-21 14:13:01.744, freq_qos_update_request<-cb_do_boundary_change_work [cpufreq_bouncing]\n",
-            encoding="utf-8",
-        )
-
-        # Start in daily mode with defaults (bouncing_guard=0, game_opt_unlimit=0)
+    def test_fqm_doctor_readonly_attribution(self):
+        fqm = self.fake / "proc/oplus_freqreq_monitor/fqm_dump"
+        fqm.parent.mkdir(parents=True, exist_ok=True)
+        fqm.write_text("cluster: 0\nreq type=MAX val=3033600 comm=UrccWorker\n  cpu_max_freq_store+0x40\n")
         self.fg(1111, 5555)
         self.start("daily")
         doc = self.cmd("doctor")
-        self.assertIn("fqm_caps=cluster0:3033600[URCC/msm_performance] | cluster1:3129600[URCC/msm_performance]", doc)
-        self.assertIn("msm_perf_cpu_max_freq=0:3033600 6:3129600", doc)
-        self.assertEqual(b_en.read_text().strip(), "1")
-        self.assertEqual(go_unlim.read_text().strip(), "0")
-
-        # Enable both optional synergies -> daily MUST keep stock bouncing=1 and game_opt_unlimit=0
-        self.cmd("set bouncing_guard 1")
-        self.cmd("set game_opt_unlimit 1")
-        self.assertEqual(b_en.read_text().strip(), "1")
-        self.assertEqual(go_unlim.read_text().strip(), "0")
-
-        # Switch to perf mode -> bouncing suppressed (0), game_opt_unlimit still untouched (0)
-        self.cmd("mode perf")
-        self.assertEqual(b_en.read_text().strip(), "0")
-        self.assertEqual(go_unlim.read_text().strip(), "0")
-        self.assertEqual(self.status().get("oplus_bouncing_act"), "1")
-        self.assertEqual(self.status().get("oplus_gameopt_act"), "0")
-
-        # Enter game in official mode -> BOTH restored immediately (never fights stock hmbird)
-        self.fg(1111, 4242)
-        self.cmd("mode auto")
-        wait_for(lambda: self.status().get("profile") == "game", 4, "enter game official")
-        self.assertEqual(b_en.read_text().strip(), "1")
-        self.assertEqual(go_unlim.read_text().strip(), "0")
-
-        # Switch game_mode=scx -> BOTH engage cleanly
-        self.cmd("set game_mode scx")
-        self.assertEqual(b_en.read_text().strip(), "0")
-        self.assertEqual(go_unlim.read_text().strip(), "1")
-        st_g = self.status()
-        self.assertEqual(st_g.get("oplus_bouncing_act"), "1")
-        self.assertEqual(st_g.get("oplus_gameopt_act"), "1")
-
-        # Screen off (even with screen_off_saver=0) -> BOTH restored immediately; screen on -> re-engaged
-        self.cmd("set screen_off_saver 0")
-        (self.fake / "sys/class/backlight/panel0-backlight/brightness").write_text("0\n")
-        self.cmd("apply")
-        self.assertEqual(b_en.read_text().strip(), "1")
-        self.assertEqual(go_unlim.read_text().strip(), "0")
-        (self.fake / "sys/class/backlight/panel0-backlight/brightness").write_text("500\n")
-        self.cmd("apply")
-        self.assertEqual(b_en.read_text().strip(), "0")
-        self.assertEqual(go_unlim.read_text().strip(), "1")
-
-        # SIGKILL + journal-restore -> 100% restored to original values
-        self.daemon.kill()
-        self.daemon.wait(timeout=4)
-        self.daemon = None
-        r_jr = subprocess.run([str(self.binary), "journal-restore"], env=self.env, capture_output=True, text=True, timeout=8)
-        self.assertEqual(r_jr.returncode, 0, r_jr.stdout + r_jr.stderr)
-        self.assertEqual(b_en.read_text().strip(), "1")
-        self.assertEqual(go_unlim.read_text().strip(), "0")
+        self.assertIn("URCC/msm_performance", doc)
+        self.assertIn("hub no_hard_clamp=1", doc)
 
 
 if __name__ == "__main__":

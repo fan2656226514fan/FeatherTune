@@ -19,14 +19,12 @@ mod cmd;
 mod corealloc;
 mod events;
 mod fg;
-mod freq;
 mod hmbird;
-mod icon;
+mod hub;
 mod input;
 mod journal;
 mod net;
 mod policy;
-mod props;
 mod scx;
 mod state;
 mod topo;
@@ -77,7 +75,6 @@ fn init_common() {
     policy::detect_bright();
     hmbird::detect();
     cfg::games_load();
-    cfg::rules_load();
     corealloc::load_rules();
     cfg::apps_load();
     cfg::labels_load();
@@ -100,11 +97,10 @@ fn refresh_battery() {
 fn reload_cfg() -> bool {
     let c = cfg::cfg_load();
     let g = cfg::games_load();
-    let r = cfg::rules_load();
     let ca = corealloc::load_rules();
     let a = cfg::apps_load();
     cfg::labels_load();
-    c || g || r || ca || a
+    c || g || ca || a
 }
 
 // ----------------------------------------------------------------- daemon ----
@@ -165,11 +161,8 @@ fn run_daemon() -> i32 {
         if st().hm.present { "已检测" } else { "未检测" },
         topo::gov_of(st().idx_prime)
     ));
-    // 接管同次开机 post-fs-data.sh 可能写入的属性日志，再回放其它遗留日志
-    props::adopt_boot_journal();
     journal::replay_leftover();
     if stop_marked() || STOP.load(Ordering::SeqCst) {
-        props::restore_all();
         logmsg("daemon: 启动时已存在停止标记，不触碰硬件节点直接退出");
         cmd::write_stopped_state("stopped");
         drop(lock_file);
@@ -212,7 +205,6 @@ fn run_daemon() -> i32 {
     refresh_battery();
     let start_now = Instant::now();
     let mut hyst_due = policy::evaluate(start_now, true);
-    props::sync(false);
     scx::sync(start_now, true);
     corealloc::tick(start_now);
     cmd::state_write(true);
@@ -288,7 +280,6 @@ fn run_daemon() -> i32 {
                             break;
                         }
                         if fl.cfg && reload_cfg() {
-                            props::sync(false);
                             hyst_due = policy::evaluate(now, false);
                         }
                         if fl.fg || fl.screen {
@@ -343,9 +334,7 @@ fn run_daemon() -> i32 {
                 logmsg("daemon: 检测到停止标记，还原并退出");
                 break;
             }
-            if reload_cfg() {
-                props::sync(false);
-            }
+            reload_cfg();
             if tick % 10 == 1 {
                 refresh_battery();
             }
@@ -376,12 +365,10 @@ fn run_daemon() -> i32 {
 }
 
 fn housekeeping(tick: u64, now: Instant) {
+    hub::sample_fg_load(now, fg::top_pid());
     scx::sync(now, false);
     if corealloc::next_wake(now).map(|t| now >= t).unwrap_or(true) {
         corealloc::tick(now);
-    }
-    if tick % 10 == 0 && st().req_max.iter().any(|&v| v > 0) {
-        freq::drift_check();
     }
     if tick % 60 == 0 {
         mkdir_p(&st().p.data.clone());
@@ -566,7 +553,7 @@ fn do_stop() {
 fn do_reset() -> i32 {
     let moddir = st().p.moddir.clone();
     let mut ok_all = true;
-    for f in ["config.ini", "games.conf", "rules.conf", "corealloc.conf", "apps.conf"] {
+    for f in ["config.ini", "games.conf", "corealloc.conf", "apps.conf"] {
         if let Ok(b) = fs::read(format!("{}/etc/{}", moddir, f)) {
             if !write_atomic(&format!("{}/{}", st().p.data, f), &b, true) {
                 ok_all = false;
@@ -703,14 +690,13 @@ fn do_pid_is(args: &[String]) -> i32 {
 fn cli_main() -> i32 {
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() < 2 {
-        println!("usage: feather <run|start|stop|restart|status|doctor|scx|corealloc|mode|set|apply|restore|journal-restore|reset|pkg|apps|app|log|boost|masks|journal|version>");
+        println!("usage: feather <run|start|stop|restart|status|doctor|hub|scx|corealloc|mode|set|apply|restore|journal-restore|reset|pkg|apps|app|log|masks|journal|version>");
         return 2;
     }
     match argv[1].as_str() {
         "_lock" => return do_lock(&argv[2..]),
         "_detach" => return do_detach(&argv[2..]),
         "_pid-is" => return do_pid_is(&argv[2..]),
-        "boot-props" => return props::boot_props_cli(),
         "run" => return run_daemon(),
         "start" => {
             cfg::cfg_load();

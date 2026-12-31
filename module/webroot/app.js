@@ -18,34 +18,30 @@ const DEMO  = new URLSearchParams(location.search).get('mock') === '1';
 
 const MOCK_STATE = {
   mode: 'auto', profile: 'daily', screen: '1', fg: 'com.tencent.mm', game: '0',
-  battery: '76', temp: '36', batt_status: 'Discharging', cap_perf: '2611200', cap_prime: '2854400',
-  max_perf: '3628800', max_prime: '4608000', gov_perf: 'walt',
-  gov_prime: 'walt', hmbird: '1', hmbird_live: '0', hmbird_tuned: '0',
-  threads: '0', boost_killed: '0', intensity: '50', interactive: '0',
+  battery: '76', temp: '36', batt_status: 'Discharging', cap_perf: '2496000', cap_prime: '2668800',
+  max_perf: '3628800', max_prime: '4608000', gov_perf: 'schedutil',
+  gov_prime: 'schedutil', hmbird: '1', hmbird_live: '0',
+  intensity: '50', interactive: '0', no_hard_clamp: '1',
   runner: 'running', market: 'OnePlus 15', model: 'PLK110', android: '17', sdk: '37',
   cfg_enable: '1', cfg_mode: 'auto', cfg_intensity: '50', cfg_auto_game: '1',
-  cfg_thread_opt: '1', cfg_screen_off: '1', cfg_kill_boost: '0', cfg_touch_aware: '1',
-  cfg_io: '0', cfg_launch_boost: '1', cfg_scx_enable: '1',
-  cfg_scx_compaction: '1', cfg_scx_prime_bias: '50', cfg_scx_preempt: '1', cfg_scx_thermal_guard: '1',
+  cfg_screen_off: '1', cfg_touch_aware: '1', cfg_launch_boost: '1', cfg_game_mode: 'official',
+  cfg_hub_dynamic: '1', cfg_hub_starve_guard: '1',
+  hub_tier: 'T1_LIGHT', hub_reason: 'fg_light_activity', hub_fg_load: '18', hub_crit_load: '12',
+  hub_heavy: '0', hub_starve_rate: '0', hub_guard: '0', hub_guard_hits: '0',
+  cfg_scx_enable: '1', cfg_scx_compaction: '1', cfg_scx_prime_bias: '50', cfg_scx_preempt: '1', cfg_scx_thermal_guard: '1',
   scx_active: '1', scx_engine: 'scx_feather', scx_reason: 'active',
   scx_kernel: '1', scx_btf: '1', scx_loader: '1', scx_headroom: '96',
   scx_local: '18420', scx_global: '3120', scx_crit: '4210', scx_prime: '640', scx_bg: '1890', scx_preempt: '128', scx_starve: '2', scx_cpuperf: '940',
-  cfg_core_alloc: '0', cfg_core_alloc_cpuset: '1', cfg_core_alloc_game_yield: '1',
-  cfg_core_alloc_skip_self: '0', cfg_bouncing_guard: '0', cfg_game_opt_unlimit: '0',
-  oplus_bouncing_node: '1', oplus_bouncing_act: '0', oplus_gameopt_node: '0', oplus_gameopt_act: '0',
-  oplus_skipaff_node: '0', oplus_skipaff_act: '0',
-  core_alloc_mode: 'off', core_alloc_backend: 'none', core_alloc_pkg: '',
-  core_alloc_leased: '0', core_alloc_rules: '2', core_alloc_parked: '0x0',
+  cfg_core_alloc: '0', cfg_core_alloc_game_yield: '1',
+  core_alloc_mode: 'off', core_alloc_top: '0-7', core_alloc_fg: '0-5', core_alloc_bg: '0-3', core_alloc_sbg: '0-3',
+  core_alloc_pkg: '', core_alloc_pkg_cpus: '', core_alloc_apps: '1', core_alloc_parked: '0x0',
   games: '328'
 };
-const MOCK_CA_RULES = `com.ss.android.ugc.aweme=perf
-com.tencent.mm{RenderThread|UIThread}=all
-com.netease.yyslscn{top2:Thread-}=prime1|prime2`;
-const MOCK_RULES = `*  RenderThread|UnityGfx|RHIThread|rhi.thread|VulkanThread  prime2+preempt
-*  GameThread|UnityMain|main  prime1+preempt
-*  AudioTrack|AudioOut_\\d|AAudio|oboe  low
-*  Loading|AsyncLoading|TaskGraphThread|FileIO  perf
-*  Network|Socket|NetThread  low`;
+const MOCK_CA_RULES = `@top-app=0-7
+@foreground=0-5
+@background=0-3
+@system-background=0-3
+com.ss.android.ugc.aweme=0-5`;
 
 let TRANSPORT = '';        // 'exec' | 'demo'
 let initialStatusTxt = '';
@@ -71,8 +67,8 @@ function isValidStatus(txt) {
     && /^(?:runner|profile|mode)=/m.test(txt);
 }
 function isReadOnlyCmd(cmd) {
-  return cmd === 'status' || cmd === 'doctor' || cmd === 'scx' || cmd === 'rules'
-    || cmd === 'corealloc' || cmd === 'corealloc status' || cmd === 'corealloc rules' || cmd === 'corealloc presets' || cmd.startsWith('corealloc app ')
+  return cmd === 'status' || cmd === 'doctor' || cmd === 'hub' || cmd === 'scx'
+    || cmd === 'corealloc' || cmd === 'corealloc status' || cmd === 'corealloc rules' || cmd.startsWith('corealloc app ')
     || cmd === 'labels' || cmd === 'apps' || cmd === 'version' || cmd.startsWith('apprule ')
     || cmd.startsWith('log');
 }
@@ -442,18 +438,14 @@ function render() {
     hmEl.classList.toggle('on', hm);
   }
 
-  // 守护状态三胶囊
+  // 守护状态与中枢三胶囊
   const rEl = $('#stRunner');
   if (rEl) { setText(rEl, running ? '运行中' : '已停止'); rEl.classList.toggle('ok', running); }
-  const bk = parseInt(state.boost_killed || '0', 10);
-  const bp = parseInt(state.boost_probed || '0', 10);
-  const bm = parseInt(state.boost_mode || '0', 10);
-  const bsrc = bm === 1 ? 'WALT' : bm === 2 ? 'oplus_touch' : bm === 3 ? 'legacy' : '';
-  const bEl = $('#stBoost');
-  if (bEl) {
-    setText(bEl, state.cfg_kill_boost !== '1' ? '保留厂商' : (bk > 0 ? bk + ' 项' : (bp > 0 ? '不可写' : '无节点')));
-    bEl.title = bk > 0 ? `来源 ${bsrc}，候选 ${bp} 个` : '';
-    bEl.classList.toggle('on', bk > 0);
+  const hEl = $('#stHubTier');
+  const tierName = state.hub_tier || 'T2_BALANCED';
+  if (hEl) {
+    setText(hEl, tierName);
+    hEl.classList.toggle('on', tierName === 'T2_BALANCED' || tierName === 'T3_BURST');
   }
   const tc = $('#stTransport');
   if (tc) {
@@ -463,20 +455,18 @@ function render() {
 
   // 全部开关同步
   const map = {
+    hub_dynamic: state.cfg_hub_dynamic,
+    hub_starve_guard: state.cfg_hub_starve_guard,
     scx_enable: state.cfg_scx_enable,
     scx_compaction: state.cfg_scx_compaction,
     scx_preempt: state.cfg_scx_preempt,
     scx_thermal_guard: state.cfg_scx_thermal_guard,
-    auto_game: state.cfg_auto_game, thread_opt: state.cfg_thread_opt,
-    screen_off_saver: state.cfg_screen_off, kill_boost: state.cfg_kill_boost,
-    launch_boost: state.cfg_launch_boost, io_tune: state.cfg_io,
+    auto_game: state.cfg_auto_game,
+    screen_off_saver: state.cfg_screen_off,
+    launch_boost: state.cfg_launch_boost,
     touch_aware: state.cfg_touch_aware,
-    prop_adreno_no_aff: state.cfg_prop_adreno_no_aff,
-    core_alloc: state.cfg_core_alloc, core_alloc_cpuset: state.cfg_core_alloc_cpuset,
-    core_alloc_game_yield: state.cfg_core_alloc_game_yield,
-    core_alloc_skip_self: state.cfg_core_alloc_skip_self,
-    bouncing_guard: state.cfg_bouncing_guard,
-    game_opt_unlimit: state.cfg_game_opt_unlimit
+    core_alloc: state.cfg_core_alloc,
+    core_alloc_game_yield: state.cfg_core_alloc_game_yield
   };
   $$('.cos-switch input').forEach((el) => {
     const k = el.dataset.key;
@@ -486,60 +476,32 @@ function render() {
     }
   });
 
-  // 纯内存一次性 GPU 渲染属性读回状态
-  const adrenoLive = state.prop_adreno_live || '';
-  setText($('#propAdrenoSub'), state.cfg_prop_adreno_no_aff === '1'
-    ? (adrenoLive === 'true'
-      ? 'debug.adreno.disable_backend_affinity=true · 已写入内存，新开应用/游戏生效'
-      : 'debug.adreno.disable_backend_affinity · 等待写入')
-    : `debug.adreno.disable_backend_affinity · ${adrenoLive ? '当前=' + adrenoLive + '（原厂）' : '未设置（默认关闭，可能略增功耗）'}`);
+  // 调度中枢实时遥测文案
+  const fgL = state.hub_fg_load || '0', crL = state.hub_crit_load || '0', sr = state.hub_starve_rate || '0';
+  setText($('#hubSub'), state.cfg_hub_dynamic === '0'
+    ? '静态按场景分档（动态负载感知已关闭）'
+    : `当前 ${tierName}（${state.hub_reason || 'active'}）· 前台 ${fgL}% · 关键线程 ${crL}% · 零硬限频`);
+  setText($('#hubGuardSub'), state.cfg_hub_starve_guard === '0'
+    ? '流畅度饥饿守卫已关闭'
+    : `饥饿速率 ${sr}/s · 累计保护 ${state.hub_guard_hits || '0'} 次${state.hub_guard === '1' ? ' · 保护生效中' : ''}`);
 
-  // 核心分配双引擎实时状态
+  // Scene 风格 CPU 核心分配实时状态与 8 核可视化分组矩阵
   const caSub = $('#caSub');
   if (caSub) {
     const caEn = state.cfg_core_alloc === '1';
-    const caMode = state.core_alloc_mode || (caEn ? 'idle' : 'off');
+    const caMode = state.core_alloc_mode || (caEn ? 'groups' : 'off');
     const caPkg = state.core_alloc_pkg || '';
-    const caLeased = parseInt(state.core_alloc_leased || '0', 10);
-    const caRules = parseInt(state.core_alloc_rules || '0', 10);
-    const caBack = state.core_alloc_backend || 'none';
-    const CA_MODE_CN = { static: '静态分配', dynamic: '动态 Top-N', auto: 'Auto 负载分配', yield_hmbird: '风驰让渡' };
+    const caPkgCpus = state.core_alloc_pkg_cpus || '';
+    const caApps = parseInt(state.core_alloc_apps || '0', 10);
     setText(caSub, !caEn
-      ? '默认关闭；支持静态包/线程规则、动态 top1/top2 匿名重线程与单应用 Auto 负载分配（RT 豁免，退出自动还原）'
+      ? '默认关闭；按分组与单应用整进程分配物理核（零线程规则，原生兼容 sched_ext，退出自动还原）'
       : caMode === 'yield_hmbird'
-        ? `当前游戏 official 档已自动让渡一加风驰（零冲突 · 规则 ${caRules} 条）`
-        : caLeased > 0
-          ? `${CA_MODE_CN[caMode] || caMode} · ${caPkg || '前台'} · 租约 ${caLeased} 线程 · ${caBack}（规则 ${caRules} 条）`
-          : `已启用待命（已加载 ${caRules} 条规则；请在「应用」页为目标应用分配核心）`);
+        ? `当前游戏 official 档已自动让渡一加风驰（零冲突 · 单应用规则 ${caApps} 条）`
+        : caMode === 'app' && caPkg
+          ? `单应用隔离 · ${caPkg} → ${caPkgCpus}（全局 4 组已生效）`
+          : `全局 4 组生效中 · top:${state.core_alloc_top || '-'} fg:${state.core_alloc_fg || '-'} bg:${state.core_alloc_bg || '-'}（单应用 ${caApps} 条）`);
   }
-
-  // OPLUS 原厂内核按场景协同实时状态（无节点时自动标注，绝不误报）
-  const bNode = state.oplus_bouncing_node;
-  setText($('#bouncingSub'), bNode === '-1'
-    ? '当前设备无 cpufreq_bouncing 节点（仅一加/OPLUS 内核支持，自动跳过）'
-    : state.cfg_bouncing_guard === '1'
-      ? (state.oplus_bouncing_act === '1'
-        ? 'cpufreq_bouncing 已在本场景暂关（原值已入还原日志，退出/息屏自动恢复）'
-        : `已启用待命（当前节点=${bNode === '1' ? '开启' : '关闭'}；日常保留原厂抑峰，进满速或 SCX/激进游戏档才暂关）`)
-      : `默认关闭（当前原厂节点=${bNode === '1' ? '开启' : (bNode === '0' ? '关闭' : '未探测')}）；仅满速/SCX/激进游戏档暂关 50ms 弹跳限频`);
-
-  const gNode = state.oplus_gameopt_node;
-  setText($('#gameOptUnlimitSub'), gNode === '-1'
-    ? '当前设备无 /proc/game_opt/disable_cpufreq_limit 节点（自动跳过）'
-    : state.cfg_game_opt_unlimit === '1'
-      ? (state.oplus_gameopt_act === '1'
-        ? 'game_opt 自身限频已在本游戏档暂清（不碰温控，切出立即恢复）'
-        : '已启用待命；仅在 SCX/激进游戏档暂清 game_opt 自身限频，官方风驰档不触碰')
-      : '默认关闭；仅 SCX/激进游戏档暂清 /proc/game_opt 自身限频防双头互搏，不碰温控与官方风驰档');
-
-  const sNode = state.oplus_skipaff_node;
-  setText($('#caSkipAffSub'), sNode === '-1'
-    ? '当前设备无 /proc/game_opt/skip_gameself_setaffinity 节点（自动跳过）'
-    : state.cfg_core_alloc_skip_self === '1'
-      ? (state.oplus_skipaff_act === '1'
-        ? '已激活内核拦截：阻止当前游戏进程覆写亲和性，外部核心分配照常放行'
-        : '已启用待命；仅在核心分配接管游戏线程期间激活，退出立即还原')
-      : '默认关闭；仅核心分配接管游戏期间启用 skip_gameself_setaffinity，阻止游戏覆写亲和性，退出即还原');
+  renderSceneCoreGroups();
 
   // sched_ext 主调度闭环状态
   const scxEl = $('#stScx');
@@ -624,50 +586,134 @@ function render() {
 }
 
 const MODE_DESC = {
-  auto:    '根据前台应用、亮灭屏和电量自动切换场景，兼顾跟手与续航。',
-  daily:   '锁定日常：触摸与切应用全速放开，离手空闲期适度收紧高频段。',
-  battery: '锁定省电：限制性能簇与超大核上限并收紧后台 uclamp，延长续航。',
-  game:    '锁定游戏：按游戏档位策略运行（默认交还一加风驰引擎）。',
-  perf:    '锁定满速：完全释放频率上限，仅保留轻量后台 uclamp 约束。'
+  auto:    '零硬限频架构：中枢根据前台负载、触控与 BPF 反馈动态切换 SM8850 四档软甜点。',
+  daily:   '锁定日常：动态在 T0_ECO..T3_BURST 间平滑切换，触控与饥饿 0ms 瞬时提档。',
+  battery: '锁定省电：常驻低频甜点段并收紧后台 uclamp，兼顾基础流畅与续航。',
+  game:    '锁定游戏：默认让渡一加风驰引擎，也可切 SCX 低时延游戏档。',
+  perf:    '锁定满速：中枢常驻 T3_BURST 软目标全放开。'
 };
 const GAME_MODE_DESC = {
-  official:   '默认「风驰」：进游戏自动卸载 scx_feather 并还原 walt，完整交还一加风驰引擎，零冲突。',
-  scx:        '「SCX」：由 scx_feather 游戏低时延档接管（1.5ms 关键片 + 双超大核分流 + 后台强隔离）。',
-  light:      '「轻量」：仅同步风驰 frame_per_sec 到屏幕刷新率，不动频率地板与绑核。',
-  aggressive: '「激进」：写入实验性风驰系数、抬高性能簇地板并按 rules.conf 标记线程亲和，可能增加发热。'
+  official: '默认「风驰让渡」：进游戏自动卸载 scx_feather 并还原 walt，完整交还一加风驰引擎，零冲突。',
+  scx:      '「SCX 接管」：由 scx_feather 游戏低时延档接管（1.5ms 关键片 + 双超大核分流 + 后台强隔离）。'
 };
 
 let lastSceneKey = '';
 function renderSceneTable(iv, curProfile, gameMode) {
   const gm = gameMode || state.cfg_game_mode || 'official';
-  const key = `${iv}|${curProfile}|${gm}`;
+  const key = `${iv}|${curProfile}|${gm}|${state.hub_tier || ''}`;
   if (key === lastSceneKey) return;
   lastSceneKey = key;
-  const shift = (v) => Math.max(15, Math.min(100, v + Math.trunc((50 - iv) * 2 / 5)));
-  const gameDesc = gm === 'scx'
-    ? 'scx_feather 低时延游戏档（1.5ms 关键片 + 双超大核 + 后台隔离）'
-    : gm === 'light'
-      ? '100% 释放 + 风驰同步面板刷新率'
-      : gm === 'aggressive'
-        ? '地板抬升 + rules.conf 线程归位（实验）'
-        : '默认卸载 SCX 并 100% 释放，完整交还风驰引擎';
+  const shift = (v) => Math.max(32, Math.min(100, v + Math.trunc((50 - iv) * 7 / 25)));
   const rows = [
-    ['daily',   '日常（离手空闲）', `性能 ${shift(72)}% / 超大 ${shift(62)}% · 触摸 100%`],
-    ['battery', '省电（低电自动）', `性能 ${shift(50)}% / 超大 ${shift(45)}% · 触摸 75/65%`],
-    ['sleep',   '熄屏 3 秒后',      `性能 ${shift(60)}% / 超大 ${shift(50)}% · 亮屏即退`],
-    ['game',    '游戏（命中名单）', gameDesc]
+    ['T0_ECO',      'T0 极省电甜点', `性能 ${shift(48)}% (~1.44G) / 超大 ${shift(35)}% (~1.50G)`],
+    ['T1_LIGHT',    'T1 轻载浏览甜点', `性能 ${shift(60)}% (~2.11G) / 超大 ${shift(48)}% (~2.23G)`],
+    ['T2_BALANCED', 'T2 黄金均衡甜点', `性能 ${shift(69)}% (~2.50G) · 交互 100% / 超大 79% (3.65G 避悬崖)`],
+    ['T3_BURST',    'T3 突发/饥饿自愈', gm === 'scx' ? '双簇 100% 软释放（含 SCX 游戏与冷启动）' : '双簇 100% 软释放（游戏 official 让渡风驰）']
   ];
   const host = $('#sceneRows');
   if (!host) return;
   const frag = document.createDocumentFragment();
   rows.forEach(([k, name, desc]) => {
-    const row = dom('div', 'srow' + (curProfile === k ? ' cur' : ''));
+    const row = dom('div', 'srow' + ((state.hub_tier || '') === k ? ' cur' : ''));
     row.appendChild(dom('span', 'sn', name));
     row.appendChild(dom('span', 'sv', desc));
     frag.appendChild(row);
   });
   replaceDom(host, frag);
 }
+
+/* ------------------------------------------- Scene 风格 8 核可视化选择器 */
+function parseCpuMask(spec) {
+  const s = String(spec || '').trim();
+  if (!s || s === '-') return 0;
+  let m = 0;
+  s.split(',').forEach((part) => {
+    const p = part.trim();
+    if (!p) return;
+    const dash = p.indexOf('-');
+    if (dash > 0) {
+      const a = parseInt(p.slice(0, dash), 10), b = parseInt(p.slice(dash + 1), 10);
+      if (!Number.isNaN(a) && !Number.isNaN(b)) {
+        for (let c = Math.max(0, a); c <= Math.min(7, b); c++) m |= (1 << c);
+      }
+    } else {
+      const c = parseInt(p, 10);
+      if (!Number.isNaN(c) && c >= 0 && c <= 7) m |= (1 << c);
+    }
+  });
+  return m;
+}
+function maskToCpuList(mask) {
+  const out = [];
+  let i = 0;
+  while (i < 8) {
+    if ((mask & (1 << i)) === 0) { i++; continue; }
+    const start = i;
+    while (i + 1 < 8 && (mask & (1 << (i + 1))) !== 0) i++;
+    out.push(start === i ? String(start) : `${start}-${i}`);
+    i++;
+  }
+  return out.join(',');
+}
+
+const SCENE_GROUPS = [
+  ['top-app', '前台应用 (top-app)', 'core_alloc_top'],
+  ['foreground', '前台服务 (foreground)', 'core_alloc_fg'],
+  ['background', '后台任务 (background)', 'core_alloc_bg'],
+  ['system-background', '系统后台 (system-bg)', 'core_alloc_sbg']
+];
+let lastCoreGroupKey = '';
+function renderSceneCoreGroups() {
+  const box = $('#coreGroupsBox');
+  if (!box) return;
+  const sig = SCENE_GROUPS.map(([, , sk]) => state[sk] || '-').join('|');
+  if (sig === lastCoreGroupKey) return;
+  lastCoreGroupKey = sig;
+  const frag = document.createDocumentFragment();
+  SCENE_GROUPS.forEach(([gkey, label, sk]) => {
+    const curSpec = state[sk] || '-';
+    const mask = parseCpuMask(curSpec);
+    const row = dom('div', 'core-group-row');
+    const head = dom('div', 'core-group-head');
+    head.appendChild(dom('span', '', label));
+    head.appendChild(dom('code', '', curSpec === '-' ? '默认' : curSpec));
+    row.appendChild(head);
+    const grid = dom('div', 'core-grid');
+    for (let c = 0; c < 8; c++) {
+      const on = mask ? ((mask & (1 << c)) !== 0) : false;
+      const btn = dom('button', 'core-btn' + (c >= 6 ? ' prime' : '') + (on ? ' on' : ''), 'C' + c);
+      btn.type = 'button';
+      btn.dataset.group = gkey;
+      btn.dataset.cpu = String(c);
+      btn.addEventListener('click', async () => {
+        const curM = parseCpuMask(state[sk] || '') || 0xff;
+        const nextM = curM ^ (1 << c);
+        if (nextM === 0) { toast('每组至少保留 1 颗核心'); return; }
+        const list = maskToCpuList(nextM);
+        if (!await mutate(`corealloc group ${gkey} ${list}`)) return;
+        state[sk] = list;
+        lastCoreGroupKey = '';
+        renderSceneCoreGroups();
+        toast(`${gkey} → ${list}`);
+        setTimeout(refresh, 400);
+      });
+      grid.appendChild(btn);
+    }
+    row.appendChild(grid);
+    frag.appendChild(row);
+  });
+  replaceDom(box, frag);
+}
+
+$('#scenePresetBar')?.addEventListener('click', async (e) => {
+  const b = e.target.closest('button');
+  if (!b || !b.dataset.caPreset) return;
+  const id = b.dataset.caPreset;
+  if (!await mutate(`corealloc preset ${id}`)) return;
+  lastCoreGroupKey = '';
+  toast('已套用方案：' + b.textContent);
+  setTimeout(refresh, 400);
+});
 
 /* -------------------------------------------------------------------- 交互 */
 const DOCK_ORDER = ['home', 'scene', 'apps', 'settings'];
@@ -684,7 +730,7 @@ function showTab(name) {
   if (dock && dock.style && typeof dock.style.setProperty === 'function') {
     dock.style.setProperty('--dock-idx', String(idx));
   }
-  if (name === 'apps' && !appsLoaded) { loadApps(); loadRules(); loadCoreAllocRules(); }
+  if (name === 'apps' && !appsLoaded) { loadApps(); loadCoreAllocRules(); }
   else if (name === 'apps') { loadCoreAllocRules(); }
 }
 
@@ -903,47 +949,19 @@ function renderCoreAllocRules(txt) {
     const rhs = eq > 0 ? l.slice(eq + 1).trim() : '';
     const row = dom('div', 'rule-row');
     row.appendChild(dom('code', '', lhs));
-    const tagCls = rhs.startsWith('auto') ? 'tag t-auto' : (rhs.startsWith('prime') ? 'tag t-game' : 'tag');
+    const tagCls = lhs.startsWith('@') ? 'tag t-auto' : 'tag';
     row.appendChild(dom('span', tagCls, rhs || '—'));
-    const del = dom('button', 'ca-del-btn', '删除');
-    del.type = 'button';
-    del.addEventListener('click', async () => {
-      if (!await mutate('corealloc del ' + l)) return;
-      toast('已删除核心分配规则');
-      loadCoreAllocRules();
-      setTimeout(refresh, 400);
-    });
-    row.appendChild(del);
-    frag.appendChild(row);
-  });
-  replaceDom(box, frag);
-}
-
-async function loadRules() {
-  let txt = MOCK_RULES;
-  if (TRANSPORT !== 'demo') {
-    const r = await api('rules');
-    if (r && !/^err=/m.test(r)) txt = r;
-  }
-  renderRules(txt);
-}
-function renderRules(txt) {
-  const lines = txt.split('\n').filter((l) => l.trim() && !l.trim().startsWith('#'));
-  const box = $('#rulesView');
-  if (!box) return;
-  const frag = document.createDocumentFragment();
-  if (!lines.length) {
-    frag.appendChild(dom('div', 'empty', '暂无规则'));
-    replaceDom(box, frag);
-    return;
-  }
-  lines.slice(0, 40).forEach((l) => {
-    const parts = l.trim().split(/\s+/);
-    const tgt = parts[parts.length - 1] || '';
-    const pat = parts.length >= 3 ? parts.slice(1, -1).join(' ') : l;
-    const row = dom('div', 'rule-row');
-    row.appendChild(dom('code', '', pat));
-    row.appendChild(dom('span', 'tag' + (tgt.startsWith('prime') ? ' t-game' : ''), tgt));
+    if (!lhs.startsWith('@')) {
+      const del = dom('button', 'ca-del-btn', '清除');
+      del.type = 'button';
+      del.addEventListener('click', async () => {
+        if (!await mutate(`corealloc set ${lhs} clear`)) return;
+        toast('已清除应用核心分配');
+        loadCoreAllocRules();
+        setTimeout(refresh, 400);
+      });
+      row.appendChild(del);
+    }
     frag.appendChild(row);
   });
   replaceDom(box, frag);
@@ -1024,124 +1042,51 @@ function renderApps() {
   }
 }
 
-// ---- 应用策略底部弹层（按真实 apprule 回填，未改不落盘）
-function setSheetSliders(perf, prime, floor, threads) {
-  const sp = $('#sPerf'), sm = $('#sPrime'), sf = $('#sFloor'), st = $('#sThreads');
+// ---- 应用策略底部弹层（按真实 apprule & Scene 8 核核心分配回填，未改不落盘）
+let sheetCoreMask = 0; // 0 表示跟随全局，非 0 表示选中的物理核心掩码 (bit0..7)
+
+function setSheetSliders(perf, prime) {
+  const sp = $('#sPerf'), sm = $('#sPrime');
   if (sp) { sp.value = String(perf); syncSliderTrack(sp); }
   if (sm) { sm.value = String(prime); syncSliderTrack(sm); }
-  if (sf) { sf.value = String(floor); syncSliderTrack(sf); }
   setText($('#vPerf'), perf + '%');
   setText($('#vPrime'), prime + '%');
-  setText($('#vFloor'), floor + '%');
-  if (st) st.checked = !!threads;
+}
+function renderSheetCorePicker(mask) {
+  sheetCoreMask = mask & 0xff;
+  const list = sheetCoreMask ? maskToCpuList(sheetCoreMask) : '';
+  setText($('#sheetCoreHint'), list ? `独立分配：${list}` : '跟随全局');
+  const grid = $('#sheetCoreGrid');
+  if (grid) {
+    const frag = document.createDocumentFragment();
+    for (let c = 0; c < 8; c++) {
+      const on = (sheetCoreMask & (1 << c)) !== 0;
+      const btn = dom('button', 'core-btn' + (c >= 6 ? ' prime' : '') + (on ? ' on' : ''), 'C' + c);
+      btn.type = 'button';
+      btn.dataset.cpu = String(c);
+      btn.addEventListener('click', () => {
+        const base = sheetCoreMask || 0xff;
+        const next = base ^ (1 << c);
+        if (next === 0) { toast('至少保留 1 颗核心，或点「跟随全局」'); return; }
+        renderSheetCorePicker(next);
+      });
+      frag.appendChild(btn);
+    }
+    replaceDom(grid, frag);
+  }
+  $$('#sheetCoreQuick button').forEach((b) => {
+    const q = b.dataset.caQuick;
+    const on = (q === 'clear' && sheetCoreMask === 0) || (q !== 'clear' && list === q);
+    b.classList.toggle('on', on);
+  });
 }
 function readSheetSnapshot() {
   return {
     mode: ($('#sheetMode')?.dataset?.cur) || 'follow',
     perf: +($('#sPerf')?.value || 100),
     prime: +($('#sPrime')?.value || 100),
-    floor: +($('#sFloor')?.value || 0),
-    threads: !!($('#sThreads')?.checked),
-    ca: ($('#sheetCoreSeg')?.dataset?.cur) || 'follow'
+    coreMask: sheetCoreMask
   };
-}
-const CA_SEG_LABEL = { follow: '跟随系统', perf: '性能核（perf）', low: '低功耗（low）', prime: '超大核（prime）', auto: '自动负载分配（auto）' };
-const CA_PRESETS = [
-  { id: 'unity_dual', title: 'Unity 双核', desc: '原神/崩铁/绝区零/金铲铲：UnityMain+UnityGfx 分置双超大核，音频归能效核' },
-  { id: 'unity_single', title: 'Unity 单核', desc: '王者荣耀/碧蓝/FGO：UnityMain 独占超大核，其余线程归性能核' },
-  { id: 'ue_game', title: 'UE Game优先', desc: '鸣潮/和平精英/PUBGM：GameThread→prime1，RenderThread→prime2' },
-  { id: 'ue_render', title: 'UE Render优先', desc: '三角洲行动：RenderThread→prime1，GameThread→prime2' },
-  { id: 'ue_rhi', title: 'UE RHI优先', desc: '无限暖暖/幻塔/堡垒之夜：RHIThread→prime1，GameThread→prime2' },
-  { id: 'ue_game_rhi', title: 'UE Game+RHI', desc: '暗区/尘白/无畏契约/极品飞车：GameThread+RHIThread 分置双超大核' },
-  { id: 'anon_top2', title: '匿名 Top2', desc: '燕云/第五人格/荒野乱斗：动态隔离最重 2 条 Thread- 线程至双超大核' },
-  { id: 'daily_eco', title: '日常省电', desc: '抖音/B站/微信：常规线程限性能核，渲染/UI 线程放行全核' }
-];
-let sheetSuggestedPreset = '';
-let sheetActivePreset = '';
-
-function setSheetCore(caMode, extraHint) {
-  const norm = (caMode in CA_SEG_LABEL) ? caMode : 'follow';
-  const btns = $$('#sheetCoreSeg button');
-  let idx = 0;
-  btns.forEach((b, i) => {
-    const on = b.dataset.ca === norm;
-    b.classList.toggle('on', on);
-    if (on) idx = i;
-  });
-  if ($('#sheetCoreSeg')) {
-    $('#sheetCoreSeg').dataset.cur = norm;
-    setSegIdx($('#sheetCoreSeg'), idx);
-  }
-  setText($('#sheetCoreHint'), extraHint || CA_SEG_LABEL[norm] || '跟随系统');
-}
-function renderSheetPresets(suggestedId, activeId, hasRules) {
-  const bar = $('#sheetPresetBar');
-  if (!bar) return;
-  const frag = document.createDocumentFragment();
-  let hintTxt = '风驰游戏默认交还原厂；按需点选模板一键生成规则';
-  CA_PRESETS.forEach((p) => {
-    const isRec = p.id === suggestedId;
-    const isOn = p.id === activeId;
-    const cls = 'preset-chip' + (isOn ? ' on' : (isRec ? ' rec' : ''));
-    const btn = dom('button', cls, isRec ? '★ ' + p.title : p.title);
-    btn.type = 'button';
-    btn.dataset.preset = p.id;
-    btn.title = p.desc;
-    btn.addEventListener('click', () => applySheetPreset(p.id, p.title));
-    frag.appendChild(btn);
-    if (isOn) hintTxt = `已套用「${p.title}」· ${p.desc}`;
-    else if (isRec && !activeId) hintTxt = `推荐「${p.title}」· ${p.desc}（风驰游戏默认让渡，按需选用）`;
-  });
-  const clr = dom('button', 'preset-chip danger', '清空规则');
-  clr.type = 'button';
-  clr.dataset.preset = 'clear';
-  clr.disabled = !hasRules && !activeId;
-  clr.addEventListener('click', () => applySheetPreset('clear', '清空规则'));
-  frag.appendChild(clr);
-  replaceDom(bar, frag);
-  setText($('#sheetPresetHint'), hintTxt);
-}
-function applyCoreInfoToSheet(kv) {
-  const caMode = (kv.mode && kv.mode in CA_SEG_LABEL) ? kv.mode : 'follow';
-  const thrN = parseInt(kv.thread_rules || '0', 10) || 0;
-  const spec = kv.spec || '';
-  const hasRules = kv.found === '1' || thrN > 0 || caMode !== 'follow';
-  if (hasRules) {
-    const hint = kv.mode === 'custom'
-      ? `自定义核池 ${spec}${thrN > 0 ? ' · ' + thrN + ' 条线程规则' : ''}`
-      : `${CA_SEG_LABEL[caMode] || '跟随系统'}${thrN > 0 ? ' · 含 ' + thrN + ' 条线程规则' : ''}`;
-    setSheetCore(caMode, hint);
-  } else {
-    setSheetCore('follow', '跟随系统');
-  }
-  sheetSuggestedPreset = kv.suggested || '';
-  sheetActivePreset = kv.preset || '';
-  renderSheetPresets(sheetSuggestedPreset, sheetActivePreset, hasRules);
-  if (sheetInitial) {
-    sheetInitial = { ...sheetInitial, ca: caMode, thrN };
-  }
-}
-async function applySheetPreset(presetId, title) {
-  if (!sheetPkg) return;
-  if (TRANSPORT === 'demo') {
-    const clearing = presetId === 'clear';
-    sheetActivePreset = clearing ? '' : presetId;
-    setSheetCore(clearing ? 'follow' : 'perf', clearing ? '跟随系统' : `性能核（perf）· 预设 ${title}`);
-    renderSheetPresets(sheetSuggestedPreset, sheetActivePreset, !clearing);
-    if (sheetInitial) sheetInitial = { ...sheetInitial, ca: clearing ? 'follow' : 'perf', thrN: clearing ? 0 : 2 };
-    toast(clearing ? '已清空演示规则' : `已套用预设：${title}`);
-    return;
-  }
-  const pkg = sheetPkg;
-  const reqSeq = sheetReqSeq;
-  if (!await mutate(`corealloc preset ${pkg} ${presetId}`)) return;
-  toast(presetId === 'clear' ? '已清空该应用核心分配规则' : `已套用预设：${title}`);
-  const raw = await api(`corealloc app ${pkg}`);
-  if (reqSeq === sheetReqSeq && sheetPkg === pkg && raw && !/^err=/m.test(raw)) {
-    applyCoreInfoToSheet(parseKV(raw));
-  }
-  loadCoreAllocRules();
-  setTimeout(refresh, 400);
 }
 function openSheet(pkg) {
   sheetPkg = pkg;
@@ -1150,12 +1095,9 @@ function openSheet(pkg) {
   setText($('#sheetPkg'), pkg + (rec.game && rec.mode === 'follow' ? ' · 游戏名单' : ''));
   const initMode = rec.mode || 'follow';
   setSheetMode(initMode);
-  setSheetSliders(100, 100, 0, true);
-  sheetSuggestedPreset = '';
-  sheetActivePreset = '';
-  setSheetCore('follow', '跟随系统');
-  renderSheetPresets('', '', false);
-  sheetInitial = { mode: initMode, perf: 100, prime: 100, floor: 0, threads: true, ca: 'follow', thrN: 0 };
+  setSheetSliders(100, 100);
+  renderSheetCorePicker(0);
+  sheetInitial = { mode: initMode, perf: 100, prime: 100, coreMask: 0 };
   $('#appSheet')?.classList.remove('hidden');
 
   if (TRANSPORT !== 'demo' && initMode !== 'follow') {
@@ -1164,19 +1106,20 @@ function openSheet(pkg) {
       const kv = parseKV(raw);
       if (kv.found !== '1') return;
       const m = kv.mode || initMode;
-      const perf = Math.max(30, Math.min(100, parseInt(kv.perf || '100', 10) || 100));
-      const prime = Math.max(30, Math.min(100, parseInt(kv.prime || '100', 10) || 100));
-      const floor = Math.max(0, Math.min(80, parseInt(kv.floor || '0', 10) || 0));
-      const threads = kv.threads !== '0';
+      const perf = Math.max(32, Math.min(100, parseInt(kv.perf || '100', 10) || 100));
+      const prime = Math.max(32, Math.min(100, parseInt(kv.prime || '100', 10) || 100));
       setSheetMode(m);
-      setSheetSliders(perf, prime, floor, threads);
-      sheetInitial = { ...sheetInitial, mode: m, perf, prime, floor, threads };
+      setSheetSliders(perf, prime);
+      sheetInitial = { ...sheetInitial, mode: m, perf, prime };
     }).catch(() => {});
   }
   if (TRANSPORT !== 'demo') {
     api(`corealloc app ${pkg}`).then((raw) => {
       if (reqSeq !== sheetReqSeq || sheetPkg !== pkg || !raw || /^err=/m.test(raw)) return;
-      applyCoreInfoToSheet(parseKV(raw));
+      const kv = parseKV(raw);
+      const cm = kv.found === '1' ? parseCpuMask(kv.cpus || '') : 0;
+      renderSheetCorePicker(cm);
+      if (sheetInitial) sheetInitial = { ...sheetInitial, coreMask: cm };
     }).catch(() => {});
   }
 }
@@ -1194,9 +1137,9 @@ function setSheetMode(mode) {
   }
   $('#sheetCustom')?.classList.toggle('hidden', mode !== 'custom');
 }
-async function saveApp(pkg, mode, perf, prime, floor, threads) {
+async function saveApp(pkg, mode, perf, prime) {
   if (mode === 'follow') return mutate(`app del ${pkg}`);
-  return mutate(`app set ${pkg} ${mode} ${perf} ${prime} ${floor} ${threads ? 1 : 0}`);
+  return mutate(`app set ${pkg} ${mode} ${perf} ${prime}`);
 }
 
 $('#appSearch')?.addEventListener('input', () => {
@@ -1223,33 +1166,19 @@ $('#sheetMode')?.addEventListener('click', (e) => {
   const b = e.target.closest('button');
   if (b) setSheetMode(b.dataset.m);
 });
-$('#sheetCoreSeg')?.addEventListener('click', (e) => {
+$('#sheetCoreQuick')?.addEventListener('click', (e) => {
   const b = e.target.closest('button');
-  if (b && b.dataset.ca) setSheetCore(b.dataset.ca);
+  if (!b || !b.dataset.caQuick) return;
+  const q = b.dataset.caQuick;
+  renderSheetCorePicker(q === 'clear' ? 0 : parseCpuMask(q));
 });
-$('#caAddBtn')?.addEventListener('click', async () => {
-  const pkg = ($('#caAddPkg')?.value || '').trim();
-  const thr = ($('#caAddThread')?.value || '').trim();
-  const tgt = ($('#caAddTarget')?.value || '').trim();
-  if (!pkg || !tgt || /\s/.test(pkg) || /\s/.test(thr) || /\s/.test(tgt)) {
-    toast('请填写合法包名（或 *）与目标核，且不可含空格');
-    return;
-  }
-  const rule = thr ? `${pkg}{${thr}}=${tgt}` : `${pkg}=${tgt}`;
-  if (!await mutate('corealloc add ' + rule)) return;
-  if ($('#caAddThread')) $('#caAddThread').value = '';
-  toast('已添加核心分配规则');
-  loadCoreAllocRules();
-  setTimeout(refresh, 400);
-});
-['sPerf', 'sPrime', 'sFloor'].forEach((id) => {
+['sPerf', 'sPrime'].forEach((id) => {
   const el = document.getElementById(id);
   if (!el) return;
   syncSliderTrack(el);
   el.addEventListener('input', () => {
     syncSliderTrack(el);
-    const lbl = document.getElementById(id === 'sPerf' ? 'vPerf' : id === 'sPrime' ? 'vPrime' : 'vFloor');
-    setText(lbl, el.value + '%');
+    setText(document.getElementById(id === 'sPerf' ? 'vPerf' : 'vPrime'), el.value + '%');
   });
 });
 $('#sheetCancel')?.addEventListener('click', () => {
@@ -1259,33 +1188,30 @@ $('#sheetClose')?.addEventListener('click', async () => {
   const cur = readSheetSnapshot();
   const appSame = sheetInitial
     && cur.mode === sheetInitial.mode
-    && (cur.mode !== 'custom'
-      || (cur.perf === sheetInitial.perf
-        && cur.prime === sheetInitial.prime
-        && cur.floor === sheetInitial.floor
-        && cur.threads === sheetInitial.threads));
-  const caSame = !sheetInitial || cur.ca === sheetInitial.ca;
+    && (cur.mode !== 'custom' || (cur.perf === sheetInitial.perf && cur.prime === sheetInitial.prime));
+  const caSame = !sheetInitial || cur.coreMask === sheetInitial.coreMask;
   if (appSame && caSame) {
     $('#appSheet')?.classList.add('hidden');
     return;
   }
   if (!appSame) {
-    if (!await saveApp(sheetPkg, cur.mode, cur.perf, cur.prime, cur.floor, cur.threads)) return;
+    if (!await saveApp(sheetPkg, cur.mode, cur.perf, cur.prime)) return;
     const rec = appListCache.find((a) => a.pkg === sheetPkg);
     if (rec) rec.mode = cur.mode;
   }
   if (!caSame) {
-    if (!await mutate(`corealloc set ${sheetPkg} ${cur.ca}`)) return;
+    const spec = cur.coreMask ? maskToCpuList(cur.coreMask) : 'clear';
+    if (!await mutate(`corealloc set ${sheetPkg} ${spec}`)) return;
     loadCoreAllocRules();
   }
   $('#appSheet')?.classList.add('hidden');
   renderApps();
-  toast((cur.mode === 'follow' && cur.ca === 'follow') ? '已恢复跟随场景' : '已保存');
+  toast((cur.mode === 'follow' && !cur.coreMask) ? '已恢复跟随场景' : '已保存');
 });
 $('#sheetReset')?.addEventListener('click', async () => {
-  if (!await saveApp(sheetPkg, 'follow', 100, 100, 0, 1)) return;
-  if (sheetInitial && ((sheetInitial.ca && sheetInitial.ca !== 'follow') || sheetInitial.thrN > 0 || sheetActivePreset)) {
-    await mutate(`corealloc preset ${sheetPkg} clear`);
+  if (!await saveApp(sheetPkg, 'follow', 100, 100)) return;
+  if (sheetInitial && sheetInitial.coreMask) {
+    await mutate(`corealloc set ${sheetPkg} clear`);
     loadCoreAllocRules();
   }
   const rec = appListCache.find((a) => a.pkg === sheetPkg);
@@ -1414,6 +1340,11 @@ $('#btnLogRaw')?.addEventListener('click', () => {
   renderMarkdownLog(lastLogRaw);
 });
 
+$('#btnHub')?.addEventListener('click', async () => {
+  showOutput('读取中…', '…');
+  const r = await api('hub');
+  showOutput('调度中枢遥测 (Hub)', r || '（通道不可用）');
+});
 $('#btnScx')?.addEventListener('click', async () => {
   showOutput('读取中…', '…');
   const r = await api('scx');

@@ -1,6 +1,27 @@
 # 变更说明
 
-版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，`sched_ext` 主调度设计与一加 15 实机 A/B 验证见 [SCHED_EXT_v5.md](docs/SCHED_EXT_v5.md)，v2 重构依据见 [REFACTOR_v2.md](docs/REFACTOR_v2.md)。
+版本更新、修复和行为变化集中记录于此。安装与日常操作见[使用说明](docs/USAGE.md)，v6.0 零硬限频重构与多轮实机 A/B 验收见 [V6_NOCLAMP_REFACTOR_REPORT.md](docs/V6_NOCLAMP_REFACTOR_REPORT.md)，`sched_ext` 架构基础见 [SCHED_EXT_v5.md](docs/SCHED_EXT_v5.md)。
+
+## v6.0.0 · 2026-12-31
+
+面向 Snapdragon SM8850（一加 15）的 **零硬限频三支柱大版本重构**：彻底移除传统 `scaling_max_freq` 硬限频、复杂线程级分配与全部冗余模块，建立 **SM8850 多场景甜点标定 + 动态负载调度中枢（Hub）+ 弹性 `sched_ext`（`scx_feather`）+ Scene 风格 CPU 核心分配**，同时彻底移除 WebUI 网络端口并重构为标准 Markdown 可视化日志体系（回滚基线锚定在 `baseline-pre-noclamp` / `08fd1bf`）：
+
+- **彻底移除硬限频、线程分配与冗余代码（零硬限频硬断言）**：
+  - 删除 `rust/freq.rs`、`rust/props.rs`、`rust/icon.rs`、`module/etc/rules.conf`，全路径严禁写入 `scaling_max_freq` / `scaling_min_freq`（由 `tests/test_packaging.py` 静态代码检查与 `tests/run_tests_wsl.sh` 运行态 `wr.trace` 双向守卫）；
+  - 剔除 10+ 项冗余开关与命令（`game_min_pct`、`thread_opt`、`kill_boost`、`io_tune`、`hmbird_tune`、`prop_adreno_no_aff`、`bouncing_guard`、`game_opt_unlimit`、`core_alloc_skip_self`、`game_mode=light/aggressive`，命令 `rules`/`boost`/`icon`），[`module/customize.sh`](module/customize.sh) 支持覆盖升级自动清理注释旧键。
+- **全新通信与动态负载调度中枢（[`rust/hub.rs`](rust/hub.rs)）**：
+  - 使用 `FdLru` 零重开实时采样前台进程总负载（`fg_load_pct`）、关键渲染/UI 线程单线程占比（`crit_max_pct`）与重线程数（`heavy_threads`），并与 `scx_feather` BPF `starve_rate`/`crit_rate` 形成双向闭环；
+  - 基于一加 15 Phase 1 五档多场景实测（[`docs/data/phase1_sweetspot_clean.json`](docs/data/phase1_sweetspot_clean.json)）标定四档软甜点状态机（`T0_ECO` → `T1_LIGHT` → `T2_BALANCED` → `T3_BURST`）：**0ms 即时升档**、**2000ms 逐级降档迟滞**防乒乓抖动；
+  - 流畅红线占比护栏：仅当连续 3 拍真实关键饥饿（`>3.0ms`）同时满足 `≥25/s` 且占 CRIT 分发 `≥12%`（或 `≥60/s`）时自动全放开 `T3_BURST` 8 秒保帧，彻底根除高并发微排队误触高频。
+- **弹性 `scx_feather` 调优与三轮实机 A/B 验收（[`scx/scx_feather.bpf.c`](scx/scx_feather.bpf.c)、[`rust/scx.rs`](rust/scx.rs)）**：
+  - **弹性软甜点突破（软而不死）**：普通短突发收敛于中枢 SM8850 能效软甜点；遇真实关键线程饥饿（`>3.0ms`）或非后台持续重计算（`ewma_run ≥ 8ms && util ≥ 760`）毫秒级弹性放开上限，后台 `FT_TIER_BG` 永不突破 `bg_cap`；
+  - **`CRIT` 热缓存唤醒亲和**：普通 `FG/BG` 保持紧凑装箱放大深睡，`CRIT` 渲染线程在性能簇优先复用 `prev_cpu` 保留 64 KiB L1D 热缓存；收紧超大核窃取 `DSQ_CRIT` 门槛（`≥4`）；
+  - **一加 15 零硬限频五轮实机 A/B 最终 `Iter-3`（[`docs/V6_NOCLAMP_REFACTOR_REPORT.md`](docs/V6_NOCLAMP_REFACTOR_REPORT.md)）**：滑动掉帧 `0.10%`（较原厂 `-55%`）、`P95 11ms (-2ms)`、`P0` 深睡 `47.8% (+18.0 pp)`、迁移 `-42.1%`、调频抖动 `-60.8%`；4 路后台并发掉帧 `0.11%`、高输入延迟 `-24.3%`、`P0` 均频 `-23.9%`、整机功率 **`-13.9% (-514 mW)`**（`CA=0` 降 **`-23.1% / -856 mW`**）、跨簇迁移 `-26.5%`、结温 **`-1.6℃`**；4T SHA-256 **`360ms`（快于原厂 `1.64×`）**；零看门狗退出、`tctxfb=0`。
+- **全新 Scene 风格 CPU 核心分配（[`rust/corealloc.rs`](rust/corealloc.rs)、[`module/etc/corealloc.conf`](module/etc/corealloc.conf)）**：
+  - 彻底替代旧版线程规则，提供直观的 **全局 4 组 `cpuset`**（`@top-app` / `@foreground` / `@background` / `@system-background` + `balanced`/`perf`/`eco`/`reset` 一键方案）与 **单应用整进程隔离 `cpuset`**，自动过滤高通 `core_ctl_isolated` 停放核；实机独立对照证实叠加 `balanced` 方案可额外将并发高输入延迟再降 **`-27.1%`**、跨簇迁移再降 **`-33.2%`**、滑动 `P95` 再降 `2ms`。
+- **零网络端口控制面与 Markdown 可视化日志体系（[`rust/net.rs`](rust/net.rs)、[`rust/util.rs`](rust/util.rs)、[`module/webroot/`](module/webroot/)）**：
+  - 彻底移除本地回环 TCP/HTTP 端口与 `webui.token`，WebUI 锁定 `connect-src 'none'` 并直连原生 `ksu.exec` → `0600` 本地 UNIX Socket（`/data/adb/feather/control.sock`），新增中枢遥测卡与 Scene 8 核 `C0..C7` 可视化核心选择器；
+  - 全部运行日志重构为标准 GFM 表格文件 `/data/adb/feather/feather.md`（带会话启动摘要、彩色模块徽章、256 KiB 自动轮转重建表头），支持 WebUI 彩色事件流与任意 Markdown 查看器直接阅读。
 
 ## v5.0.1 · 2026-12-31
 

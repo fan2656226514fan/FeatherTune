@@ -76,12 +76,6 @@ pub fn freq_le(idx: usize, target: i64) -> i64 {
     p.freq.iter().copied().filter(|&f| f <= target).max().unwrap_or_else(|| p.freq.iter().copied().min().unwrap_or(target))
 }
 
-/// 不低于 target 的最低档；没有更高档时取最高档
-pub fn freq_ge(idx: usize, target: i64) -> i64 {
-    let p = &st().pol[idx];
-    p.freq.iter().copied().filter(|&f| f >= target).min().unwrap_or(p.max)
-}
-
 pub fn pct_to_khz(idx: usize, pct: i32) -> i64 {
     let max = st().pol[idx].max;
     max.saturating_mul(pct.clamp(1, 100) as i64) / 100

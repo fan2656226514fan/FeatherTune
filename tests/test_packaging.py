@@ -60,16 +60,17 @@ class Packaging(unittest.TestCase):
         self.assertFalse((ROOT / 'module/bin/featherd-daemon.sh').exists())
         self.assertFalse((ROOT / 'module/bin/sample.sh').exists())
         self.assertTrue((ROOT / 'tools/sample.sh').exists())
-        # v5.0 纯调度 + sched_ext 边界：严禁残留充电模块或任何 Google ADPF 源码/配置/测试
+        # 零硬限频 + 零线程分配 + 零充电 + 零 ADPF + 零多余模块硬边界
         for removed in (
             'kmod', 'module/bin/cvchg.ko', 'rust/cvchg.rs', 'rust/chglog.rs',
             'rust/charge.rs', 'rust/uevent.rs', 'docs/CVCHG_OP15.md',
             'tools/build_ko.sh', 'tools/verify_ko.py',
             'rust/adpf.rs', 'docs/ADPF_v3.md', 'tests/test_adpf_regressions.py',
+            'rust/freq.rs', 'rust/props.rs', 'rust/icon.rs', 'module/etc/rules.conf',
         ):
             self.assertFalse((ROOT / removed).exists(), removed)
         for required in (
-            'rust/battery.rs', 'rust/scx.rs',
+            'rust/battery.rs', 'rust/hub.rs', 'rust/scx.rs', 'rust/corealloc.rs',
             'scx/scx_feather.h', 'scx/scx_feather.bpf.c', 'scx/scx_loader.c',
             'module/bin/scx_feather', 'tests/test_scx_regressions.py',
         ):
@@ -79,9 +80,20 @@ class Packaging(unittest.TestCase):
         for forbidden in (
             'cvchg_enable', 'charge_ctrl', 'charge_curve', 'battery_cells',
             'adpf_enable', 'adpf_target_fps', 'prop_sf_adpf', 'prop_hwui_hint',
+            'game_min_pct', 'thread_opt', 'kill_boost', 'io_tune', 'hmbird_tune',
+            'prop_adreno_no_aff', 'bouncing_guard', 'game_opt_unlimit', 'core_alloc_skip_self',
         ):
             self.assertNotIn(forbidden, cfg)
         self.assertIn('scx_enable=1', cfg)
+        self.assertIn('hub_dynamic=1', cfg)
+        # 零硬限频守卫：rust/ 全仓可执行代码不得存在写入 scaling_max_freq / scaling_min_freq
+        for rs in (ROOT / 'rust').glob('*.rs'):
+            code_lines = [l.split('//', 1)[0] for l in rs.read_text(encoding='utf-8').splitlines()]
+            code = '\n'.join(code_lines)
+            self.assertNotIn('wrl(&path', code, rs.name)
+            if rs.name not in ('topo.rs', 'tune.rs'):
+                self.assertNotIn('scaling_max_freq', code, rs.name)
+                self.assertNotIn('scaling_min_freq', code, rs.name)
         # 零网络端口控制面与 Markdown 日志体系硬边界断言
         net_rs = (ROOT / 'rust/net.rs').read_text(encoding='utf-8')
         self.assertNotIn('TcpListener', net_rs)

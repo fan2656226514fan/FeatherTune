@@ -16,7 +16,7 @@
     <div class="topbar-main">
       <div class="title-row">
         <h1>羽量调校</h1>
-        <span class="ver-badge">v5.0</span>
+        <span class="ver-badge">v6.0</span>
       </div>
       <p class="subtitle" id="subtitle">FeatherTune · 正在读取设备…</p>
     </div>
@@ -92,16 +92,16 @@
         <button type="button" data-qmode="perf">满速</button>
       </div>
 
-      <!-- 内嵌三格实时频率托盘（附双簇上限占比微条） -->
+      <!-- 内嵌三格实时甜点软目标托盘（零硬限频） -->
       <div class="hero-tray">
         <div class="tray-cell">
           <b id="capPerf">—</b>
-          <span>性能簇上限</span>
+          <span>性能簇软目标</span>
           <div class="tray-bar"><i id="capPerfBar"></i></div>
         </div>
         <div class="tray-cell">
           <b id="capPrime">—</b>
-          <span>超大核上限</span>
+          <span>超大核软目标</span>
           <div class="tray-bar prime"><i id="capPrimeBar"></i></div>
         </div>
         <div class="tray-cell">
@@ -180,23 +180,23 @@
       </div>
       <div class="list-row">
         <div class="row-copy">
-          <span class="row-title">触控感知上限</span>
-          <span class="row-sub">手指触屏与滑动期间放开上限，离手平滑收紧</span>
+          <span class="row-title">触控感知提档</span>
+          <span class="row-sub">手指触屏与滑动期间中枢 0ms 升档保帧，离手经 2s 防抖平滑回落</span>
         </div>
-        <label class="cos-switch"><input type="checkbox" data-key="touch_aware" aria-label="触控感知上限" checked><i></i></label>
+        <label class="cos-switch"><input type="checkbox" data-key="touch_aware" aria-label="触控感知提档" checked><i></i></label>
       </div>
     </section>
 
     <!-- 运行态三胶囊概览 -->
-    <div class="sec-hd"><span>守护状态</span></div>
+    <div class="sec-hd"><span>调度中枢与状态</span></div>
     <section class="surface health-strip">
       <div class="health-item"><span>守护进程</span><b class="badge" id="stRunner">—</b></div>
-      <div class="health-item"><span>厂商加速</span><b class="badge" id="stBoost">—</b></div>
+      <div class="health-item"><span>中枢甜点档</span><b class="badge" id="stHubTier">—</b></div>
       <div class="health-item"><span>控制通道</span><b class="badge" id="stTransport">—</b></div>
     </section>
   </main>
 
-  <!-- ================= Tab 2：调度与场景 ================= -->
+  <!-- ================= Tab 2：调度与核心分配 ================= -->
   <section class="view hidden" id="tab-scene">
     <div class="sec-hd first"><span>运行模式</span></div>
     <section class="surface pad-card">
@@ -208,21 +208,44 @@
         <button data-mode="game" type="button">游戏</button>
         <button data-mode="perf" type="button">满速</button>
       </div>
-      <p class="card-hint" id="modeDesc">根据前台应用、亮灭屏和电量自动切换场景，兼顾跟手与续航。</p>
+      <p class="card-hint" id="modeDesc">零硬限频架构：中枢根据前台负载、触控与 BPF 反馈动态切换 SM8850 四档软甜点。</p>
     </section>
 
-    <div class="sec-hd"><span>空闲频率护栏强度</span></div>
-    <section class="surface pad-card">
-      <div class="slider-top">
-        <div>
-          <span class="row-title">省电收紧强度</span>
-          <span class="row-sub">仅影响离手空闲期，触摸与启动瞬间始终全速放开</span>
+    <div class="sec-hd"><span>动态负载调度中枢（零硬限频）</span></div>
+    <section class="surface list-card">
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">实时前台负载动态分档</span>
+          <span class="row-sub" id="hubSub">升档 0ms 瞬时响应，降档 2s 防抖逐级回落（T0_ECO ↔ T3_BURST）</span>
         </div>
-        <b class="slider-val" id="intVal">50%</b>
+        <label class="cos-switch"><input type="checkbox" data-key="hub_dynamic" aria-label="实时前台负载动态分档" checked><i></i></label>
       </div>
-      <input class="cos-range" type="range" id="intensity" min="0" max="100" step="1" value="50" aria-label="空闲省电强度">
-      <div class="range-marks"><span>更流畅</span><span>推荐 50%</span><span>更省电</span></div>
-      <div class="scene-matrix" id="sceneRows"></div>
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">流畅度硬守卫（饥饿自愈）</span>
+          <span class="row-sub" id="hubGuardSub">监测到 BPF 关键线程排队饥饿越线即刻突破软甜点保帧，绝不以掉帧换省电</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="hub_starve_guard" aria-label="流畅度硬守卫" checked><i></i></label>
+      </div>
+      <div class="list-row">
+        <div class="row-copy">
+          <span class="row-title">应用冷启动全速窗口</span>
+          <span class="row-sub">切前台瞬时进入 T3_BURST 并给足 860 保底加速首帧</span>
+        </div>
+        <label class="cos-switch"><input type="checkbox" data-key="launch_boost" aria-label="应用冷启动全速窗口" checked><i></i></label>
+      </div>
+      <div class="slider-block">
+        <div class="slider-top">
+          <div>
+            <span class="row-title">中枢能效倾向</span>
+            <span class="row-sub">仅平滑微调软甜点目标（±14%），永不写入 scaling_max_freq</span>
+          </div>
+          <b class="slider-val" id="intVal">50%</b>
+        </div>
+        <input class="cos-range" type="range" id="intensity" min="0" max="100" step="1" value="50" aria-label="中枢能效倾向">
+        <div class="range-marks"><span>偏流畅</span><span>推荐 50%</span><span>偏省电</span></div>
+        <div class="scene-matrix" id="sceneRows"></div>
+      </div>
     </section>
 
     <div class="sec-hd"><span>sched_ext 调度调优</span></div>
@@ -230,21 +253,21 @@
       <div class="list-row">
         <div class="row-copy">
           <span class="row-title">性能簇紧凑装箱（Core Compaction）</span>
-          <span class="row-sub">轻中载聚拢在低号性能核，放大空闲核簇级深睡占比</span>
+          <span class="row-sub">普通/后台任务聚拢在低号性能核保深睡，关键线程保留热缓存亲和</span>
         </div>
         <label class="cos-switch"><input type="checkbox" data-key="scx_compaction" aria-label="性能簇紧凑装箱" checked><i></i></label>
       </div>
       <div class="list-row">
         <div class="row-copy">
           <span class="row-title">关键任务跨核抢占</span>
-          <span class="row-sub">UI/渲染/音频唤醒遇核忙时主动抢占后台与普通任务，消除掉帧尾延迟</span>
+          <span class="row-sub">UI/渲染/音频唤醒遇核忙时 O(1) 抢占后台核（100µs 保护防抖）</span>
         </div>
         <label class="cos-switch"><input type="checkbox" data-key="scx_preempt" aria-label="关键任务跨核抢占" checked><i></i></label>
       </div>
       <div class="list-row">
         <div class="row-copy">
           <span class="row-title">壳温/CPU 热裕量护栏</span>
-          <span class="row-sub">逼近温控墙前优先收紧超大核并抬升晋升阈值（SCX 与 WALT 回退均生效）</span>
+          <span class="row-sub">逼近温控墙前优先平滑收紧超大核软目标并抬高晋升门槛</span>
         </div>
         <label class="cos-switch"><input type="checkbox" data-key="scx_thermal_guard" aria-label="壳温与CPU热裕量护栏" checked><i></i></label>
       </div>
@@ -252,7 +275,7 @@
         <div class="slider-top">
           <div>
             <span class="row-title">超大核晋升倾向</span>
-            <span class="row-sub">越低越保守省电（偏守 CPU0–5），越高越积极让重载上 CPU6–7</span>
+            <span class="row-sub">SM8850 全大核标定：越低越守性能簇（2.39× 能效），越高越积极用 CPU6–7</span>
           </div>
           <b class="slider-val" id="primeBiasVal">50%</b>
         </div>
@@ -261,110 +284,48 @@
       </div>
     </section>
 
-    <div class="sec-hd"><span>游戏调度接管模式</span></div>
+    <div class="sec-hd"><span>游戏模式</span></div>
     <section class="surface pad-card">
-      <div class="cos-seg" id="gameModeSeg" data-count="4">
+      <div class="cos-seg" id="gameModeSeg" data-count="2">
         <span class="seg-thumb" aria-hidden="true"></span>
-        <button class="on" data-gm="official" type="button">风驰</button>
-        <button data-gm="scx" type="button">SCX</button>
-        <button data-gm="light" type="button">轻量</button>
-        <button data-gm="aggressive" type="button">激进</button>
+        <button class="on" data-gm="official" type="button">风驰让渡</button>
+        <button data-gm="scx" type="button">SCX 接管</button>
       </div>
-      <p class="card-hint" id="gameModeDesc">默认「风驰」：进游戏自动卸载 scx_feather 并还原 walt，完整交还一加风驰引擎，零冲突。</p>
+      <p class="card-hint" id="gameModeDesc">默认「风驰让渡」：进游戏自动卸载 scx_feather 并还原 walt，完整交还一加风驰引擎，零冲突。</p>
     </section>
 
-    <div class="sec-hd"><span>核心分配（Core Allocation）</span></div>
+    <div class="sec-hd"><span>Scene 风格 CPU 核心分配（cpuset）</span></div>
     <section class="surface list-card">
       <div class="list-row">
         <div class="row-copy">
-          <span class="row-title">核心分配双引擎</span>
-          <span class="row-sub" id="caSub">默认关闭；支持静态包/线程规则、动态 top1/top2 匿名重线程与单应用 Auto 负载分配（RT 豁免，退出自动还原）</span>
+          <span class="row-title">启用 CPU 核心分配</span>
+          <span class="row-sub" id="caSub">默认关闭；按分组与单应用整进程分配物理核（零线程规则，原生兼容 sched_ext，退出自动还原）</span>
         </div>
-        <label class="cos-switch"><input type="checkbox" data-key="core_alloc" aria-label="核心分配双引擎"><i></i></label>
-      </div>
-      <div class="list-row">
-        <div class="row-copy">
-          <span class="row-title">隔离 cpuset 双写</span>
-          <span class="row-sub" id="caCpusetSub">使用 /dev/cpuset/feathertune + sched_setaffinity 防止前后台切换覆写（关闭可退纯亲和）</span>
-        </div>
-        <label class="cos-switch"><input type="checkbox" data-key="core_alloc_cpuset" aria-label="隔离 cpuset 双写" checked><i></i></label>
+        <label class="cos-switch"><input type="checkbox" data-key="core_alloc" aria-label="启用 CPU 核心分配"><i></i></label>
       </div>
       <div class="list-row">
         <div class="row-copy">
           <span class="row-title">风驰游戏自动让渡</span>
-          <span class="row-sub">游戏 official 档无显式规则时完整交还一加风驰，避免拆解官方绑核</span>
+          <span class="row-sub">游戏 official 档无单应用独立规则时自动归还原厂 cpuset</span>
         </div>
         <label class="cos-switch"><input type="checkbox" data-key="core_alloc_game_yield" aria-label="风驰游戏自动让渡" checked><i></i></label>
       </div>
-      <div class="list-row">
-        <div class="row-copy">
-          <span class="row-title">拦截游戏自改绑核</span>
-          <span class="row-sub" id="caSkipAffSub">默认关闭；仅核心分配接管游戏期间启用 /proc/game_opt/skip_gameself_setaffinity，阻止游戏覆写亲和性，退出即还原</span>
+      <div class="slider-block">
+        <div class="slider-top">
+          <div>
+            <span class="row-title">Scene 一键分组方案</span>
+            <span class="row-sub">点击下方 8 核按钮可逐组实时微调允许使用的物理核（蓝=性能核 C0–C5，红=超大核 C6–C7）</span>
+          </div>
         </div>
-        <label class="cos-switch"><input type="checkbox" data-key="core_alloc_skip_self" aria-label="拦截游戏自改绑核"><i></i></label>
+        <div class="preset-chips" id="scenePresetBar">
+          <button class="preset-chip" data-ca-preset="balanced" type="button">均衡省电</button>
+          <button class="preset-chip" data-ca-preset="perf" type="button">极速保帧</button>
+          <button class="preset-chip" data-ca-preset="eco" type="button">极致省电</button>
+          <button class="preset-chip danger" data-ca-preset="reset" type="button">还原默认</button>
+        </div>
+        <div class="core-groups-box" id="coreGroupsBox"></div>
       </div>
     </section>
-
-    <div class="sec-hd"><span>进阶调度项</span></div>
-    <section class="surface list-card">
-      <div class="list-row">
-        <div class="row-copy">
-          <span class="row-title">满速/SCX 游戏解除频点弹跳</span>
-          <span class="row-sub" id="bouncingSub">默认关闭；日常保留原厂 cpufreq_bouncing 50ms 抑峰，仅在满速或 SCX/激进游戏档暂关防掉频，切回即还原</span>
-        </div>
-        <label class="cos-switch"><input type="checkbox" data-key="bouncing_guard" aria-label="满速与SCX游戏解除频点弹跳"><i></i></label>
-      </div>
-      <div class="list-row">
-        <div class="row-copy">
-          <span class="row-title">非风驰游戏解除 game_opt 限频</span>
-          <span class="row-sub" id="gameOptUnlimitSub">默认关闭；仅 SCX/激进游戏档暂清 /proc/game_opt 自身限频防双头互搏，不碰温控与官方风驰档</span>
-        </div>
-        <label class="cos-switch"><input type="checkbox" data-key="game_opt_unlimit" aria-label="非风驰游戏解除game_opt限频"><i></i></label>
-      </div>
-      <div class="list-row">
-        <div class="row-copy">
-          <span class="row-title">线程归位</span>
-          <span class="row-sub">仅「激进」游戏档或自定义应用规则按 rules.conf 分核</span>
-        </div>
-        <label class="cos-switch"><input type="checkbox" data-key="thread_opt" aria-label="线程归位" checked><i></i></label>
-      </div>
-      <div class="list-row">
-        <div class="row-copy">
-          <span class="row-title">应用启动放开</span>
-          <span class="row-sub">切换前台应用时触发 SCX 首帧保底并放开 3 秒上限</span>
-        </div>
-        <label class="cos-switch"><input type="checkbox" data-key="launch_boost" aria-label="应用启动放开" checked><i></i></label>
-      </div>
-      <div class="list-row">
-        <div class="row-copy">
-          <span class="row-title">关闭厂商触控加速</span>
-          <span class="row-sub">默认保留厂商输入加速；仅省电对比实验时开启</span>
-        </div>
-        <label class="cos-switch"><input type="checkbox" data-key="kill_boost" aria-label="关闭厂商触控加速"><i></i></label>
-      </div>
-      <div class="list-row">
-        <div class="row-copy">
-          <span class="row-title">I/O 轻度调优</span>
-          <span class="row-sub">对 UFS 块设备设预读 256KB 并关闭非必要 I/O 统计，缩短队列延迟</span>
-        </div>
-        <label class="cos-switch"><input type="checkbox" data-key="io_tune" aria-label="I/O 轻度调优"><i></i></label>
-      </div>
-    </section>
-
-    <div class="sec-hd"><span>GPU 渲染属性（一次性内存态）</span></div>
-    <section class="surface list-card">
-      <div class="list-row">
-        <div class="row-copy">
-          <span class="row-title">Adreno 取消后端核心亲和</span>
-          <span class="row-sub" id="propAdrenoSub">debug.adreno.disable_backend_affinity · 默认关闭（交由调度器自由迁移，可能略增功耗）</span>
-        </div>
-        <label class="cos-switch"><input type="checkbox" data-key="prop_adreno_no_aff" aria-label="Adreno 取消后端核心亲和"><i></i></label>
-      </div>
-    </section>
-    <div class="surface tip-banner">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 10v6M12 7h.01"/></svg>
-      <p>该属性通过纯内存 <code>resetprop -n</code> 一次性注入（绝不改系统分区、不写 <code>persist.*</code>），点击「还原频率与参数」或卸载模块后自动删回原厂状态。</p>
-    </div>
   </section>
 
   <!-- ================= Tab 3：应用策略 ================= -->
@@ -385,28 +346,13 @@
 
     <section class="surface list-card app-list" id="appList"></section>
 
-    <div class="sec-hd"><span>核心分配规则（corealloc.conf）</span></div>
+    <div class="sec-hd"><span>当前核心分配配置（corealloc.conf）</span></div>
     <section class="surface pad-card">
-      <div class="ca-editor" id="caEditor">
-        <div class="ca-inputs">
-          <input id="caAddPkg" class="ca-input" type="text" placeholder="包名或 *（如 com.tencent.mm）" autocomplete="off" aria-label="规则包名">
-          <input id="caAddThread" class="ca-input" type="text" placeholder="线程模式（可选：RenderThread / top1:Thread- / top2:Thread-）" autocomplete="off" aria-label="线程模式">
-          <div class="ca-target-row">
-            <input id="caAddTarget" class="ca-input" type="text" placeholder="目标核（perf / low / prime / prime1 / auto）" value="perf" autocomplete="off" aria-label="目标核心">
-            <button class="pill-mini primary" id="caAddBtn" type="button">添加规则</button>
-          </div>
-        </div>
-        <div id="caRulesList" class="rules-list">读取中…</div>
-      </div>
-    </section>
-
-    <div class="sec-hd"><span>线程归位规则</span></div>
-    <section class="surface code-card deferred-block">
-      <div id="rulesView" class="rules-list">读取中…</div>
+      <div id="caRulesList" class="rules-list">读取中…</div>
     </section>
     <div class="surface tip-banner">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 10v6M12 7h.01"/></svg>
-      <p>为单个应用指定策略后，该应用将优先执行独立规则（白名单机制）；选「跟随场景」即恢复自动调度。</p>
+      <p>点击任意应用可单独指定场景模式、软甜点偏好或 Scene 风格物理 CPU 核心集合（整进程级 cpuset，零线程规则冲突）。</p>
     </div>
   </section>
 
@@ -425,8 +371,16 @@
       <button class="list-row action-row" id="btnRestore" type="button">
         <span class="act-ico red"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg></span>
         <div class="row-copy">
-          <span class="row-title">还原频率与参数</span>
-          <span class="row-sub">立刻卸载 sched_ext、还原调速器、频率上限与核心分配租约</span>
+          <span class="row-title">还原全部调度参数</span>
+          <span class="row-sub">立刻卸载 sched_ext、还原调速器、uclamp 与 cpuset 核心分配并停用</span>
+        </div>
+        <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </button>
+      <button class="list-row action-row" id="btnHub" type="button">
+        <span class="act-ico blue"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v5M12 17v5M2 12h5M17 12h5"/></svg></span>
+        <div class="row-copy">
+          <span class="row-title">调度中枢遥测 (Hub)</span>
+          <span class="row-sub">当前甜点档位、前台/关键线程负载、饥饿速率与软目标频点</span>
         </div>
         <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
       </button>
@@ -441,8 +395,8 @@
       <button class="list-row action-row" id="btnCoreAlloc" type="button">
         <span class="act-ico blue"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M9 9h6v6H9zM9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg></span>
         <div class="row-copy">
-          <span class="row-title">核心分配遥测</span>
-          <span class="row-sub">活跃租约、隔离 cpuset、停放核过滤与规则命中诊断</span>
+          <span class="row-title">Scene 核心分配遥测</span>
+          <span class="row-sub">全局 4 分组 cpuset、活跃应用进程租约与停放核过滤</span>
         </div>
         <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
       </button>
@@ -450,7 +404,7 @@
         <span class="act-ico green"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg></span>
         <div class="row-copy">
           <span class="row-title">环境诊断</span>
-          <span class="row-sub">拓扑、调速器、hmbird、fqm 限频归因、sched_ext 与核心分配全量检测</span>
+          <span class="row-sub">拓扑、调速器、中枢、hmbird、fqm 归因、sched_ext 与核心分配全量检测</span>
         </div>
         <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
       </button>
@@ -477,9 +431,9 @@
     <section class="surface about-card">
       <div class="about-top">
         <b>羽量调校 · FeatherTune</b>
-        <span class="badge on">v5.0.1</span>
+        <span class="badge on">v6.0.0</span>
       </div>
-      <p class="hint">面向 Snapdragon SM8850（一加 15 等）的 Linux 6.12 sched_ext 主调度与异构核能效优化模块：内置定制 CO-RE BPF 调度器 scx_feather（4 级 vtime DSQ + 紧凑装箱 + schedutil 闭环 + 5s 看门狗），支持一加风驰游戏/相机自动让渡与非 SCX 环境 WALT/EAS 无损回退；与独立充电项目 OP15Charge 零冲突无缝共存。</p>
+      <p class="hint">面向 Snapdragon SM8850（一加 15 等）的零硬限频三支柱调度模块：动态负载调度中枢（四档甜点迟滞状态机 + 饥饿占比护栏）+ 弹性 Linux 6.12 sched_ext 调度器 scx_feather + Scene 风格 CPU 核心分配（全局 4 分组与单应用整进程 cpuset）。支持一加风驰游戏/相机自动让渡与非 SCX 环境 WALT/EAS 无损回退；与独立充电项目 OP15Charge 零冲突无缝共存。</p>
       <p class="hint">兼容 Android 15–17 · KernelSU / SukiSU / APatch / Magisk · 元模块环境<br>控制通道：原生内核接口（本地 0600 UNIX Socket，零网络端口）· 日志：<code>/data/adb/feather/feather.md</code></p>
     </section>
   </section>
@@ -527,42 +481,26 @@
     </div>
     <div id="sheetCustom" class="hidden sheet-sliders">
       <div class="slider-block compact">
-        <div class="slider-top"><span class="row-sub">性能簇上限</span><b class="slider-val" id="vPerf">100%</b></div>
-        <input class="cos-range" type="range" id="sPerf" min="30" max="100" step="1" value="100" aria-label="性能簇上限">
+        <div class="slider-top"><span class="row-sub">性能簇软甜点目标（零硬限频）</span><b class="slider-val" id="vPerf">100%</b></div>
+        <input class="cos-range" type="range" id="sPerf" min="32" max="100" step="1" value="100" aria-label="性能簇软甜点目标">
       </div>
       <div class="slider-block compact">
-        <div class="slider-top"><span class="row-sub">超大核上限</span><b class="slider-val" id="vPrime">100%</b></div>
-        <input class="cos-range" type="range" id="sPrime" min="30" max="100" step="1" value="100" aria-label="超大核上限">
-      </div>
-      <div class="slider-block compact">
-        <div class="slider-top"><span class="row-sub">频率地板</span><b class="slider-val" id="vFloor">0%</b></div>
-        <input class="cos-range" type="range" id="sFloor" min="0" max="80" step="1" value="0" aria-label="频率地板">
-      </div>
-      <div class="list-row tight">
-        <div class="row-copy"><span class="row-title">套用线程归位规则</span><span class="row-sub">按 rules.conf 为该应用分核</span></div>
-        <label class="cos-switch"><input type="checkbox" id="sThreads" aria-label="套用线程归位规则" checked><i></i></label>
+        <div class="slider-top"><span class="row-sub">超大核软甜点目标（零硬限频）</span><b class="slider-val" id="vPrime">100%</b></div>
+        <input class="cos-range" type="range" id="sPrime" min="32" max="100" step="1" value="100" aria-label="超大核软甜点目标">
       </div>
     </div>
     <div class="sheet-core-block">
       <div class="sheet-core-head">
-        <span class="row-title">核心分配</span>
-        <span class="row-sub" id="sheetCoreHint">跟随系统</span>
+        <span class="row-title">Scene 物理核心分配（整进程 cpuset）</span>
+        <span class="row-sub" id="sheetCoreHint">跟随全局</span>
       </div>
-      <div class="cos-seg compact" id="sheetCoreSeg" data-count="5">
-        <span class="seg-thumb" aria-hidden="true"></span>
-        <button class="on" data-ca="follow" type="button">跟随</button>
-        <button data-ca="perf" type="button">性能核</button>
-        <button data-ca="low" type="button">低功耗</button>
-        <button data-ca="prime" type="button">超大核</button>
-        <button data-ca="auto" type="button">自动</button>
+      <div class="preset-chips" id="sheetCoreQuick">
+        <button class="preset-chip" data-ca-quick="clear" type="button">跟随全局</button>
+        <button class="preset-chip" data-ca-quick="0-7" type="button">全核 0-7</button>
+        <button class="preset-chip" data-ca-quick="0-5" type="button">性能簇 0-5</button>
+        <button class="preset-chip" data-ca-quick="0-3" type="button">低4核 0-3</button>
       </div>
-      <div class="sheet-preset-wrap">
-        <div class="sheet-core-head">
-          <span class="row-sub">一键引擎预设（按需选用）</span>
-          <span class="row-sub" id="sheetPresetHint">风驰游戏默认交还原厂</span>
-        </div>
-        <div class="preset-chips" id="sheetPresetBar"></div>
-      </div>
+      <div class="core-grid" id="sheetCoreGrid"></div>
     </div>
     <div class="sheet-foot">
       <span class="row-sub">改动立即生效，无需重启守护进程</span>
@@ -575,8 +513,8 @@
 <div class="sheet hidden" id="restoreSheet" role="dialog" aria-modal="true" aria-labelledby="restoreSheetTitle">
   <div class="sheet-card">
     <div class="sheet-handle"></div>
-    <div class="sheet-head"><b id="restoreSheetTitle">确认还原全部频率与参数？</b></div>
-    <p class="sheet-desc" id="restoreSheetMsg">将立刻卸载 sched_ext、还原调速器与频率上限、释放核心分配租约与一次性内存属性并停用模块；后续可在顶部胶囊一键恢复启用。</p>
+    <div class="sheet-head"><b id="restoreSheetTitle">确认还原全部调度参数？</b></div>
+    <p class="sheet-desc" id="restoreSheetMsg">将立刻卸载 sched_ext、还原原厂调速器、uclamp 与全部 Scene 核心分配 cpuset 租约并停用模块；后续可在顶部胶囊一键恢复启用。</p>
     <div class="sheet-actions">
       <button class="cos-btn danger full" id="btnRestoreAll" type="button">确认还原并停用模块</button>
       <button class="cos-btn ghost full" id="btnRestoreCancel" type="button">取消</button>

@@ -13,7 +13,7 @@ use crate::cfg::*;
 use crate::state::{st, APP_VC, APP_VER};
 use crate::topo::*;
 use crate::util::*;
-use crate::{freq, hmbird, icon, journal, policy, tune};
+use crate::{hmbird, hub, journal, policy, tune};
 
 fn b(v: bool) -> i32 {
     v as i32
@@ -26,8 +26,8 @@ fn pol_max(idx: isize) -> i64 {
 /// 核心状态（WebUI 依赖这些键名；先收集外部派生读数再只读借用 st()，彻底消除重叠 &mut 别名 UB）
 pub fn core_status() -> String {
     let (ip, ipr, pol_n) = (st().idx_perf, st().idx_prime, st().pol.len());
-    let cap_p = freq::cap_khz(ip);
-    let cap_pr = freq::cap_khz(ipr);
+    let cap_p = hub::soft_target_khz(ip);
+    let cap_pr = hub::soft_target_khz(ipr);
     let max_p = pol_max(ip);
     let max_pr = pol_max(ipr);
     let gov_p = gov_of(ip);
@@ -38,10 +38,9 @@ pub fn core_status() -> String {
         hmbird::live()
     };
     let uclamp_act = tune::uclamp_touched();
+    let hub_s = hub::status_lines();
     let scx_s = crate::scx::status_lines();
     let ca_s = crate::corealloc::status_lines();
-    let props_s = crate::props::status_lines();
-    let oplus_s = tune::oplus_status_lines();
     let batt_status_live = battery_status();
 
     let s = &*st();
@@ -79,20 +78,15 @@ pub fn core_status() -> String {
     kv("batt_status", batt_status);
     kv("cap_perf", cap_p.to_string());
     kv("cap_prime", cap_pr.to_string());
-    kv("cap_perf_pct", s.rt.cap_pct.0.to_string());
-    kv("cap_prime_pct", s.rt.cap_pct.1.to_string());
+    kv("cap_perf_pct", s.hub.decision.soft_pct.0.to_string());
+    kv("cap_prime_pct", s.hub.decision.soft_pct.1.to_string());
     kv("max_perf", max_p.to_string());
     kv("max_prime", max_pr.to_string());
     kv("gov_perf", gov_p);
     kv("gov_prime", gov_pr);
     kv("hmbird", b(s.hm.present).to_string());
     kv("hmbird_live", b(hm_live).to_string());
-    kv("hmbird_tuned", b(s.hm.tuned).to_string());
-    kv("threads", s.hm.threads_pinned.to_string());
     kv("uclamp_active", b(uclamp_act).to_string());
-    kv("boost_killed", s.boost.killed.to_string());
-    kv("boost_probed", s.boost.probed.to_string());
-    kv("boost_mode", s.boost.mode.to_string());
     kv("touch_dev", b(s.input.touch_ok).to_string());
     kv("key_dev", b(s.input.key_ok).to_string());
     kv("inotify", b(s.ev.ok).to_string());
@@ -103,19 +97,15 @@ pub fn core_status() -> String {
     kv("cfg_mode", c.mode.clone());
     kv("cfg_intensity", c.intensity.to_string());
     kv("cfg_auto_game", c.auto_game.to_string());
-    kv("cfg_thread_opt", c.thread_opt.to_string());
     kv("cfg_screen_off", c.screen_off_saver.to_string());
     kv("cfg_touch_aware", c.touch_aware.to_string());
-    kv("cfg_kill_boost", c.kill_boost.to_string());
-    kv("cfg_io", c.io_tune.to_string());
     kv("cfg_launch_boost", c.launch_boost.to_string());
     kv("cfg_game_mode", c.game_mode.clone());
     kv("cfg_log_level", c.log_level.to_string());
     kv("version", APP_VER.to_string());
+    o.push_str(&hub_s);
     o.push_str(&scx_s);
     o.push_str(&ca_s);
-    o.push_str(&props_s);
-    o.push_str(&oplus_s);
     o
 }
 
@@ -125,6 +115,10 @@ fn volatile(line: &str) -> bool {
         "uptime=",
         "updated=",
         "interactive=",
+        "hub_fg_load=",
+        "hub_crit_load=",
+        "hub_heavy=",
+        "hub_starve_rate=",
         "scx_headroom=",
         "scx_skin_mc=",
         "scx_cpu_mc=",
@@ -238,25 +232,18 @@ fn cmd_doctor() -> String {
     for i in 0..st().pol.len() {
         let p = st().pol[i].clone();
         o.push_str(&format!(
-            "{}: gov={} cur={} max_eff={} min_eff={} req_max={} req_min={}\n",
+            "{}: gov={} cur={} max_eff={} min_eff={} (no_hard_clamp)\n",
             p.name,
             gov_of(i as isize),
             cur_freq(i as isize),
             cur_max(i as isize),
             cur_min(i as isize),
-            st().req_max.get(i).copied().unwrap_or(0),
-            st().req_min.get(i).copied().unwrap_or(0)
         ));
     }
     let walt = format!("{}/sys/walt", st().p.proc_);
     let w = |n: &str| rdline(&format!("{}/{}", walt, n)).unwrap_or("-".into());
     o.push_str(&format!("walt={} upmigrate={} downmigrate={} input_boost_ms={} sched_boost_on_input={}\n", b(is_dir(&walt)), w("sched_upmigrate"), w("sched_downmigrate"), w("input_boost_ms"), w("sched_boost_on_input")));
-    o.push_str(&format!("hmbird present={} live={} tuned={} scx_ops={}\n", b(st().hm.present), b(hmbird::live()), b(st().hm.tuned), hmbird::scx_ops()));
-    for k in ["coefficient", "perf_high_ratio", "cpus_reserved", "frame_per_sec", "heavy_boost"] {
-        if let Some(v) = rdline(&format!("{}/{}", st().p.hm, k)) {
-            o.push_str(&format!("  {}={}\n", k, v));
-        }
-    }
+    o.push_str(&format!("hmbird present={} live={} scx_ops={}\n", b(st().hm.present), b(hmbird::live()), hmbird::scx_ops()));
     for g in tune::GROUPS {
         let p = format!("{}/{}/cpu.uclamp.max", st().p.cpuctl, g);
         let cs = format!("{}/{}/{}", st().p.cpuset, g, st().p.cset_node);
@@ -270,31 +257,16 @@ fn cmd_doctor() -> String {
     for (pid, pkg, adj) in st().fg.cands.clone() {
         o.push_str(&format!("  cand pid={} adj={} {}{}\n", pid, adj, pkg, if is_game(&pkg) { " [game]" } else { "" }));
     }
-    o.push_str("boost nodes:\n");
-    for p in tune::boost_targets() {
-        if exists(&p) {
-            o.push_str(&format!("  {} = {} ({})\n", p, rdline(&p).unwrap_or("?".into()), if writable(&p) { "rw" } else { "ro" }));
-        }
-    }
     o.push_str(&format!("journal entries={}\n", st().journal.len()));
     for e in st().journal.iter().take(20) {
         o.push_str(&format!("  {} <= {}\n", e.path, e.orig));
     }
-    o.push_str(&format!("rules={} games={} apps={}\n", st().rules.len(), st().games.len(), st().apps.len()));
-    for (i, r) in st().rules.iter().take(12).enumerate() {
-        o.push_str(&format!("  rule{}: {} | {} | {}\n", i, r.pkg, r.pat, r.target));
-    }
-    if st().hm.present {
-        let me = unsafe { getpid() } as i64;
-        for (n, v) in [("prefer_cluster", "0x1"), ("prefer_cpu", "0x1"), ("prefer_preempt", "1")] {
-            o.push_str(&format!("selftest {}={}\n", n, if hmbird::selftest(n, v, me) { "ok" } else { "FAIL" }));
-        }
-    }
+    o.push_str(&format!("games={} apps={}\n", st().games.len(), st().apps.len()));
     o.push_str(&format!("battery={}% {} temp={}\n", battery_cap(), battery_status(), battery_temp()));
+    o.push_str(&hub::doctor_lines());
     o.push_str(&crate::scx::doctor_lines());
     o.push_str(&crate::corealloc::doctor_lines());
-    o.push_str(&crate::props::doctor_lines());
-    o.push_str(&tune::oplus_doctor_lines());
+    o.push_str(&tune::fqm_doctor_lines());
     let pid = rdnum(&st().p.pid);
     o.push_str(&format!("daemon pid={} alive={}\n", pid.max(0), b(pid_alive(pid))));
     o
@@ -371,8 +343,8 @@ fn cmd_apps(args: &[&str], pre_pkgs: Option<&[String]>) -> String {
             return "err=bad_mode\n".into();
         }
         let num = |i: usize, d: i32| args.get(i).map(|s| atoi_safe(s, d)).unwrap_or(d);
-        let (pp, pr, fl, th) = (num(4, 100).clamp(20, 100), num(5, 100).clamp(20, 100), num(6, 0).clamp(0, 95), num(7, 1).clamp(0, 1));
-        let line = format!("{} {} {} {} {} {}", pkg, mode, pp, pr, fl, th);
+        let (pp, pr) = (num(4, 100).clamp(32, 100), num(5, 100).clamp(32, 100));
+        let line = format!("{} {} {} {}", pkg, mode, pp, pr);
         if !rewrite_lines(&papps, first_is, if mode == "follow" { None } else { Some(line) }) {
             return "err=write\n".into();
         }
@@ -381,7 +353,7 @@ fn cmd_apps(args: &[&str], pre_pkgs: Option<&[String]>) -> String {
         if st().daemon {
             apply_now();
         }
-        return format!("ok=app:{} mode={} perf={} prime={} floor={} thr={}\n", pkg, mode, pp, pr, fl, th);
+        return format!("ok=app:{} mode={} perf={} prime={}\n", pkg, mode, pp, pr);
     }
     // apps [list]：优先使用服务线程预取的 pm 包名表（避免主线程阻塞 10s），离线 CLI 回退同步执行
     let mut out = String::new();
@@ -423,23 +395,6 @@ fn cmd_apps(args: &[&str], pre_pkgs: Option<&[String]>) -> String {
     out
 }
 
-fn cmd_boost() -> String {
-    let mut out = String::new();
-    let walt = format!("{}/sys/walt", st().p.proc_);
-    if let Ok(rd) = fs::read_dir(&walt) {
-        let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.contains("boost")).collect();
-        names.sort();
-        out.push_str(&format!("walt_boost_nodes={}\n", names.join(",")));
-    }
-    out.push_str(&format!("kill_boost={} killed={} probed={} mode={}\n", st().c.kill_boost, st().boost.killed, st().boost.probed, st().boost.mode));
-    for p in tune::boost_targets() {
-        if exists(&p) {
-            out.push_str(&format!("{}\n  val={} writable={}\n", p, rdline(&p).unwrap_or("-".into()), b(writable(&p))));
-        }
-    }
-    out
-}
-
 /// 守护进程内：立即按当前配置重新求值并应用（跳过迟滞）
 fn apply_now() -> String {
     if !st().daemon {
@@ -448,11 +403,16 @@ fn apply_now() -> String {
     st().rt.cfg_changed = true;
     let now = Instant::now();
     policy::evaluate(now, true);
-    crate::props::sync(false);
     crate::scx::sync(now, false);
     crate::corealloc::tick(now);
     state_write(true);
-    format!("applied={} perf={} prime={}\n", st().rt.cur, freq::cap_khz(st().idx_perf), freq::cap_khz(st().idx_prime))
+    format!(
+        "applied={} tier={} perf={} prime={}\n",
+        st().rt.cur,
+        st().hub.decision.tier.name(),
+        hub::soft_target_khz(st().idx_perf),
+        hub::soft_target_khz(st().idx_prime)
+    )
 }
 
 pub fn run_cmd(line: &str) -> String {
@@ -464,14 +424,12 @@ pub fn run_cmd_with_pkgs(line: &str, pre_pkgs: Option<&[String]>) -> String {
     let Some(&cmd) = args.first() else { return "err=empty\n".into() };
     cfg_load();
     games_load();
-    rules_load();
     crate::corealloc::load_rules();
     apps_load();
     labels_load();
     match cmd {
         "status" => cmd_status(),
         "doctor" | "probe" => cmd_doctor(),
-        "rules" => fs::read_to_string(&st().p.rules).unwrap_or_default(),
         "apply" => apply_now(),
         "mode" => match args.get(1) {
             Some(m) => match cfg_set("mode", m) {
@@ -516,38 +474,38 @@ pub fn run_cmd_with_pkgs(line: &str, pre_pkgs: Option<&[String]>) -> String {
                 if !pkg_ok(p) {
                     "err=bad_pkg\n".into()
                 } else if let Some(a) = st().apps.iter().find(|a| a.pkg == *p) {
-                    format!(
-                        "found=1\npkg={}\nmode={}\nperf={}\nprime={}\nfloor={}\nthreads={}\n",
-                        a.pkg, a.mode, a.perf, a.prime, a.floor, a.threads
-                    )
+                    format!("found=1\npkg={}\nmode={}\nperf={}\nprime={}\n", a.pkg, a.mode, a.perf, a.prime)
                 } else {
                     "found=0\n".into()
                 }
             }
-            None => st().apps.iter().map(|a| format!("{}|{}|{}|{}|{}|{}\n", a.pkg, a.mode, a.perf, a.prime, a.floor, a.threads)).collect(),
+            None => st().apps.iter().map(|a| format!("{}|{}|{}|{}\n", a.pkg, a.mode, a.perf, a.prime)).collect(),
         },
         "labels" => st().labels.iter().map(|l| format!("{}={}\n", l.pkg, l.name)).collect(),
-        "icon" => match args.get(1) {
-            Some(p) => match icon::icon_get(p, matches!(args.get(2), Some(&"force") | Some(&"1") | Some(&"-f"))) {
-                Some(path) => format!("ok={}\n", path),
-                None => "err=no_icon\n".into(),
-            },
-            None => "err=missing_pkg\n".into(),
-        },
+        "hub" => hub::doctor_lines(),
         "scx" => crate::scx::doctor_lines(),
         "corealloc" => match args.get(1).copied().unwrap_or("status") {
             "status" | "doctor" => crate::corealloc::doctor_lines(),
             "rules" => crate::corealloc::cmd_rules_raw(),
-            "presets" => crate::corealloc::cmd_presets_list(),
-            "preset" => match (args.get(2).copied(), args.get(3).copied()) {
-                (Some(p), Some(id)) => {
-                    let r = crate::corealloc::cmd_apply_preset(p, id);
+            "group" => match (args.get(2).copied(), args.get(3).copied()) {
+                (Some(g), Some(s)) => {
+                    let r = crate::corealloc::cmd_set_group(g, s);
                     if st().daemon && r.starts_with("ok=") {
                         apply_now();
                     }
                     r
                 }
                 _ => "err=usage\n".into(),
+            },
+            "preset" => match args.get(2).copied() {
+                Some(id) => {
+                    let r = crate::corealloc::cmd_apply_preset(id);
+                    if st().daemon && r.starts_with("ok=") {
+                        apply_now();
+                    }
+                    r
+                }
+                None => "err=usage\n".into(),
             },
             "app" => match args.get(2).copied() {
                 Some(p) => crate::corealloc::cmd_app_info(p),
@@ -563,29 +521,8 @@ pub fn run_cmd_with_pkgs(line: &str, pre_pkgs: Option<&[String]>) -> String {
                 }
                 _ => "err=usage\n".into(),
             },
-            "add" => match args.get(2).copied() {
-                Some(rule) => {
-                    let r = crate::corealloc::cmd_add_rule(rule);
-                    if st().daemon && r.starts_with("ok=") {
-                        apply_now();
-                    }
-                    r
-                }
-                None => "err=usage\n".into(),
-            },
-            "del" => match args.get(2).copied() {
-                Some(rule) => {
-                    let r = crate::corealloc::cmd_del_rule(rule);
-                    if st().daemon && r.starts_with("ok=") {
-                        apply_now();
-                    }
-                    r
-                }
-                None => "err=usage\n".into(),
-            },
             _ => "err=usage\n".into(),
         },
-        "boost" => cmd_boost(),
         "masks" => masks_lines(),
         "journal" => {
             if !st().daemon {

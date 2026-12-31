@@ -878,6 +878,7 @@
     --seg-idx: 0;
     --seg-n: 5;
   }
+  .cos-seg[data-count="2"] { --seg-n: 2; }
   .cos-seg[data-count="3"] { --seg-n: 3; }
   .cos-seg[data-count="4"] { --seg-n: 4; }
   .cos-seg[data-count="5"] { --seg-n: 5; }
@@ -1220,6 +1221,66 @@
     grid-column: 1 / -1;
     color: var(--text);
     word-break: break-word;
+  }
+
+  /* ---- Scene 风格物理 CPU 核心点选器 ---- */
+  .core-groups-box {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 12px;
+  }
+  .core-group-row {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 11px;
+    border-radius: 13px;
+    background: var(--surface-tint);
+  }
+  .core-group-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .core-group-head code {
+    font-size: 11px;
+    color: var(--accent);
+    background: var(--surface);
+    padding: 1px 7px;
+    border-radius: var(--r-pill);
+  }
+  .core-grid {
+    display: grid;
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+    gap: 5px;
+    margin-top: 6px;
+  }
+  .core-btn {
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    padding: 6px 0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    font-weight: 700;
+    text-align: center;
+    background: var(--surface);
+    color: var(--mute);
+    cursor: pointer;
+    transition: transform 0.12s var(--ease-spring), background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  }
+  .core-btn:active { transform: scale(0.92); }
+  .core-btn.on {
+    background: var(--accent);
+    color: #fff;
+    border-color: transparent;
+  }
+  .core-btn.prime.on {
+    background: var(--red);
+    color: #fff;
+    border-color: transparent;
   }
   .about-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
   .about-top b { font-size: 15.5px; }

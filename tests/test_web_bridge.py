@@ -33,7 +33,7 @@ class ControlSocketAndLogTests(unittest.TestCase):
         cls.data.mkdir()
         subprocess.run(['sh', str(ROOT / 'tests/mkfake.sh'), str(cls.fake)], check=True,
                        stdout=subprocess.DEVNULL)
-        for name in ('config.ini', 'games.conf', 'rules.conf', 'corealloc.conf'):
+        for name in ('config.ini', 'games.conf', 'corealloc.conf'):
             shutil.copyfile(ROOT / 'module/etc' / name, cls.data / name)
         # 故意放入一个旧版遗留 webui.token，验证守护进程启动自动清理
         (cls.data / 'webui.token').write_text('a' * 64 + '\n')
@@ -43,7 +43,7 @@ class ControlSocketAndLogTests(unittest.TestCase):
             script = fakebin / name
             script.write_text('#!/bin/sh\nexit 0\n')
             script.chmod(0o755)
-        cls.binary = Path(os.environ.get('FEATHER_TEST_BIN', cls.base / 'feather'))
+        cls.binary = Path(os.environ.get('FEATHER_TEST_BIN') or (cls.base / 'feather'))
         if not os.environ.get('FEATHER_TEST_BIN'):
             rustc = shutil.which('rustc') or str(Path.home() / '.cargo/bin/rustc')
             subprocess.run([rustc, '--edition', '2021', '-O', str(ROOT / 'rust/main.rs'),
@@ -135,7 +135,7 @@ class ControlSocketAndLogTests(unittest.TestCase):
         self.assertNotIn('err=', self.sock_cmd('set intensity 71'))
         self.assertRegex((self.data / 'config.ini').read_text(), r'(?m)^intensity=71$')
         for cmd in ('mode battery', 'apply', 'pkg add com.test.allowed',
-                    'pkg del com.test.allowed', 'apps', 'labels', 'doctor', 'scx', 'rules'):
+                    'pkg del com.test.allowed', 'apps', 'labels', 'doctor', 'hub', 'scx'):
             out = self.sock_cmd(cmd)
             self.assertNotIn('err=', out, (cmd, out))
 
@@ -155,26 +155,25 @@ class ControlSocketAndLogTests(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 3.5)
         self.assertIn('v', self.sock_cmd('version'))
 
-    def test_04_removed_charging_and_adpf_commands_rejected(self):
-        for cmd in ('charge', 'chglog', 'power', 'restore-sched', 'adpf'):
+    def test_04_removed_legacy_commands_rejected(self):
+        for cmd in ('charge', 'chglog', 'power', 'restore-sched', 'adpf', 'rules', 'boost', 'icon'):
             out = self.sock_cmd(cmd)
             self.assertIn('err=unknown_cmd', out, (cmd, out))
 
-    def test_05_apprule_and_corealloc_crud_over_socket(self):
+    def test_05_apprule_and_scene_corealloc_crud_over_socket(self):
         self.assertIn('found=0', self.sock_cmd('apprule com.test.custom'))
-        self.assertIn('ok=app:com.test.custom', self.sock_cmd('app set com.test.custom custom 78 64 25 0'))
+        self.assertIn('ok=app:com.test.custom', self.sock_cmd('app set com.test.custom custom 78 64'))
         info = self.sock_cmd('apprule com.test.custom')
         self.assertIn('found=1', info)
         self.assertIn('perf=78', info)
         self.assertIn('prime=64', info)
-        self.assertIn('floor=25', info)
-        self.assertIn('threads=0', info)
         self.sock_cmd('app del com.test.custom')
 
-        self.assertIn('err=bad_rule', self.sock_cmd('corealloc add *=low'))
-        self.assertIn('ok=added:com.test.a=perf', self.sock_cmd('corealloc add com.test.a=perf'))
-        self.assertIn('mode=perf', self.sock_cmd('corealloc app com.test.a'))
-        self.assertIn('ok=deleted:com.test.a=perf', self.sock_cmd('corealloc del com.test.a=perf'))
+        self.assertIn('err=bad_pkg', self.sock_cmd('corealloc set * 0-3'))
+        self.assertIn('ok=app:com.test.a=0-5', self.sock_cmd('corealloc set com.test.a 0-5'))
+        self.assertIn('cpus=0-5', self.sock_cmd('corealloc app com.test.a'))
+        self.assertIn('ok=cleared:com.test.a', self.sock_cmd('corealloc set com.test.a clear'))
+        self.assertIn('ok=preset:balanced', self.sock_cmd('corealloc preset balanced'))
 
     def test_06_markdown_log_structure_and_tail_command(self):
         md_path = self.data / 'feather.md'
@@ -363,31 +362,29 @@ function make(search = '') {
   const h = make();
   h.run("TRANSPORT='exec';");
   const execLog = [];
-  let presetApplied = false;
   h.context.window.ksu = {
     exec(cmd, opts, cb) {
       execLog.push(cmd);
-      if (cmd.includes("'rules'")) h.context.window[cb](0, '* GameThread prime1+preempt\n', '');
-      else if (cmd.includes("'apprule'")) h.context.window[cb](0, 'found=1\nmode=custom\nperf=77\nprime=63\nfloor=22\nthreads=0\n', '');
-      else if (cmd.includes("'preset'") && cmd.includes("'ue_render'")) { presetApplied = true; h.context.window[cb](0, 'ok=preset:com.tencent.tmgp.dfm:ue_render:3\n', ''); }
-      else if (cmd.includes("'corealloc'") && cmd.includes("'app'") && cmd.includes("'com.tencent.tmgp.dfm'")) {
-        h.context.window[cb](0, presetApplied
-          ? 'found=1\npkg=com.tencent.tmgp.dfm\nmode=perf\nspec=perf\nthread_rules=2\nsuggested=ue_render\npreset=ue_render\n'
-          : 'found=0\npkg=com.tencent.tmgp.dfm\nmode=follow\nspec=\nthread_rules=0\nsuggested=ue_render\npreset=\n', '');
-      } else h.context.window[cb](0, 'ok=done\n', '');
+      if (cmd.includes("'apprule'")) h.context.window[cb](0, 'found=1\nmode=custom\nperf=77\nprime=63\n', '');
+      else if (cmd.includes("'corealloc'") && cmd.includes("'app'")) h.context.window[cb](0, 'found=1\npkg=com.tencent.tmgp.dfm\ncpus=0-5\nmask=0x3f\n', '');
+      else h.context.window[cb](0, 'ok=done\n', '');
     }
   };
-  await h.run('loadRules()');
-  assert(execLog.some(c => c.includes("'rules'")));
-  h.run("appListCache=[{pkg:'com.tencent.tmgp.dfm',mode:'follow',game:true,label:'三角洲行动'}]; openSheet('com.tencent.tmgp.dfm');");
+  // Scene 风格 8 核位图转换与单应用核心点选器
+  assert.equal(h.run("maskToCpuList(parseCpuMask('0-5'))"), '0-5');
+  assert.equal(h.run("maskToCpuList(parseCpuMask('0-1,6-7'))"), '0-1,6-7');
+  h.run("appListCache=[{pkg:'com.tencent.tmgp.dfm',mode:'custom',game:true,label:'三角洲行动'}]; openSheet('com.tencent.tmgp.dfm');");
   await new Promise(r => setImmediate(r));
-  const recChip = h.nodes.get('#sheetPresetBar').children.find(c => c.dataset.preset === 'ue_render');
-  assert(recChip && recChip.className.includes('rec'));
-  await recChip.listeners.click();
-  await new Promise(r => setImmediate(r));
-  assert(execLog.some(c => c.includes("'ue_render'")));
+  assert.equal(h.nodes.get('#sPerf').value, '77');
+  assert.equal(h.nodes.get('#sPrime').value, '63');
+  assert.equal(h.nodes.get('#sheetCoreGrid').children.length, 8);
+  assert(h.nodes.get('#sheetCoreHint').textContent.includes('0-5'));
+  // 点选 C6 追加 6 号核 -> 保存发出 corealloc set com.tencent.tmgp.dfm 0-6
+  h.nodes.get('#sheetCoreGrid').children[6].listeners.click();
+  await h.nodes.get('#sheetClose').listeners.click();
+  assert(execLog.some(c => c.includes("'corealloc'") && c.includes("'0-6'")));
 
-  console.log('PASS WebUI zero-TCP pure ksu.exec channel, Markdown visual log rendering, shell quoting, timeouts/cleanup, ColorOS 17 4-tab UI, corealloc presets and DOM XSS safety');
+  console.log('PASS WebUI zero-TCP pure ksu.exec channel, Markdown visual log rendering, Hub telemetry, Scene 8-core picker, and DOM XSS safety');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 '''
 

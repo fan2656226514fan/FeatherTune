@@ -1,7 +1,7 @@
 // ============================================================================
-//  state.rs —— 全局状态
+//  state.rs —— 全局状态（v6.0 零硬限频三支柱 + Scene 风格核心分配）
 //
-//  守护进程是单线程事件循环，所有入口（tick、socket、HTTP、inotify、输入事件）
+//  守护进程是单线程事件循环，所有入口（tick、socket、inotify、输入事件）
 //  都在同一线程串行执行，因此用一个全局 State + st() 访问，不加锁。
 //  不变量：任何代码都不能跨线程调用 st()。
 // ============================================================================
@@ -10,11 +10,9 @@
 use std::fs::File;
 use std::time::Instant;
 
-pub const APP_VER: &str = "v5.0.1";
-pub const APP_VC: i32 = 50001;
+pub const APP_VER: &str = "v6.0.0";
+pub const APP_VC: i32 = 60000;
 pub const MAX_POL: usize = 8;
-pub const MAX_RULES: usize = 64;
-pub const MAX_SEEN: usize = 4096;
 pub const MAX_APPS: usize = 256;
 pub const MAX_LABELS: usize = 1024;
 pub const MAX_GAMES: usize = 2048;
@@ -34,11 +32,9 @@ pub struct Paths {
     pub hm: String,
     pub conf: String,
     pub games: String,
-    pub rules: String,
     pub corealloc: String,
     pub apps: String,
     pub labels: String,
-    pub icons: String,
     pub state: String,
     pub log: String,
     pub pid: String,
@@ -59,7 +55,6 @@ pub fn path_init() -> Paths {
     p.data = env_or("FEATHER_DATA", "/data/adb/feather");
     p.moddir = env_or("FEATHER_MODDIR", "/data/adb/modules/feather_tune");
     p.cpu = env_or("FEATHER_CPU_ROOT", "/sys/devices/system/cpu");
-    // cpuset：Android 多在 /dev/cpuset（v1，节点 cpus）；cpu 控制器（uclamp）在 /dev/cpuctl
     p.cpuset = match std::env::var("FEATHER_CGROUP_ROOT") {
         Ok(v) if !v.is_empty() => v,
         _ if std::path::Path::new("/dev/cpuset/top-app").exists() => "/dev/cpuset".into(),
@@ -81,11 +76,9 @@ pub fn path_init() -> Paths {
     p.hm = env_or("FEATHER_HMBIRD_SYS", "/proc/sys/hmbird_II");
     p.conf = format!("{}/config.ini", p.data);
     p.games = format!("{}/games.conf", p.data);
-    p.rules = format!("{}/rules.conf", p.data);
     p.corealloc = format!("{}/corealloc.conf", p.data);
     p.apps = format!("{}/apps.conf", p.data);
     p.labels = format!("{}/labels.conf", p.data);
-    p.icons = format!("{}/icons", p.data);
     p.state = format!("{}/state", p.data);
     p.log = format!("{}/feather.md", p.data);
     p.pid = format!("{}/featherd-daemon.pid", p.data);
@@ -106,34 +99,21 @@ pub struct Cfg {
     pub touch_hold_ms: i32,
     pub launch_boost: i32,
     pub boost_ms: i32,
-    pub kill_boost: i32,
-    pub thread_opt: i32,
-    pub game_mode: String,
-    pub game_min_pct: i32,
-    pub hmbird_tune: i32,
-    pub hm_coeff: String,
-    pub hm_high: String,
-    pub hm_heavy: String,
-    pub hmbird_frame: i32,
-    pub io_tune: i32,
+    pub game_mode: String, // "official" | "scx"
     pub log_level: i32,
     pub daemon_pin: i32,
+    // 动态负载调度中枢（零硬限频）
+    pub hub_dynamic: i32,
+    pub hub_starve_guard: i32,
     // sched_ext (scx_feather) 主调度闭环 + 无损 WALT/EAS 回退 + 热裕量护栏
     pub scx_enable: i32,
     pub scx_compaction: i32,
     pub scx_prime_bias: i32,
     pub scx_preempt: i32,
     pub scx_thermal_guard: i32,
-    // 纯内存一次性 GPU 渲染属性（默认关闭，不写 persist.*，还原与卸载自动清零）
-    pub prop_adreno_no_aff: i32,
-    // 核心分配双引擎（默认关闭；隔离 cpuset + sched_setaffinity 双写 + 双基线租约还原；风驰 official 默认让渡）
+    // Scene 风格 CPU 核心分配（全局 4 分组 + 单应用整进程 cpuset，零线程规则）
     pub core_alloc: i32,
-    pub core_alloc_cpuset: i32,
     pub core_alloc_game_yield: i32,
-    pub core_alloc_skip_self: i32,
-    // OPLUS 内核按场景可选协同（默认全部关闭，写入前 fail-closed 记入 .restore.journal，退出/停用/崩溃自动还原）
-    pub bouncing_guard: i32,
-    pub game_opt_unlimit: i32,
 }
 
 impl Default for Cfg {
@@ -148,30 +128,18 @@ impl Default for Cfg {
             touch_hold_ms: 1500,
             launch_boost: 1,
             boost_ms: 3000,
-            kill_boost: 0,
-            thread_opt: 1,
             game_mode: "official".into(),
-            game_min_pct: 42,
-            hmbird_tune: 0,
-            hm_coeff: "1152,1024".into(),
-            hm_high: "56,60".into(),
-            hm_heavy: "0,360,128".into(),
-            hmbird_frame: 0,
-            io_tune: 0,
             log_level: 1,
             daemon_pin: 1,
+            hub_dynamic: 1,
+            hub_starve_guard: 1,
             scx_enable: 1,
             scx_compaction: 1,
             scx_prime_bias: 50,
             scx_preempt: 1,
             scx_thermal_guard: 1,
-            prop_adreno_no_aff: 0,
             core_alloc: 0,
-            core_alloc_cpuset: 1,
             core_alloc_game_yield: 1,
-            core_alloc_skip_self: 0,
-            bouncing_guard: 0,
-            game_opt_unlimit: 0,
         }
     }
 }
@@ -181,8 +149,8 @@ impl Default for Cfg {
 pub struct Policy {
     pub path: String,
     pub name: String,
-    pub max: i64, // cpuinfo_max_freq
-    pub min: i64, // cpuinfo_min_freq
+    pub max: i64,
+    pub min: i64,
     pub freq: Vec<i64>,
     pub cpus: Vec<u32>,
     pub capacity: i64,
@@ -190,21 +158,11 @@ pub struct Policy {
 
 // ----------------------------------------------------------------- 文件表 ----
 #[derive(Clone)]
-pub struct Rule {
-    pub pkg: String,
-    pub pat: String,
-    pub target: String,
-    pub re: crate::util::Regex,
-}
-
-#[derive(Clone)]
 pub struct AppRule {
     pub pkg: String,
     pub mode: String,
     pub perf: i32,
     pub prime: i32,
-    pub floor: i32,
-    pub threads: i32,
 }
 
 #[derive(Clone)]
@@ -237,21 +195,20 @@ pub struct Runtime {
     pub last_batt: i64,
     pub last_temp: i64,
     pub last_status: String,
-    pub cap_pct: (i32, i32),
     pub reason: String,
     pub cfg_changed: bool,
     pub state_sig: u64,
     pub state_written: Option<Instant>,
     pub app_idx: isize,
-    pub app_sig: Option<(String, String, i32, i32, i32, i32)>,
+    pub app_sig: Option<(String, String, i32, i32)>,
 }
 
 #[derive(Default)]
 pub struct FgState {
-    pub cands: Vec<(i64, String, i32)>, // pid, 包名, oom_score_adj
+    pub cands: Vec<(i64, String, i32)>,
     pub sig: u64,
     pub cache: String,
-    pub source: i32, // 1=cgroup+adj 2=cgroup 启发式 3=dumpsys
+    pub source: i32,
     pub fail_n: u32,
     pub last_dumpsys: Option<Instant>,
     pub ime: String,
@@ -262,21 +219,6 @@ pub struct FgState {
 #[derive(Default)]
 pub struct HmState {
     pub present: bool,
-    pub tuned: bool,
-    pub seen: Vec<i64>,
-    pub seen_pid: i64,
-    pub threads_pinned: i64,
-    pub prop_tids: Vec<(String, i64, u64)>, // (节点, tid, starttime)：退出游戏时先验 starttime 再清除
-    pub aff_tids: Vec<(i64, u64)>,          // (tid, starttime)
-}
-
-#[derive(Default)]
-pub struct BoostState {
-    pub killed: i32,
-    pub probed: i32,
-    pub mode: i32,
-    pub attempted: bool,
-    pub targets: Option<Vec<String>>,
 }
 
 pub struct InputDev {
@@ -320,8 +262,6 @@ pub struct State {
     pub idx_perf: isize,
     pub idx_prime: isize,
     pub idx_low: isize,
-    pub req_max: [i64; MAX_POL],
-    pub req_min: [i64; MAX_POL],
     pub uclamp_ok: bool,
 
     pub refresh: i64,
@@ -335,21 +275,18 @@ pub struct State {
     pub rt: Runtime,
     pub fg: FgState,
     pub hm: HmState,
-    pub boost: BoostState,
     pub input: InputState,
     pub ev: EventState,
+    pub hub: crate::hub::HubState,
     pub scx: crate::scx::ScxState,
     pub ca: crate::corealloc::CoreAllocState,
-    pub props: crate::props::PropState,
 
     pub apps: Vec<AppRule>,
     pub labels: Vec<Label>,
     pub games: Vec<String>,
-    pub rules: Vec<Rule>,
     pub apps_mtime: Option<(i64, i64)>,
     pub labels_mtime: Option<(i64, i64)>,
     pub games_mtime: Option<(i64, i64)>,
-    pub rules_mtime: Option<(i64, i64)>,
     pub conf_mtime: Option<(i64, i64)>,
 }
 
@@ -366,8 +303,6 @@ impl State {
             idx_perf: -1,
             idx_prime: -1,
             idx_low: -1,
-            req_max: [0; MAX_POL],
-            req_min: [0; MAX_POL],
             uclamp_ok: true,
             refresh: 0,
             model: String::new(),
@@ -378,27 +313,27 @@ impl State {
             journal: Vec::new(),
             rt: Runtime { last_batt: -1, last_temp: -1, app_idx: -1, screen: true, ..Default::default() },
             fg: FgState::default(),
-            hm: HmState { seen_pid: -1, ..Default::default() },
-            boost: BoostState::default(),
+            hm: HmState::default(),
             input: InputState::default(),
             ev: EventState { ino_fd: -1, wd_topapp: -1, wd_data: -1, wd_mod: -1, wd_bright: -1, ..Default::default() },
+            hub: crate::hub::HubState::fresh(),
             scx: crate::scx::ScxState::fresh(),
             ca: crate::corealloc::CoreAllocState::default(),
-            props: crate::props::PropState::default(),
             apps: Vec::new(),
             labels: Vec::new(),
             games: Vec::new(),
-            rules: Vec::new(),
             apps_mtime: None,
             labels_mtime: None,
             games_mtime: None,
-            rules_mtime: None,
             conf_mtime: None,
         }
     }
 }
 
 static mut ST: Option<State> = None;
+
+#[cfg(test)]
+pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// 全局状态（单线程使用）
 pub fn st() -> &'static mut State {

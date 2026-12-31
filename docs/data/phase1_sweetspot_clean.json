@@ -1,0 +1,342 @@
+{
+  "S0_stock": {
+    "tier": "S0_stock",
+    "meta": "TIER=S0_stock REQ0=3628800 REQ6=4608000 EFF0=3033600 EFF6=3129600 SCX=disabled",
+    "idle": {
+      "p0_mhz": 441.3,
+      "p0_deep": 77.5,
+      "p6_mhz": 768.0,
+      "p6_wake": 0,
+      "p_tot_w": 0.988,
+      "ibat_ma": -192.5,
+      "shell_c": 37.0,
+      "cpu0_c": 35.5
+    },
+    "scroll": {
+      "p0_mhz": 1113.4,
+      "p0_deep": 31.6,
+      "p6_mhz": 910.8,
+      "p6_wake": 14,
+      "gfx": {
+        "total": "833",
+        "janky": "2 (0.24%)",
+        "p50": "9ms",
+        "p90": "12ms",
+        "p95": "13ms",
+        "p99": "15ms",
+        "hi_in": "1657",
+        "slow_ui": "0"
+      },
+      "ui_p95_us": 135,
+      "ui_p99_us": 156,
+      "mig": 10666,
+      "cross": 6,
+      "freq_s": 1669.4,
+      "p_end_w": 2.47,
+      "cpu0_c": 39.7
+    },
+    "cont": {
+      "p0_mhz": 2364.5,
+      "p0_deep": 0.0,
+      "p6_mhz": 920.6,
+      "p6_wake": 129,
+      "gfx": {
+        "total": "666",
+        "janky": "0 (0.00%)",
+        "p50": "7ms",
+        "p90": "8ms",
+        "p95": "8ms",
+        "p99": "11ms",
+        "hi_in": "633",
+        "slow_ui": "0"
+      },
+      "ui_p95_us": 11,
+      "ui_p99_us": 36,
+      "mig": 10695,
+      "cross": 0,
+      "p_end_w": 3.77,
+      "ibat_end": 157,
+      "cpu0_c": 49.0,
+      "shell_c": 37.0
+    },
+    "heavy": {
+      "sha4t_ms": 590,
+      "game_mixed_mops": 37.44,
+      "perf_6t_gops": 71.34,
+      "cpu0_c": 45.1,
+      "shell_c": 37.0
+    }
+  },
+  "T1_eco": {
+    "tier": "T1_eco",
+    "meta": "TIER=T1_eco REQ0=1440000 REQ6=1497600 EFF0=1440000 EFF6=1497600 SCX=disabled",
+    "idle": {
+      "p0_mhz": 440.6,
+      "p0_deep": 77.6,
+      "p6_mhz": 768.0,
+      "p6_wake": 0,
+      "p_tot_w": 1.031,
+      "ibat_ma": -187.5,
+      "shell_c": 37.0,
+      "cpu0_c": 35.9
+    },
+    "scroll": {
+      "p0_mhz": 1081.5,
+      "p0_deep": 33.6,
+      "p6_mhz": 903.6,
+      "p6_wake": 29,
+      "gfx": {
+        "total": "855",
+        "janky": "1 (0.12%)",
+        "p50": "9ms",
+        "p90": "12ms",
+        "p95": "13ms",
+        "p99": "15ms",
+        "hi_in": "1706",
+        "slow_ui": "0"
+      },
+      "ui_p95_us": 138,
+      "ui_p99_us": 159,
+      "mig": 10196,
+      "cross": 12,
+      "freq_s": 1599.4,
+      "p_end_w": 2.7,
+      "cpu0_c": 39.3
+    },
+    "cont": {
+      "p0_mhz": 1440.0,
+      "p0_deep": 2.2,
+      "p6_mhz": 905.8,
+      "p6_wake": 464,
+      "gfx": {
+        "total": "765",
+        "janky": "0 (0.00%)",
+        "p50": "8ms",
+        "p90": "9ms",
+        "p95": "9ms",
+        "p99": "12ms",
+        "hi_in": "748",
+        "slow_ui": "0"
+      },
+      "ui_p95_us": 95,
+      "ui_p99_us": 117,
+      "mig": 14235,
+      "cross": 621,
+      "p_end_w": 3.09,
+      "ibat_end": 69,
+      "cpu0_c": 43.2,
+      "shell_c": 37.0
+    },
+    "heavy": {
+      "sha4t_ms": 970,
+      "game_mixed_mops": 33.9,
+      "perf_6t_gops": 40.19,
+      "cpu0_c": 40.1,
+      "shell_c": 37.0
+    }
+  },
+  "T2_light": {
+    "tier": "T2_light",
+    "meta": "TIER=T2_light REQ0=2112000 REQ6=2227200 EFF0=2112000 EFF6=2227200 SCX=disabled",
+    "idle": {
+      "p0_mhz": 475.6,
+      "p0_deep": 73.7,
+      "p6_mhz": 768.0,
+      "p6_wake": 0,
+      "p_tot_w": 1.037,
+      "ibat_ma": -188,
+      "shell_c": 37.0,
+      "cpu0_c": 35.9
+    },
+    "scroll": {
+      "p0_mhz": 1091.6,
+      "p0_deep": 38.9,
+      "p6_mhz": 902.1,
+      "p6_wake": 16,
+      "gfx": {
+        "total": "831",
+        "janky": "1 (0.12%)",
+        "p50": "9ms",
+        "p90": "10ms",
+        "p95": "11ms",
+        "p99": "14ms",
+        "hi_in": "1624",
+        "slow_ui": "0"
+      },
+      "ui_p95_us": 137,
+      "ui_p99_us": 160,
+      "mig": 10077,
+      "cross": 1,
+      "freq_s": 1607.6,
+      "p_end_w": 2.52,
+      "cpu0_c": 41.3
+    },
+    "cont": {
+      "p0_mhz": 2112.0,
+      "p0_deep": 3.8,
+      "p6_mhz": 908.9,
+      "p6_wake": 178,
+      "gfx": {
+        "total": "688",
+        "janky": "0 (0.00%)",
+        "p50": "8ms",
+        "p90": "8ms",
+        "p95": "8ms",
+        "p99": "12ms",
+        "hi_in": "657",
+        "slow_ui": "0"
+      },
+      "ui_p95_us": 56,
+      "ui_p99_us": 60,
+      "mig": 10363,
+      "cross": 0,
+      "p_end_w": 3.47,
+      "ibat_end": 120,
+      "cpu0_c": 45.5,
+      "shell_c": 37.0
+    },
+    "heavy": {
+      "sha4t_ms": 720,
+      "game_mixed_mops": 32.83,
+      "perf_6t_gops": 52.33,
+      "cpu0_c": 41.7,
+      "shell_c": 37.0
+    }
+  },
+  "T3_balanced": {
+    "tier": "T3_balanced",
+    "meta": "TIER=T3_balanced REQ0=2496000 REQ6=2668800 EFF0=2496000 EFF6=2668800 SCX=disabled",
+    "idle": {
+      "p0_mhz": 456.0,
+      "p0_deep": 78.0,
+      "p6_mhz": 768.0,
+      "p6_wake": 3,
+      "p_tot_w": 1.064,
+      "ibat_ma": -183.5,
+      "shell_c": 37.0,
+      "cpu0_c": 35.5
+    },
+    "scroll": {
+      "p0_mhz": 1124.3,
+      "p0_deep": 32.4,
+      "p6_mhz": 914.1,
+      "p6_wake": 19,
+      "gfx": {
+        "total": "831",
+        "janky": "2 (0.24%)",
+        "p50": "9ms",
+        "p90": "12ms",
+        "p95": "13ms",
+        "p99": "14ms",
+        "hi_in": "1541",
+        "slow_ui": "0"
+      },
+      "ui_p95_us": 136,
+      "ui_p99_us": 155,
+      "mig": 10091,
+      "cross": 8,
+      "freq_s": 1630.5,
+      "p_end_w": 2.43,
+      "cpu0_c": 39.7
+    },
+    "cont": {
+      "p0_mhz": 2364.1,
+      "p0_deep": 0.0,
+      "p6_mhz": 919.3,
+      "p6_wake": 194,
+      "gfx": {
+        "total": "709",
+        "janky": "1 (0.14%)",
+        "p50": "7ms",
+        "p90": "8ms",
+        "p95": "10ms",
+        "p99": "12ms",
+        "hi_in": "1378",
+        "slow_ui": "0"
+      },
+      "ui_p95_us": 11,
+      "ui_p99_us": 56,
+      "mig": 10425,
+      "cross": 141,
+      "p_end_w": 4.22,
+      "ibat_end": 212,
+      "cpu0_c": 47.1,
+      "shell_c": 37.0
+    },
+    "heavy": {
+      "sha4t_ms": 640,
+      "game_mixed_mops": 35.43,
+      "perf_6t_gops": 57.1,
+      "cpu0_c": 42.8,
+      "shell_c": 37.0
+    }
+  },
+  "T4_boundary": {
+    "tier": "T4_boundary",
+    "meta": "TIER=T4_boundary REQ0=3033600 REQ6=3648000 EFF0=3033600 EFF6=3129600 SCX=disabled",
+    "idle": {
+      "p0_mhz": 450.6,
+      "p0_deep": 78.0,
+      "p6_mhz": 768.0,
+      "p6_wake": 0,
+      "p_tot_w": 1.095,
+      "ibat_ma": -179.2,
+      "shell_c": 37.0,
+      "cpu0_c": 35.5
+    },
+    "scroll": {
+      "p0_mhz": 1123.3,
+      "p0_deep": 39.3,
+      "p6_mhz": 911.3,
+      "p6_wake": 15,
+      "gfx": {
+        "total": "814",
+        "janky": "1 (0.12%)",
+        "p50": "9ms",
+        "p90": "10ms",
+        "p95": "11ms",
+        "p99": "14ms",
+        "hi_in": "1565",
+        "slow_ui": "0"
+      },
+      "ui_p95_us": 137,
+      "ui_p99_us": 173,
+      "mig": 9992,
+      "cross": 0,
+      "freq_s": 1596.6,
+      "p_end_w": 2.8,
+      "cpu0_c": 38.6
+    },
+    "cont": {
+      "p0_mhz": 2364.7,
+      "p0_deep": 0.0,
+      "p6_mhz": 923.9,
+      "p6_wake": 234,
+      "gfx": {
+        "total": "713",
+        "janky": "1 (0.14%)",
+        "p50": "7ms",
+        "p90": "8ms",
+        "p95": "8ms",
+        "p99": "11ms",
+        "hi_in": "1388",
+        "slow_ui": "0"
+      },
+      "ui_p95_us": 12,
+      "ui_p99_us": 66,
+      "mig": 11060,
+      "cross": 121,
+      "p_end_w": 3.88,
+      "ibat_end": 172,
+      "cpu0_c": 48.6,
+      "shell_c": 37.0
+    },
+    "heavy": {
+      "sha4t_ms": 570,
+      "game_mixed_mops": 34.37,
+      "perf_6t_gops": 65.9,
+      "cpu0_c": 44.0,
+      "shell_c": 37.0
+    }
+  }
+}

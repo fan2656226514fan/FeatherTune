@@ -1,62 +1,41 @@
 // ============================================================================
-//  policy.rs —— 场景判定与档位应用
+//  policy.rs —— 场景判定、事件响应与非限频协同（v6.0 零硬限频 + 极简架构）
 //
-//  场景：daily / battery / sleep / game / perf / camera / custom(apps.conf)
-//  每个场景给出「空闲上限」「交互上限」「cgroup uclamp.max」。交互（触控、
-//  应用切换后的启动窗口）期间使用交互上限，空闲时收紧，只裁掉频率表顶端
-//  能效最差的一段。游戏默认 official：清掉模块的一切改动，交给风驰。
+//  职责：
+//    * 识别亮熄屏、前台应用、游戏/相机、低电量与触控/启动瞬态窗口；
+//    * 仅维护温和的 cgroup uclamp.max（严禁写入 scaling_max_freq / scaling_min_freq）；
+//    * 实时驱动三核心子系统：中枢 hub.rs -> sched_ext (scx_feather) -> Scene 风格核心分配。
 // ============================================================================
 use std::time::{Duration, Instant};
 
 use crate::cfg::*;
 use crate::state::st;
 use crate::util::*;
-use crate::{fg, freq, hmbird, tune};
+use crate::{fg, hub, tune};
 
 pub struct Spec {
-    pub idle: (i32, i32),
-    pub touch: (i32, i32),
     /// (background, system-background, foreground, top-app)；None = 交还系统
     pub uc: Option<(i32, i32, i32, i32)>,
 }
 
-fn shift(v: i32) -> i32 {
-    // intensity 50 为基准，0..100 对应 +20..-20 个百分点
-    let iv = st().c.intensity.clamp(0, 100);
-    (v + (50 - iv) * 2 / 5).clamp(15, 100)
-}
-
 pub fn spec(name: &str) -> Spec {
     match name {
-        "daily" => Spec { idle: (shift(72), shift(62)), touch: (100, 100), uc: Some((30, 40, 55, 100)) },
-        "battery" => Spec { idle: (shift(50), shift(45)), touch: (75, 65), uc: Some((25, 35, 40, 60)) },
-        "sleep" => Spec { idle: (shift(60), shift(50)), touch: (100, 100), uc: Some((20, 30, 30, 100)) },
-        "perf" => Spec { idle: (100, 100), touch: (100, 100), uc: Some((40, 50, 70, 100)) },
-        "camera" => Spec { idle: (100, 100), touch: (100, 100), uc: Some((30, 40, 55, 100)) },
-        "custom" => {
-            let a = app_caps();
-            Spec { idle: a, touch: a, uc: Some((30, 40, 55, 100)) }
-        }
-        _ => Spec { idle: (100, 100), touch: (100, 100), uc: None }, // game / off
+        "daily" => Spec { uc: Some((30, 40, 60, 100)) },
+        "battery" => Spec { uc: Some((20, 30, 45, 85)) },
+        "sleep" => Spec { uc: Some((18, 25, 35, 100)) },
+        "perf" => Spec { uc: Some((40, 50, 75, 100)) },
+        "camera" => Spec { uc: Some((30, 40, 60, 100)) },
+        "custom" => Spec { uc: Some((30, 40, 60, 100)) },
+        _ => Spec { uc: None }, // game / off
     }
 }
 
-fn app_caps() -> (i32, i32) {
-    let i = st().rt.app_idx;
-    if i >= 0 && (i as usize) < st().apps.len() {
-        let a = &st().apps[i as usize];
-        (a.perf, a.prime)
-    } else {
-        (100, 100)
-    }
-}
-
-fn current_app_sig() -> Option<(String, String, i32, i32, i32, i32)> {
+fn current_app_sig() -> Option<(String, String, i32, i32)> {
     let i = st().rt.app_idx;
     if i >= 0 {
         st().apps
             .get(i as usize)
-            .map(|a| (a.pkg.clone(), a.mode.clone(), a.perf, a.prime, a.floor, a.threads))
+            .map(|a| (a.pkg.clone(), a.mode.clone(), a.perf, a.prime))
     } else {
         None
     }
@@ -67,8 +46,7 @@ pub fn screen_on() -> bool {
     if b.is_empty() {
         return true;
     }
-    let v = rdnum(&b);
-    v != 0 // 读失败(-1)按亮屏处理，宁可不省电也不卡
+    rdnum(&b) != 0
 }
 
 pub fn detect_bright() {
@@ -86,7 +64,6 @@ pub fn detect_bright() {
     }
 }
 
-/// 即时判定（不含迟滞）：返回 (场景, 前台包名)
 pub fn decide(screen: bool) -> (String, String) {
     if !screen {
         let saver = st().c.screen_off_saver != 0;
@@ -117,7 +94,6 @@ pub fn decide(screen: bool) -> (String, String) {
     ("daily".into(), fg)
 }
 
-/// 迟滞：进游戏/亮屏要快，出游戏/熄屏要稳
 fn hysteresis_ms(cur: &str, want: &str) -> u64 {
     let instant = cur.is_empty() || cur == "off" || st().c.mode != "auto" || want == "game" || cur == "sleep";
     if instant {
@@ -129,11 +105,6 @@ fn hysteresis_ms(cur: &str, want: &str) -> u64 {
     }
 }
 
-fn game_mode() -> String {
-    st().c.game_mode.clone()
-}
-
-/// 应用一个场景的全部非频率部分，再按交互状态应用上限
 pub fn apply_profile(name: &str) {
     let sp = spec(name);
     match sp.uc {
@@ -145,107 +116,37 @@ pub fn apply_profile(name: &str) {
         }
         None => tune::uclamp_restore(),
     }
-    let game = name == "game";
-    let gm = game_mode();
-    if st().c.kill_boost != 0 && !(game && (gm == "official" || gm == "scx")) {
-        if !tune::boost_attempted() {
-            tune::boost_off();
-        }
-    } else if tune::boost_touched() || tune::boost_attempted() {
-        tune::boost_restore();
-    }
-    let perf = st().idx_perf;
-    if game && gm == "aggressive" {
-        hmbird::apply_aggressive();
-        freq::set_floor(perf, st().c.game_min_pct);
-    } else {
-        if game && gm == "light" {
-            hmbird::apply_light();
-        } else {
-            hmbird::restore();
-        }
-        let floor = if name == "custom" && st().rt.app_idx >= 0 {
-            st().apps.get(st().rt.app_idx as usize).map(|a| a.floor).unwrap_or(0)
-        } else {
-            0
-        };
-        if floor > 0 {
-            freq::set_floor(perf, floor);
-        } else {
-            freq::release_floor(perf);
-        }
-    }
-    tune::io_tune(st().c.io_tune != 0 && name != "off");
-    tune::sync_bouncing_guard(name, &gm);
-    tune::sync_game_opt_unlimit(name, &gm);
     st().rt.cur = name.to_string();
     st().rt.app_sig = current_app_sig();
     let now = Instant::now();
-    // sched_ext 主调度同步：game(official)/camera 自动释放并恢复 walt，其余活跃场景挂载/热更新 scx_feather
+    // 1. 中枢重新计算动态软甜点决策（零硬限频）
+    let hr = crate::scx::update_thermal_headroom(now, false);
+    hub::evaluate(now, hr);
+    // 2. sched_ext 主调度同步（game official / camera 自动让渡风驰）
     crate::scx::sync(now, false);
-    // 核心分配双引擎协同：off / sleep / 关闭态立即释放全部租约并归还 cpuset
+    // 3. Scene 风格 CPU 核心分配协同
     if name == "off" || name == "sleep" || st().c.core_alloc == 0 {
         crate::corealloc::restore_all();
     } else {
         crate::corealloc::tick(now);
     }
-    // 强制重算上限（自定义应用之间切换或规则修改时百分比可能不同）
-    st().rt.cap_pct = (-1, -1);
-    update_caps(now);
 }
 
-/// 根据场景 + 交互状态计算并写入上限（只在值变化时写）
-pub fn update_caps(now: Instant) {
-    let name = st().rt.cur.clone();
-    if name.is_empty() || name == "off" {
-        return;
-    }
-    let sp = spec(&name);
-    let boosting = st().rt.burst_until.map(|t| now < t).unwrap_or(false);
-    let lift = (boosting || st().rt.interactive) && name != "custom";
-    let (mut pp, mut pr) = if lift { (sp.idle.0.max(sp.touch.0), sp.idle.1.max(sp.touch.1)) } else { sp.idle };
-    // WALT/EAS 回退或非满速场景接入平滑热裕量护栏（scx_feather 挂载期由内核态 cpuperf 精细控制）
-    if !crate::scx::is_attached() && name != "game" && name != "perf" && name != "camera" && name != "custom" {
-        let ts = crate::scx::thermal_cap_scale();
-        if ts < 100 {
-            pp = (pp * ts / 100).max(25);
-            pr = (pr * ts / 100).max(25);
-        }
-    }
-    if st().rt.cap_pct == (pp, pr) && st().req_max.iter().any(|&v| v > 0) == (pp < 100 || pr < 100) {
-        return;
-    }
-    freq::set_cap(st().idx_perf, pp);
-    if st().idx_prime != st().idx_perf {
-        freq::set_cap(st().idx_prime, pr);
-    }
-    st().rt.cap_pct = (pp, pr);
-    logv(&format!("caps: {} perf={}% prime={}%{}", name, pp, pr, if lift { "（交互放开）" } else { "" }));
-}
-
-/// 完整还原（停用、退出、restore 命令）
 pub fn restore_all() {
     crate::scx::shutdown();
     crate::corealloc::restore_all();
-    crate::props::restore_all();
     tune::uclamp_restore();
-    tune::boost_restore();
-    hmbird::restore();
-    freq::release_all();
-    tune::io_tune(false);
-    tune::oplus_synergy_restore_all();
     let left = crate::journal::restore_all();
     if left > 0 {
         logv(&format!("restore: 额外还原 {} 项", left));
     }
+    hub::reset_on_stop();
     st().rt.interactive = false;
     st().rt.touch_down = false;
     st().rt.burst_until = None;
-    st().rt.cap_pct = (100, 100);
     logmsg("restore: 已还原模块的全部修改");
 }
 
-// ------------------------------------------------------------ 事件处理 ----
 pub fn on_touch(now: Instant, down: Option<bool>) {
     if st().c.enable == 0 || st().c.touch_aware == 0 {
         return;
@@ -256,26 +157,24 @@ pub fn on_touch(now: Instant, down: Option<bool>) {
     }
     if !st().rt.interactive && down != Some(false) {
         st().rt.interactive = true;
-        update_caps(now);
+        let hr = crate::scx::update_thermal_headroom(now, false);
+        hub::evaluate(now, hr);
         crate::scx::on_fast_event(now);
     }
 }
 
 pub fn on_power_key(now: Instant) {
-    // 电源键切换亮灭屏：在随后几百毫秒内加密复查屏幕状态
     for ms in [80u64, 300, 800, 2000] {
         st().rt.screen_recheck.push(now + Duration::from_millis(ms));
     }
 }
 
-/// 交互窗口到期检查；返回下一次需要醒来的时间
 pub fn interactive_deadline(now: Instant) -> Option<Instant> {
     if !st().rt.interactive {
         return None;
     }
     let hold = Duration::from_millis(st().c.touch_hold_ms.max(300) as u64);
     let last = st().rt.touch_last.unwrap_or(now);
-    // 漏掉抬手事件时的保险：10 秒没有任何触摸事件就视为已抬手
     if st().rt.touch_down && now.duration_since(last) < Duration::from_secs(10) {
         return Some(last + Duration::from_secs(10));
     }
@@ -283,7 +182,8 @@ pub fn interactive_deadline(now: Instant) -> Option<Instant> {
     if now >= end {
         st().rt.interactive = false;
         st().rt.touch_down = false;
-        update_caps(now);
+        let hr = crate::scx::update_thermal_headroom(now, false);
+        hub::evaluate(now, hr);
         crate::scx::on_fast_event(now);
         None
     } else {
@@ -295,7 +195,8 @@ pub fn burst_deadline(now: Instant) -> Option<Instant> {
     match st().rt.burst_until {
         Some(t) if now >= t => {
             st().rt.burst_until = None;
-            update_caps(now);
+            let hr = crate::scx::update_thermal_headroom(now, false);
+            hub::evaluate(now, hr);
             crate::scx::on_fast_event(now);
             None
         }
@@ -303,7 +204,6 @@ pub fn burst_deadline(now: Instant) -> Option<Instant> {
     }
 }
 
-/// 处理交互窗口与启动窗口的到期，返回下一个需要醒来的时间
 pub fn timers(now: Instant) -> Option<Instant> {
     let a = interactive_deadline(now);
     let b = burst_deadline(now);
@@ -313,7 +213,6 @@ pub fn timers(now: Instant) -> Option<Instant> {
     }
 }
 
-/// 场景求值。force=true 时跳过迟滞（命令触发）。返回下次需要重新求值的时间（迟滞到期）
 pub fn evaluate(now: Instant, force: bool) -> Option<Instant> {
     if st().c.enable == 0 {
         if st().rt.cur != "off" {
@@ -327,13 +226,13 @@ pub fn evaluate(now: Instant, force: bool) -> Option<Instant> {
         st().rt.screen = scr;
         st().rt.screen_since = Some(now);
         if !scr {
-            st().rt.last_fg.clear(); // 亮屏回到同一应用也算一次切换 → 解锁动画有启动窗口
+            st().rt.last_fg.clear();
             st().rt.interactive = false;
             st().rt.touch_down = false;
             st().rt.burst_until = None;
             crate::corealloc::restore_all();
-            tune::oplus_synergy_restore_all();
-            update_caps(now);
+            let hr = crate::scx::update_thermal_headroom(now, false);
+            hub::evaluate(now, hr);
             crate::scx::on_fast_event(now);
         } else {
             st().rt.cfg_changed = true;
@@ -347,7 +246,8 @@ pub fn evaluate(now: Instant, force: bool) -> Option<Instant> {
         app_switched = true;
         if st().c.launch_boost != 0 {
             st().rt.burst_until = Some(now + Duration::from_millis(st().c.boost_ms as u64));
-            update_caps(now);
+            let hr = crate::scx::update_thermal_headroom(now, false);
+            hub::evaluate(now, hr);
             crate::scx::on_fast_event(now);
         }
     }
@@ -357,56 +257,32 @@ pub fn evaluate(now: Instant, force: bool) -> Option<Instant> {
         st().rt.cand_since = Some(now);
     }
     let mut next = None;
-    let mut applied_profile = false;
     if want != cur {
         let need = Duration::from_millis(if force { 0 } else { hysteresis_ms(&cur, &want) });
         let since = st().rt.cand_since.unwrap_or(now);
         if now.duration_since(since) >= need {
             apply_profile(&want);
-            applied_profile = true;
             st().rt.reason = format!("{} -> {}", if cur.is_empty() { "-" } else { cur.as_str() }, want);
             logmsg(&format!(
-                "switch: {} (fg={}, perf={} prime={})",
+                "switch: {} (fg={}, tier={}, soft={}kHz/{}kHz)",
                 st().rt.reason,
                 if fgp.is_empty() { "-" } else { fgp.as_str() },
-                freq::cap_khz(st().idx_perf),
-                freq::cap_khz(st().idx_prime)
+                st().hub.decision.tier.name(),
+                hub::soft_target_khz(st().idx_perf),
+                hub::soft_target_khz(st().idx_prime)
             ));
         } else {
             next = Some(since + need);
         }
     } else if st().rt.cfg_changed || force || (cur == "custom" && current_app_sig() != st().rt.app_sig) {
-        // 配置变化，或自定义应用切换/规则被编辑：场景名没变但参数变了
         apply_profile(&cur);
-        applied_profile = true;
     }
     if app_switched {
-        // 在 apply_profile 完成后触发 sched_ext 前台 TGID 刷新与核心分配切入
         let tpid = fg::top_pid();
         crate::scx::on_fast_event(now);
         crate::corealloc::on_app_switch(now, tpid, &fgp);
         crate::corealloc::tick(now);
-    } else if applied_profile {
-        // apply_profile 内部已调用 scx::sync 与 corealloc::tick
     }
     st().rt.cfg_changed = false;
-    // 遵循单应用白名单 AppRule.threads 覆盖，并在 custom 或 game(aggressive) 场景生效
-    let app_threads = if st().rt.app_idx >= 0 {
-        st().apps.get(st().rt.app_idx as usize).map(|r| r.threads)
-    } else {
-        None
-    };
-    let app_threads_allow = app_threads.map(|t| t != 0).unwrap_or(true);
-    let want_threads = app_threads_allow
-        && st().c.thread_opt != 0
-        && ((st().rt.cur == "game" && st().c.game_mode == "aggressive")
-            || (st().rt.cur == "custom" && app_threads.map(|t| t > 0).unwrap_or(false)));
-    if want_threads {
-        let pkg = st().rt.last_fg.clone();
-        let pid = hmbird::find_pid(&pkg);
-        if pid > 0 {
-            hmbird::apply_threads(pid, &pkg);
-        }
-    }
     next
 }

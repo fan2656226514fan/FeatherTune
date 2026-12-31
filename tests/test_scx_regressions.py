@@ -189,8 +189,8 @@ class FakeScxEnv:
             write_text(p, "#!/bin/sh\nexit 0\n")
             p.chmod(0o755)
 
-        # Default v5.0 configs
-        for name in ("config.ini", "games.conf", "rules.conf", "corealloc.conf", "apps.conf", "labels.conf"):
+        # Default v6.0 configs (no rules.conf)
+        for name in ("config.ini", "games.conf", "corealloc.conf", "apps.conf", "labels.conf"):
             shutil.copy(ROOT / "module/etc" / name, self.data / name)
         cfg = read_text(self.data / "config.ini")
         cfg = cfg.replace("boost_ms=3000", "boost_ms=500").replace("daemon_pin=1", "daemon_pin=0")
@@ -280,10 +280,13 @@ class ScxRegressions(unittest.TestCase):
         self.assertEqual(read_text(self.fake.cpu / "cpufreq/policy6/scaling_governor"), "schedutil")
         self.assertEqual(read_text(self.fake.cpu / "cpufreq/policy0/schedutil/rate_limit_us"), "2000")
 
-        # Verify journal recorded original walt governor
+        # Verify journal recorded original walt governor and zero scaling_max_freq writes
         jtxt = read_text(self.fake.data / ".restore.journal")
         self.assertIn("policy0/scaling_governor\twalt", jtxt)
         self.assertIn("policy6/scaling_governor\twalt", jtxt)
+        self.assertNotIn("scaling_max_freq", jtxt)
+        self.assertEqual(read_text(self.fake.cpu / "cpufreq/policy0/scaling_max_freq"), "3628800")
+        self.assertEqual(read_text(self.fake.cpu / "cpufreq/policy6/scaling_max_freq"), "4608000")
 
         # Verify cgroup inodes & SM8850 masks/capacity pushed to BPF
         log_lines = read_text(self.fake.scx_log).splitlines()
@@ -375,8 +378,8 @@ class ScxRegressions(unittest.TestCase):
         self.cli("apply")
         self.assertEqual(self.kv("status")["scx_headroom"], "25")
         fields_hot = self.last_cfg_fields()
-        self.assertLess(int(fields_hot[14]), int(fields_cool[14])) # prime_cap tightened vs cool baseline
-        self.assertLess(int(fields_hot[14]), 520)                  # ~438 at hr=25
+        self.assertLess(int(fields_hot[14]), int(fields_cool[14])) # prime_soft_cap tightened vs cool baseline
+        self.assertLessEqual(int(fields_hot[14]), 700)             # hr=25% -> 67% thermal scaling (<= 686 on T3_BURST)
         self.assertGreater(int(fields_hot[19]), int(fields_cool[19])) # prime_util_thresh raised
         self.assertGreater(int(fields_hot[19]), 650)
         self.assertEqual(fields_hot[21], "25")                     # thermal_headroom

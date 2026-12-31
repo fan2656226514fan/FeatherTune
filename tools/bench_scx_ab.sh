@@ -1,14 +1,17 @@
 #!/system/bin/sh
 # ============================================================================
-#  bench_scx_ab.sh —— 一加 15 (SM8850 / ColorOS 17) 可复现 A/B 调度基准脚本
+#  bench_scx_ab.sh —— 一加 15 (SM8850 / ColorOS 17) v6.0 零硬限频可复现 A/B 基准脚本
 #
 #  安全约束：
 #    - 仅在 /data/local/tmp/ft_bench 下运行，严禁修改任何系统/分区/已装模块文件；
-#    - 无论正常退出或中途异常，trap 强制停进程、关闭 ftrace、卸载 sched_ext 并恢复 walt。
+#    - 无论正常退出或中途异常，trap 强制停进程、关闭 ftrace、卸载 sched_ext、
+#      恢复 walt 调速器与原厂 cpuset，并在原模块本就运行时才将其恢复。
 #
 #  用法（root shell）：
 #    sh /data/local/tmp/ft_bench/bench_scx_ab.sh stock
-#    sh /data/local/tmp/ft_bench/bench_scx_ab.sh scx
+#    sh /data/local/tmp/ft_bench/bench_scx_ab.sh iter1   # 零硬限频 Hub + 弹性 scx_feather (core_alloc=0)
+#    sh /data/local/tmp/ft_bench/bench_scx_ab.sh iter2   # 零硬限频 Hub + 弹性 scx_feather + Scene 核心分配 (core_alloc=1)
+#    sh /data/local/tmp/ft_bench/bench_scx_ab.sh iter3   # 迭代调优轮次（同 iter2，使用重编二进制或调优参数）
 # ============================================================================
 set -u
 
@@ -21,9 +24,13 @@ P6=/sys/devices/system/cpu/cpufreq/policy6
 
 FEATHER_PID=
 BURNER_PIDS=
+WAS_MOD_RUNNING=0
+ORIG_TOP=$(cat /dev/cpuset/top-app/cpus 2>/dev/null || echo 0-7)
+ORIG_FG=$(cat /dev/cpuset/foreground/cpus 2>/dev/null || echo 0-7)
+ORIG_BG=$(cat /dev/cpuset/background/cpus 2>/dev/null || echo 0-5)
+ORIG_SBG=$(cat /dev/cpuset/system-background/cpus 2>/dev/null || echo 0-5)
 
 ts_ms() {
-  # /proc/uptime 第一列精度 10ms，转毫秒，兼容所有 Android toybox/mksh
   awk '{printf "%d\n", $1 * 1000}' /proc/uptime 2>/dev/null || echo 0
 }
 
@@ -57,7 +64,7 @@ cleanup() {
   if [ -n "$FEATHER_PID" ]; then
     kill "$FEATHER_PID" 2>/dev/null || true
     i=0
-    while [ "$i" -lt 30 ]; do
+    while [ "$i" -lt 40 ]; do
       kill -0 "$FEATHER_PID" 2>/dev/null || break
       sleep 0.1
       i=$((i + 1))
@@ -68,8 +75,24 @@ cleanup() {
   fi
   echo walt > "$P0/scaling_governor" 2>/dev/null || true
   echo walt > "$P6/scaling_governor" 2>/dev/null || true
+  echo "$ORIG_TOP" > /dev/cpuset/top-app/cpus 2>/dev/null || true
+  echo "$ORIG_FG"  > /dev/cpuset/foreground/cpus 2>/dev/null || true
+  echo "$ORIG_BG"  > /dev/cpuset/background/cpus 2>/dev/null || true
+  echo "$ORIG_SBG" > /dev/cpuset/system-background/cpus 2>/dev/null || true
+  if [ "$WAS_MOD_RUNNING" = "1" ] && [ -f /data/adb/modules/feather_tune/service.sh ]; then
+    sh /data/adb/modules/feather_tune/service.sh start >/dev/null 2>&1 || true
+  fi
 }
 trap cleanup EXIT INT TERM
+
+# 若已装模块正在运行，先干净暂停并在退出时恢复
+if ps -A 2>/dev/null | grep -E 'featherd-daemon|scx_feather' | grep -v grep >/dev/null 2>&1; then
+  WAS_MOD_RUNNING=1
+  if [ -f /data/adb/modules/feather_tune/service.sh ]; then
+    sh /data/adb/modules/feather_tune/service.sh stop >/dev/null 2>&1 || true
+    sleep 1
+  fi
+fi
 
 snap_sys() {
   tag="$1"
@@ -82,6 +105,14 @@ snap_sys() {
     echo "GOV6=$(cat "$P6/scaling_governor" 2>/dev/null)"
     echo "MAX0=$(cat "$P0/scaling_max_freq" 2>/dev/null)"
     echo "MAX6=$(cat "$P6/scaling_max_freq" 2>/dev/null)"
+    echo "MIN0=$(cat "$P0/scaling_min_freq" 2>/dev/null)"
+    echo "MIN6=$(cat "$P6/scaling_min_freq" 2>/dev/null)"
+    echo "CPUSET_TOP=$(cat /dev/cpuset/top-app/cpus 2>/dev/null)"
+    echo "CPUSET_FG=$(cat /dev/cpuset/foreground/cpus 2>/dev/null)"
+    echo "CPUSET_BG=$(cat /dev/cpuset/background/cpus 2>/dev/null)"
+    echo "CPUSET_SBG=$(cat /dev/cpuset/system-background/cpus 2>/dev/null)"
+    echo "VBUS_UV=$(cat /sys/class/power_supply/usb/voltage_now 2>/dev/null || echo 0)"
+    echo "IBUS_UA=$(cat /sys/class/power_supply/usb/current_now 2>/dev/null || echo 0)"
     echo "BATT_CAP=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)"
     echo "BATT_STAT=$(cat /sys/class/power_supply/battery/status 2>/dev/null)"
     echo "BATT_UV=$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)"
@@ -107,18 +138,27 @@ snap_sys() {
   } > "$f"
 }
 
+run_cli() {
+  FEATHER_DATA="$BASE/data" FEATHER_MODDIR="$BASE/mod" FEATHER_SCX_BIN="$BASE/scx_feather" "$BASE/feather" "$@"
+}
+
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
-if [ "$MODE" = "scx" ]; then
+IS_DAEMON=0
+if [ "$MODE" != "stock" ]; then
+  IS_DAEMON=1
   rm -rf "$BASE/data" "$BASE/mod"
   mkdir -p "$BASE/data" "$BASE/mod/bin" "$BASE/mod/etc"
-  cp "$BASE/config.ini" "$BASE/data/config.ini"
-  cp "$BASE/games.conf" "$BASE/data/games.conf"
-  cp "$BASE/rules.conf" "$BASE/data/rules.conf"
-  cp "$BASE/corealloc.conf" "$BASE/data/corealloc.conf"
-  cp "$BASE/apps.conf" "$BASE/data/apps.conf"
-  cp "$BASE/labels.conf" "$BASE/data/labels.conf"
+  for f in config.ini games.conf corealloc.conf apps.conf labels.conf; do
+    [ -f "$BASE/$f" ] && cp "$BASE/$f" "$BASE/data/$f"
+  done
+  # 按实验轮次切换 core_alloc 开关（隔离变量）
+  if [ "$MODE" = "iter1" ] || [ "$MODE" = "iter3_noca" ]; then
+    sed -i 's/^core_alloc=.*/core_alloc=0/' "$BASE/data/config.ini"
+  elif [ "$MODE" = "iter2" ] || [ "$MODE" = "iter3" ] || [ "$MODE" = "scx" ]; then
+    sed -i 's/^core_alloc=.*/core_alloc=1/' "$BASE/data/config.ini"
+  fi
   cp "$BASE/data/"* "$BASE/mod/etc/"
   chmod 0755 "$BASE/feather" "$BASE/scx_feather"
 
@@ -136,16 +176,16 @@ if [ "$MODE" = "scx" ]; then
     sleep 0.1
     i=$((i + 1))
   done
-  echo "SCX_BOOT: state=$(cat /sys/kernel/sched_ext/state) ops=$(cat /sys/kernel/sched_ext/root/ops 2>/dev/null) g0=$(cat "$P0/scaling_governor") g6=$(cat "$P6/scaling_governor")" | tee "$OUT/meta.txt"
-  FEATHER_DATA="$BASE/data" FEATHER_MODDIR="$BASE/mod" FEATHER_SCX_BIN="$BASE/scx_feather" "$BASE/feather" scx >> "$OUT/meta.txt" 2>&1 || true
+  echo "BOOT($MODE): state=$(cat /sys/kernel/sched_ext/state) ops=$(cat /sys/kernel/sched_ext/root/ops 2>/dev/null) g0=$(cat "$P0/scaling_governor") g6=$(cat "$P6/scaling_governor") max0=$(cat "$P0/scaling_max_freq") max6=$(cat "$P6/scaling_max_freq") bg_cpus=$(cat /dev/cpuset/background/cpus 2>/dev/null)" | tee "$OUT/meta.txt"
+  run_cli status >> "$OUT/meta.txt" 2>&1 || true
 else
-  echo "STOCK_BOOT: state=$(cat /sys/kernel/sched_ext/state) g0=$(cat "$P0/scaling_governor") g6=$(cat "$P6/scaling_governor")" | tee "$OUT/meta.txt"
+  echo "BOOT(stock): state=$(cat /sys/kernel/sched_ext/state) g0=$(cat "$P0/scaling_governor") g6=$(cat "$P6/scaling_governor") max0=$(cat "$P0/scaling_max_freq") max6=$(cat "$P6/scaling_max_freq") bg_cpus=$(cat /dev/cpuset/background/cpus 2>/dev/null)" | tee "$OUT/meta.txt"
 fi
 
 # 保证亮屏并进入系统设置页（固定前景基准，避免锁屏或动态广告页干扰）
 input keyevent 224 >/dev/null 2>&1 || true
 am start -W -n com.android.settings/.Settings >/dev/null 2>&1 || am start -W com.android.settings >/dev/null 2>&1 || true
-sleep 2
+sleep 3
 
 # ---- Phase 1: 亮屏静止轻载 (12s) ----
 echo "[$MODE] Phase 1: idle (12s)..."
@@ -154,19 +194,22 @@ snap_sys idle_start
 k=0
 while [ "$k" -lt 6 ]; do
   sleep 2
-  printf '%s,%s,%s,%s,%s,%s,%s\n' \
+  printf '%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
     "$(ts_ms)" \
     "$(cat "$P0/scaling_cur_freq" 2>/dev/null)" \
     "$(cat "$P6/scaling_cur_freq" 2>/dev/null)" \
     "$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)" \
     "$(cat /sys/class/power_supply/battery/current_now 2>/dev/null)" \
     "$(cat /sys/class/thermal/thermal_zone62/temp 2>/dev/null)" \
-    "$(cat /sys/class/thermal/thermal_zone10/temp 2>/dev/null)" >> "$OUT/idle_samples.csv"
+    "$(cat /sys/class/thermal/thermal_zone10/temp 2>/dev/null)" \
+    "$(cat /sys/class/power_supply/usb/voltage_now 2>/dev/null || echo 0)" \
+    "$(cat /sys/class/power_supply/usb/current_now 2>/dev/null || echo 0)" >> "$OUT/idle_samples.csv"
   k=$((k + 1))
 done
 snap_sys idle_end
+[ "$IS_DAEMON" = "1" ] && { echo "=== HUB_IDLE ===" >> "$OUT/hub_trace.txt"; run_cli hub >> "$OUT/hub_trace.txt" 2>&1 || true; }
 
-# ---- Phase 2: 交互滑动 (Settings 12 次快速滑动 + 3s ftrace + gfxinfo) ----
+# ---- Phase 2: 交互滑动 (Settings 12 次快速滑动 + ftrace + gfxinfo) ----
 echo "[$MODE] Phase 2: scroll (12 flings + ftrace)..."
 dumpsys gfxinfo com.android.settings reset >/dev/null 2>&1 || true
 snap_sys scroll_start
@@ -187,8 +230,9 @@ while [ "$s" -lt 12 ]; do
 done
 snap_sys scroll_end
 dumpsys gfxinfo com.android.settings framestats > "$OUT/scroll_gfx.txt" 2>&1 || true
+[ "$IS_DAEMON" = "1" ] && { echo "=== HUB_SCROLL ===" >> "$OUT/hub_trace.txt"; run_cli hub >> "$OUT/hub_trace.txt" 2>&1 || true; }
 
-# ---- Phase 3: 瞬态应用冷/热启动 (3 轮) ----
+# ---- Phase 3: 瞬态应用冷启动 (3 轮 x 2 应用) ----
 echo "[$MODE] Phase 3: launch (3 cold rounds x 2 apps)..."
 : > "$OUT/launch.txt"
 for round in 1 2 3; do
@@ -212,7 +256,6 @@ am start -W -n com.android.settings/.Settings >/dev/null 2>&1 || true
 sleep 1
 dumpsys gfxinfo com.android.settings reset >/dev/null 2>&1 || true
 
-# 启动 4 路纯 CPU 后台任务并显式加入 Android background cgroup（模拟后台 dex2oat/备份/索引）
 b=0
 while [ "$b" -lt 4 ]; do
   ( md5sum /dev/zero >/dev/null 2>&1 ) &
@@ -242,10 +285,11 @@ while [ "$s" -lt 12 ]; do
 done
 snap_sys contention_end
 dumpsys gfxinfo com.android.settings framestats > "$OUT/contention_gfx.txt" 2>&1 || true
+[ "$IS_DAEMON" = "1" ] && { echo "=== HUB_CONT ===" >> "$OUT/hub_trace.txt"; run_cli hub >> "$OUT/hub_trace.txt" 2>&1 || true; }
 kill_burners
 sleep 2
 
-# ---- Phase 5: 持续重载计算（4 线程并发 1GB SHA-256，校验无性能回归）----
+# ---- Phase 5: 持续重载计算（4 线程并发 1GB SHA-256，校验零硬限频无性能回归）----
 echo "[$MODE] Phase 5: sustained 4-thread compute..."
 snap_sys compute_start
 t0=$(ts_ms)
@@ -261,22 +305,28 @@ t1=$(ts_ms)
 snap_sys compute_end
 echo "COMPUTE_ELAPSED_MS=$((t1 - t0))" > "$OUT/compute.txt"
 
-if [ "$MODE" = "scx" ]; then
-  echo "=== SCX_STATS_AFTER_BENCH ===" > "$OUT/handoff.txt"
-  FEATHER_DATA="$BASE/data" FEATHER_MODDIR="$BASE/mod" FEATHER_SCX_BIN="$BASE/scx_feather" "$BASE/feather" scx >> "$OUT/handoff.txt" 2>&1 || true
-  echo "=== HANDOFF_GAME_OFFICIAL ===" >> "$OUT/handoff.txt"
-  FEATHER_DATA="$BASE/data" FEATHER_MODDIR="$BASE/mod" FEATHER_SCX_BIN="$BASE/scx_feather" "$BASE/feather" mode game >> "$OUT/handoff.txt" 2>&1 || true
-  sleep 0.5
-  echo "state=$(cat /sys/kernel/sched_ext/state) g0=$(cat "$P0/scaling_governor") g6=$(cat "$P6/scaling_governor")" >> "$OUT/handoff.txt"
-  echo "=== HANDOFF_GAME_SCX ===" >> "$OUT/handoff.txt"
-  FEATHER_DATA="$BASE/data" FEATHER_MODDIR="$BASE/mod" FEATHER_SCX_BIN="$BASE/scx_feather" "$BASE/feather" set game_mode scx >> "$OUT/handoff.txt" 2>&1 || true
-  sleep 0.6
-  echo "state=$(cat /sys/kernel/sched_ext/state) ops=$(cat /sys/kernel/sched_ext/root/ops 2>/dev/null) g0=$(cat "$P0/scaling_governor") g6=$(cat "$P6/scaling_governor")" >> "$OUT/handoff.txt"
-  echo "=== HANDOFF_BACK_AUTO ===" >> "$OUT/handoff.txt"
-  FEATHER_DATA="$BASE/data" FEATHER_MODDIR="$BASE/mod" FEATHER_SCX_BIN="$BASE/scx_feather" "$BASE/feather" set game_mode official >> "$OUT/handoff.txt" 2>&1 || true
-  FEATHER_DATA="$BASE/data" FEATHER_MODDIR="$BASE/mod" FEATHER_SCX_BIN="$BASE/scx_feather" "$BASE/feather" mode auto >> "$OUT/handoff.txt" 2>&1 || true
-  sleep 0.5
-  echo "state=$(cat /sys/kernel/sched_ext/state) ops=$(cat /sys/kernel/sched_ext/root/ops 2>/dev/null) g0=$(cat "$P0/scaling_governor") g6=$(cat "$P6/scaling_governor")" >> "$OUT/handoff.txt"
+if [ "$IS_DAEMON" = "1" ]; then
+  {
+    echo "=== SCX_STATS_AFTER_BENCH ==="
+    run_cli scx 2>&1 || true
+    echo "=== COREALLOC_STATUS ==="
+    run_cli corealloc 2>&1 || true
+    echo "=== MARKDOWN_LOG_TAIL ==="
+    run_cli log 25 2>&1 || true
+    echo "=== HANDOFF_GAME_OFFICIAL ==="
+    run_cli mode game 2>&1 || true
+    sleep 0.5
+    echo "state=$(cat /sys/kernel/sched_ext/state) g0=$(cat "$P0/scaling_governor") g6=$(cat "$P6/scaling_governor") bg_cpus=$(cat /dev/cpuset/background/cpus 2>/dev/null)"
+    echo "=== HANDOFF_GAME_SCX ==="
+    run_cli set game_mode scx 2>&1 || true
+    sleep 0.6
+    echo "state=$(cat /sys/kernel/sched_ext/state) ops=$(cat /sys/kernel/sched_ext/root/ops 2>/dev/null) g0=$(cat "$P0/scaling_governor") g6=$(cat "$P6/scaling_governor")"
+    echo "=== HANDOFF_BACK_AUTO ==="
+    run_cli set game_mode official 2>&1 || true
+    run_cli mode auto 2>&1 || true
+    sleep 0.5
+    echo "state=$(cat /sys/kernel/sched_ext/state) ops=$(cat /sys/kernel/sched_ext/root/ops 2>/dev/null) g0=$(cat "$P0/scaling_governor") g6=$(cat "$P6/scaling_governor") bg_cpus=$(cat /dev/cpuset/background/cpus 2>/dev/null)"
+  } > "$OUT/handoff.txt"
 fi
 
 echo "[$MODE] DONE."

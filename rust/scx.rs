@@ -267,20 +267,6 @@ pub fn update_thermal_headroom(now: Instant, force: bool) -> i32 {
     st().scx.headroom_pct
 }
 
-/// 供 WALT 回退路径使用：当热裕量偏低时给出额外频率收紧系数（0..100）
-pub fn thermal_cap_scale() -> i32 {
-    if st().c.scx_thermal_guard == 0 {
-        return 100;
-    }
-    let hr = st().scx.headroom_pct;
-    if hr >= 40 {
-        100
-    } else {
-        // hr=40 -> 100%, hr=0 -> 76%（平滑收紧，绝不断崖）
-        (76 + hr * 24 / 40).clamp(70, 100)
-    }
-}
-
 fn find_sf_tgid(now: Instant) -> u32 {
     if st().scx.sf_tgid > 0
         && st().scx.sf_checked.map(|t| now.duration_since(t) < Duration::from_secs(30)).unwrap_or(false)
@@ -592,12 +578,13 @@ fn topology_masks() -> (u64, u64, u64, u64, u32) {
 fn build_cfg_line(now: Instant) -> String {
     let (perf_mask, prime_mask, bg_mask, all_mask, nr_cpus) = topology_masks();
     let cur = st().rt.cur.clone();
-    let iv = st().c.intensity.clamp(0, 100);
     let hr = update_thermal_headroom(now, false);
+    let dec = crate::hub::evaluate(now, hr);
     let batt = st().rt.last_batt;
     let bstat = st().rt.last_status.clone();
     let low_batt = (batt > 0 && batt <= 20 && bstat != "Charging" && bstat != "Full") as u32;
     let launching = st().rt.burst_until.map(|t| now < t).unwrap_or(false);
+    // 仅真实触控或启动窗口置 interactive=1，绝不用轻微饥饿伪造永久交互态拖高日常功耗
     let interactive = st().rt.interactive || launching;
     let fg_tgid = fg::top_pid().max(0) as u32;
     let sf_tgid = find_sf_tgid(now);
@@ -611,72 +598,10 @@ fn build_cfg_line(now: Instant) -> String {
         _ => 0,
     };
 
-    // 时间片策略：游戏/交互 1.5ms 短片抢响应，日常 2.0ms，后台 4.0ms 批处理但可随时被 CRIT 抢占
+    // 时间片策略：游戏/交互/流畅护栏 1.5ms 短片抢响应，日常 2.0ms，后台 4.0ms 批处理但可随时被 CRIT 抢占
     let slice_crit_ns: u32 = if mode_id == 3 || interactive { 1_500_000 } else { 2_000_000 };
     let slice_fg_ns: u32 = if mode_id == 3 { 2_500_000 } else { 3_000_000 };
     let slice_bg_ns: u32 = 4_000_000;
-
-    // 随 intensity 偏移（50 基准，±16%）
-    let shift_cap = |base_pct: i32| -> u32 {
-        let p = (base_pct + (50 - iv) * 8 / 25).clamp(25, 100);
-        (p as u32 * 1024) / 100
-    };
-
-    let (mut perf_cap, mut prime_cap, mut bg_cap, touch_floor, launch_floor, util_margin_pct) = match mode_id {
-        // battery：精准锚定 SM8850 低频极省电甜点（policy0 ~2.11GHz@0.16W / policy6 ~1.86GHz@0.40W）
-        1 => (shift_cap(58), shift_cap(40), 220u32, 340u32, 620u32, 110u32),
-        2 => (shift_cap(54), 0u32, 200u32, 0u32, 0u32, 106u32),               // sleep：彻底封停超大核
-        3 => (1024u32, 1024u32, 300u32, 560u32, 880u32, 125u32),              // game (scx)
-        4 => (1024u32, 1024u32, 380u32, 560u32, 880u32, 125u32),              // perf
-        5 => {
-            // custom：遵循单应用百分比上限
-            let (ap, apr) = if st().rt.app_idx >= 0 {
-                st().apps.get(st().rt.app_idx as usize).map(|a| (a.perf, a.prime)).unwrap_or((100, 100))
-            } else {
-                (100, 100)
-            };
-            ((ap as u32 * 1024) / 100, (apr as u32 * 1024) / 100, 300u32, 440u32, 760u32, 118u32)
-        }
-        _ => {
-            // daily（SM8850 实测甜点对齐）：
-            //   - 冷启动窗口 (launching)：双簇 100% 全放开 + launch_floor=860 极速首帧；
-            //   - 日常触控交互 (interactive && !launching)：性能簇全放开 (3.63GHz@1.32W)，超大核封顶
-            //     79% (~3.65GHz@1.65W) 切掉 3.97–4.61GHz (2.79–5.37W) 指数能耗悬崖，省电 69% 且零掉帧；
-            //   - 离手空闲：精准对齐 policy0 2.50GHz (69%, V_rel=1.23) / policy6 2.30GHz (50%, V_rel=1.10) 甜点。
-            if launching {
-                (1024u32, 1024u32, 260u32, 440u32, 860u32, 120u32)
-            } else if interactive {
-                (1024u32, 810u32, 240u32, 420u32, 860u32, 118u32)
-            } else {
-                (shift_cap(69), shift_cap(50), 230u32, 400u32, 820u32, 114u32)
-            }
-        }
-    };
-
-    // 超大核晋升阈值（面向 SM8850 全大核 2+6 标定：policy0 同 IPC 且能效高 2.39x，
-    // 受 scx_prime_bias 0..100 调节：0=840 最省电，50=680 均衡，100=520 激进；游戏/满速期下调 140）
-    let bias = st().c.scx_prime_bias.clamp(0, 100);
-    let mut prime_thresh = (840 - bias * 320 / 100).clamp(320, 920) as u32;
-    if mode_id == 3 || mode_id == 4 {
-        prime_thresh = prime_thresh.saturating_sub(140).max(280);
-    } else if mode_id == 1 || low_batt != 0 {
-        prime_thresh = (prime_thresh + 140).min(940);
-    }
-
-    // 热裕量闭环：优先收紧高功耗超大核并抬高晋升门槛，最后平滑收敛性能簇
-    if st().c.scx_thermal_guard != 0 && hr < 100 {
-        let deficit = (100 - hr) as u32; // 0..100
-        if prime_cap > 0 {
-            let p_scale = 100u32.saturating_sub(deficit * 45 / 100).max(50);
-            prime_cap = (prime_cap * p_scale) / 100;
-        }
-        prime_thresh = (prime_thresh + deficit * 240 / 100).min(960);
-        if hr < 40 {
-            let c_scale = (78 + (hr as u32) * 22 / 40).clamp(72, 100);
-            perf_cap = (perf_cap * c_scale) / 100;
-        }
-        bg_cap = bg_cap.min(240 + (hr as u32));
-    }
 
     let compact = st().c.scx_compaction.clamp(0, 1) as u32;
     let preempt = st().c.scx_preempt.clamp(0, 1) as u32;
@@ -691,9 +616,9 @@ fn build_cfg_line(now: Instant) -> String {
         nr_cpus, mode_id, interactive as u32, launching as u32,
         fg_tgid, sf_tgid,
         slice_crit_ns, slice_fg_ns, slice_bg_ns,
-        perf_cap, prime_cap, bg_cap,
-        touch_floor, launch_floor, util_margin_pct,
-        prime_thresh, compact, hr.clamp(0, 100) as u32, preempt, low_batt,
+        dec.perf_soft_cap, dec.prime_soft_cap, dec.bg_cap,
+        dec.touch_floor, dec.launch_floor, dec.util_margin_pct,
+        dec.prime_thresh, compact, hr.clamp(0, 100) as u32, preempt, low_batt,
         perf_cpu_cap
     )
 }
@@ -746,6 +671,7 @@ fn refresh_stats(now: Instant, force: bool) {
             _ => {}
         }
     }
+    crate::hub::ingest_scx_feedback(now, st().scx.stats.starve, st().scx.stats.crit);
     if !attached_live {
         logmsg("scx: 检测到内核看门狗或外部事件已卸载 feather_scx，恢复原厂调速器并暂退回退模式");
         st().scx.attached = false;
@@ -803,7 +729,7 @@ fn want_scx_for_scene() -> Result<(), (&'static str, &'static str)> {
 
 /// 主同步入口：按当前场景/交互/热裕量决定挂载、热更新、让渡或回退
 pub fn sync(now: Instant, force_thermal: bool) {
-    update_thermal_headroom(now, force_thermal);
+    let hr = update_thermal_headroom(now, force_thermal);
 
     match want_scx_for_scene() {
         Err((eng, why)) => {
@@ -817,6 +743,7 @@ pub fn sync(now: Instant, force_thermal: bool) {
             if eng == "off" || (eng == "fallback_walt" && why == "cfg_off") {
                 stop_child();
             }
+            crate::hub::evaluate(now, hr);
         }
         Ok(()) => {
             if !st().scx.attached {
@@ -870,8 +797,8 @@ pub fn sync(now: Instant, force_thermal: bool) {
                     }
                 }
             } else {
-                push_cfg_if_changed(now);
                 refresh_stats(now, false);
+                push_cfg_if_changed(now);
             }
         }
     }
@@ -881,10 +808,6 @@ pub fn on_fast_event(now: Instant) {
     if st().scx.attached {
         push_cfg_if_changed(now);
     }
-}
-
-pub fn is_attached() -> bool {
-    st().scx.attached
 }
 
 pub fn shutdown() {

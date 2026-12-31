@@ -23,8 +23,6 @@ extern "C" {
     pub fn kill(pid: CInt, sig: CInt) -> CInt;
     pub fn getpid() -> CInt;
     pub fn sched_setaffinity(pid: CInt, len: usize, mask: *const u8) -> CInt;
-    pub fn sched_getaffinity(pid: CInt, len: usize, mask: *mut u8) -> CInt;
-    pub fn sysconf(name: CInt) -> isize;
     pub fn fork() -> CInt;
     pub fn setsid() -> CInt;
     pub fn setpgid(pid: CInt, pgid: CInt) -> CInt;
@@ -43,18 +41,10 @@ extern "C" {
     pub fn waitpid(pid: CInt, status: *mut CInt, options: CInt) -> CInt;
     pub fn signal(sig: CInt, handler: usize) -> usize;
     pub fn poll(fds: *mut PollFd, nfds: u64, timeout: CInt) -> CInt;
-    pub fn clock_gettime(clk_id: CInt, tp: *mut Timespec) -> CInt;
     pub fn umask(mask: u32) -> u32;
     pub fn geteuid() -> u32;
     pub fn inotify_init1(flags: CInt) -> CInt;
     pub fn inotify_add_watch(fd: CInt, path: *const std::ffi::c_char, mask: u32) -> CInt;
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Timespec {
-    pub tv_sec: i64,
-    pub tv_nsec: i64,
 }
 
 #[repr(C)]
@@ -69,7 +59,6 @@ pub const POLLIN: i16 = 1;
 pub const POLLERR: i16 = 8;
 pub const POLLHUP: i16 = 16;
 pub const POLLNVAL: i16 = 32;
-pub const CLOCK_BOOTTIME: CInt = 7;
 pub const F_DUPFD_CLOEXEC: CInt = 1030;
 pub const O_WRONLY: CInt = 1;
 pub const EINTR: CInt = 4;
@@ -212,6 +201,7 @@ impl FdLru {
         Self { map: HashMap::new(), cap: cap.max(1), seq: 0, hits: 0, misses: 0 }
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.map.len()
     }
@@ -313,12 +303,6 @@ impl FdLru {
         Some(bytes)
     }
 
-    /// 读取整文件（适合多行 `/proc/stat`）。缓存命中走 pread(0)，零重开。
-    pub fn read_all(&mut self, path: &str, max_len: usize) -> Option<String> {
-        let b = self.read_bytes(path, max_len, false)?;
-        Some(String::from_utf8_lossy(&b).to_string())
-    }
-
     /// 读取首行并去首尾空格/Tab/CR（等价 rdline，单行 `/proc/.../{stat,schedstat,comm}` 单次 pread 完成）。
     pub fn read_line(&mut self, path: &str, max_len: usize) -> Option<String> {
         let b = self.read_bytes(path, max_len, true)?;
@@ -327,21 +311,9 @@ impl FdLru {
         Some(s.trim_matches(|c| c == ' ' || c == '\t' || c == '\r').to_string())
     }
 
-    /// 立即关闭并移除包含指定子串（如 `/task/1234/`）的缓存项。
+    #[cfg(test)]
     pub fn invalidate_contains(&mut self, needle: &str) {
         let drop_keys: Vec<String> = self.map.keys().filter(|k| k.contains(needle)).cloned().collect();
-        for k in drop_keys {
-            if let Some((fd, _)) = self.map.remove(&k) {
-                if fd >= 0 {
-                    unsafe { close(fd) };
-                }
-            }
-        }
-    }
-
-    /// 仅保留满足条件的缓存键，其余立即 close 并移除。
-    pub fn retain_keys<F: Fn(&str) -> bool>(&mut self, keep: F) {
-        let drop_keys: Vec<String> = self.map.keys().filter(|k| !keep(k)).cloned().collect();
         for k in drop_keys {
             if let Some((fd, _)) = self.map.remove(&k) {
                 if fd >= 0 {
@@ -408,10 +380,6 @@ pub fn wrp(path: &str, value: &str) -> bool {
         }
     }
     true
-}
-
-pub fn wrl(path: &str, v: i64) -> bool {
-    wrp(path, &v.to_string())
 }
 
 pub fn exists(path: &str) -> bool {
@@ -561,6 +529,7 @@ fn classify_log(msg: &str) -> (&'static str, String, String) {
     } else {
         match module.as_str() {
             "scx" => "⚡ `SCX`",
+            "hub" => "🧠 `HUB`",
             "corealloc" | "threads" => "🧩 `CORE`",
             "switch" | "policy" | "profile" | "scene" | "hmbird" | "caps" | "app" => "🎯 `SCENE`",
             "journal" | "restore" | "props" | "uclamp" | "boost" | "oplus" => "🛡️ `SAFE`",
@@ -718,21 +687,6 @@ pub fn pid_alive(pid: i64) -> bool {
     }
 }
 
-/// 读线程亲和：返回低 64 核位掩码
-pub fn get_affinity(tid: i64) -> Option<u64> {
-    let mut set = [0u8; 128];
-    if unsafe { sched_getaffinity(tid as CInt, set.len(), set.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    let mut mask = 0u64;
-    for i in 0..64u32 {
-        if set[(i / 8) as usize] & (1 << (i % 8)) != 0 {
-            mask |= 1u64 << i;
-        }
-    }
-    Some(mask)
-}
-
 /// 设线程亲和：掩码按位 0..63
 pub fn set_affinity(tid: i64, mask: u64) -> bool {
     if mask == 0 {
@@ -779,22 +733,6 @@ pub fn boot_id() -> String {
     rdline(&p)
         .or_else(|| rdline("/proc/sys/kernel/random/boot_id"))
         .unwrap_or_default()
-}
-
-/// 跨深度休眠持续计时的单调毫秒时钟（CLOCK_BOOTTIME，至少返回 1 避免与 0 哨兵混淆）
-pub fn now_boottime_ms() -> u64 {
-    let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
-    if unsafe { clock_gettime(CLOCK_BOOTTIME, &mut ts) } == 0 && ts.tv_sec >= 0 {
-        let ms = (ts.tv_sec as u64).saturating_mul(1000).saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000);
-        return ms.max(1);
-    }
-    1
-}
-
-pub fn parse_hex(s: &str) -> u64 {
-    let t = s.trim();
-    let t = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
-    u64::from_str_radix(t, 16).unwrap_or(0)
 }
 
 pub fn atoi_safe(s: &str, def: i32) -> i32 {
@@ -1020,241 +958,6 @@ pub fn run_first_line(argv: &[&str], timeout_ms: u64) -> Option<String> {
     s.lines().map(|l| l.trim()).find(|l| !l.is_empty()).map(|l| l.to_string())
 }
 
-// --------------------------------------------------------------- 迷你正则 ----
-// rules.conf 用 POSIX ERE 子集：^ $ . * + ? [...] | \x。标准库没有正则，
-// 这里是一个够用的回溯匹配器（规则与线程名都很短）。
-#[derive(Clone, Debug)]
-pub enum Node {
-    Lit(u8),
-    Any,
-    Class { neg: bool, items: Vec<(u8, u8)> },
-    Start,
-    End,
-    Quant(Box<Node>, u8), // 1='*' 2='+' 3='?'
-}
-
-#[derive(Clone, Debug)]
-pub struct Seq {
-    pub nodes: Vec<Node>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Regex {
-    pub alts: Vec<Seq>,
-    pub valid: bool,
-}
-
-impl Regex {
-    pub fn new(pat: &str) -> Regex {
-        let mut re = Regex { alts: Vec::new(), valid: false };
-        if pat.len() > 256 {
-            return re;
-        }
-        let b = pat.as_bytes();
-        let mut branches: Vec<&[u8]> = Vec::new();
-        let (mut i, mut start, mut in_class) = (0, 0, false);
-        while i < b.len() {
-            match b[i] {
-                b'\\' => i += 1,
-                b'[' => in_class = true,
-                b']' => in_class = false,
-                b'|' if !in_class => {
-                    branches.push(&b[start..i]);
-                    start = i + 1;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        branches.push(&b[start.min(b.len())..]);
-        for br in branches {
-            if br.is_empty() {
-                re.alts.clear();
-                return re;
-            }
-            match parse_seq(br) {
-                Some(seq) => re.alts.push(seq),
-                None => {
-                    re.alts.clear();
-                    return re;
-                }
-            }
-        }
-        re.valid = !re.alts.is_empty();
-        re
-    }
-
-    pub fn is_match(&self, text: &str) -> bool {
-        if !self.valid {
-            return false;
-        }
-        let t = text.as_bytes();
-        let mut budget: usize = 4096;
-        for seq in &self.alts {
-            if budget == 0 {
-                return false;
-            }
-            if matches!(seq.nodes.first(), Some(Node::Start)) {
-                if match_nodes(&seq.nodes[1..], t, 0, &mut budget) {
-                    return true;
-                }
-            } else {
-                for s in 0..=t.len() {
-                    if budget == 0 {
-                        return false;
-                    }
-                    if match_nodes(&seq.nodes, t, s, &mut budget) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-}
-
-fn parse_seq(b: &[u8]) -> Option<Seq> {
-    let mut nodes: Vec<Node> = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        let atom: Node = match c {
-            b'\\' => {
-                i += 1;
-                if i >= b.len() {
-                    Node::Lit(b'\\')
-                } else {
-                    let n = Node::Lit(b[i]);
-                    i += 1;
-                    n
-                }
-            }
-            b'.' => {
-                i += 1;
-                Node::Any
-            }
-            b'^' if nodes.is_empty() => {
-                i += 1;
-                nodes.push(Node::Start);
-                continue;
-            }
-            b'$' if i + 1 == b.len() => {
-                i += 1;
-                nodes.push(Node::End);
-                continue;
-            }
-            b'[' => {
-                let (node, ni) = parse_class(b, i)?;
-                i = ni;
-                node
-            }
-            _ => {
-                i += 1;
-                Node::Lit(c)
-            }
-        };
-        let mut q = 0;
-        if i < b.len() {
-            q = match b[i] {
-                b'*' => 1,
-                b'+' => 2,
-                b'?' => 3,
-                _ => 0,
-            };
-            if q != 0 {
-                i += 1;
-            }
-        }
-        nodes.push(if q == 0 { atom } else { Node::Quant(Box::new(atom), q) });
-    }
-    Some(Seq { nodes })
-}
-
-fn parse_class(b: &[u8], mut i: usize) -> Option<(Node, usize)> {
-    i += 1;
-    let mut neg = false;
-    if i < b.len() && b[i] == b'^' {
-        neg = true;
-        i += 1;
-    }
-    let mut items: Vec<(u8, u8)> = Vec::new();
-    while i < b.len() && b[i] != b']' {
-        let lo = if b[i] == b'\\' && i + 1 < b.len() {
-            i += 1;
-            b[i]
-        } else {
-            b[i]
-        };
-        i += 1;
-        if i + 1 < b.len() && b[i] == b'-' && b[i + 1] != b']' {
-            items.push((lo, b[i + 1]));
-            i += 2;
-        } else {
-            items.push((lo, lo));
-        }
-    }
-    if i >= b.len() {
-        return None; // 缺少 ']'
-    }
-    Some((Node::Class { neg, items }, i + 1))
-}
-
-fn one(n: &Node, t: &[u8], pos: usize) -> Option<usize> {
-    match n {
-        Node::Lit(c) => (pos < t.len() && t[pos] == *c).then_some(pos + 1),
-        Node::Any => (pos < t.len()).then_some(pos + 1),
-        Node::Class { neg, items } => {
-            if pos >= t.len() {
-                return None;
-            }
-            let c = t[pos];
-            let hit = items.iter().any(|&(lo, hi)| c >= lo && c <= hi);
-            (hit != *neg).then_some(pos + 1)
-        }
-        Node::Start => (pos == 0).then_some(pos),
-        Node::End => (pos == t.len()).then_some(pos),
-        Node::Quant(..) => None,
-    }
-}
-
-fn match_nodes(nodes: &[Node], t: &[u8], pos: usize, budget: &mut usize) -> bool {
-    if *budget == 0 {
-        return false;
-    }
-    *budget -= 1;
-    let Some(n) = nodes.first() else { return true };
-    let rest = &nodes[1..];
-    match n {
-        Node::Quant(inner, q) => {
-            let mut positions = vec![pos];
-            let mut cur = pos;
-            let max = if *q == 3 { 1 } else { usize::MAX };
-            while positions.len() <= max {
-                match one(inner, t, cur) {
-                    Some(np) if np != cur => {
-                        positions.push(np);
-                        cur = np;
-                    }
-                    _ => break,
-                }
-            }
-            let min = if *q == 2 { 1 } else { 0 };
-            let mut k = positions.len();
-            while k > min {
-                k -= 1;
-                if match_nodes(rest, t, positions[k], budget) {
-                    return true;
-                }
-            }
-            false
-        }
-        _ => match one(n, t, pos) {
-            Some(np) => match_nodes(rest, t, np, budget),
-            None => false,
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1297,6 +1000,7 @@ mod tests {
 
     #[test]
     fn markdown_log_formats_escapes_rotates_and_tails_valid_gfm() {
+        let _guard = crate::state::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = format!("/tmp/ft_mdlog_test_{}", unsafe { getpid() });
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();

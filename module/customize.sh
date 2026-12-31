@@ -9,7 +9,7 @@ if ! command -v abort >/dev/null 2>&1; then
   return 1 2>/dev/null || exit 1
 fi
 [ -n "${MODPATH:-}" ] || abort "MODPATH 为空，安装环境异常"
-ui_print "- 羽量调校 FeatherTune v5.0.1"
+ui_print "- 羽量调校 FeatherTune v6.0.0"
 ABI=$(getprop ro.product.cpu.abi 2>/dev/null)
 SDK=$(getprop ro.build.version.sdk 2>/dev/null)
 [ "$ABI" = "arm64-v8a" ] || abort "仅支持 arm64-v8a；当前 ABI: ${ABI:-unknown}"
@@ -37,13 +37,13 @@ RC=$?
 rm -rf "$MODPATH/.version-check" 2>/dev/null
 [ "$RC" = "0" ] && [ -n "$V" ] || abort "守护进程自检失败，不安装"
 ui_print "- 守护进程可执行: $V"
-for f in config.ini games.conf rules.conf corealloc.conf apps.conf labels.conf; do
+for f in config.ini games.conf corealloc.conf apps.conf labels.conf; do
   [ -f "$MODPATH/etc/$f" ] || abort "安装包缺少默认配置: $f"
 done
 
 mkdir -p "$DATA" 2>/dev/null || abort "无法创建用户数据目录"
 sh "$MODPATH/service.sh" stop || abort "旧进程未停止，保留现有配置并中止升级"
-for f in config.ini games.conf rules.conf corealloc.conf apps.conf labels.conf; do
+for f in config.ini games.conf corealloc.conf apps.conf labels.conf; do
   if [ ! -e "$DATA/$f" ]; then
     cp "$MODPATH/etc/$f" "$DATA/$f" || abort "无法初始化配置: $f"
     ui_print "- 初始化配置: $f"
@@ -105,23 +105,29 @@ if [ -f "$CONF" ]; then
     ui_print "- 已补全 v5.0 sched_ext 主调度配置项"
   fi
 fi
-# v3.2 → v3.3 无损补全核心分配双引擎与 OPLUS 内核协同配置键（默认关闭，保留用户已有键值）
+# v6.0 零硬限频与极简精简迁移：清理废弃硬限频/线程分配/杂项开关并补全中枢键
 if [ -f "$CONF" ]; then
-  ca_missing=""
-  for kv in core_alloc=0 core_alloc_cpuset=1 core_alloc_game_yield=1 core_alloc_skip_self=0 bouncing_guard=0 game_opt_unlimit=0; do
+  if grep -Eq '^[[:space:]]*(game_min_pct|thread_opt|kill_boost|io_tune|hmbird_tune|hmbird_coeff|hmbird_high_ratio|hmbird_heavy|hmbird_frame_per_sec|prop_adreno_no_aff|bouncing_guard|game_opt_unlimit|core_alloc_cpuset|core_alloc_skip_self)[[:space:]]*=' "$CONF"; then
+    sed -i -E 's/^[[:space:]]*((game_min_pct|thread_opt|kill_boost|io_tune|hmbird_tune|hmbird_coeff|hmbird_high_ratio|hmbird_heavy|hmbird_frame_per_sec|prop_adreno_no_aff|bouncing_guard|game_opt_unlimit|core_alloc_cpuset|core_alloc_skip_self)[[:space:]]*=)/# 已精简移除: \1/' "$CONF"
+    ui_print "- 已清理废弃硬限频/线程归位/冗余实验配置项"
+  fi
+  sed -i -E 's/^[[:space:]]*game_mode[[:space:]]*=[[:space:]]*(light|aggressive)([[:space:]]|#|$)/game_mode=official\2/' "$CONF" 2>/dev/null || true
+  hub_missing=""
+  for kv in hub_dynamic=1 hub_starve_guard=1 core_alloc=0 core_alloc_game_yield=1; do
     k=${kv%%=*}
-    has_key "$k" || ca_missing="${ca_missing}${kv}
+    has_key "$k" || hub_missing="${hub_missing}${kv}
 "
   done
-  if [ -n "$ca_missing" ]; then
+  if [ -n "$hub_missing" ]; then
     {
       echo ""
-      echo "# --- v3.3 新增：核心分配双引擎与 OPLUS 内核按场景协同（默认关闭，规则见 corealloc.conf）---"
-      printf '%s' "$ca_missing"
+      echo "# --- 动态调度中枢与 Scene 风格核心分配 ---"
+      printf '%s' "$hub_missing"
     } >> "$CONF"
-    ui_print "- 已补全 v3.3 核心分配与内核协同配置项（默认关闭）"
+    ui_print "- 已补全中枢与核心分配配置项"
   fi
 fi
+rm -f "$DATA/rules.conf" "$DATA/.prop.journal" 2>/dev/null
 # 合并新版游戏名单（只追加缺失的包名，去 CR 且确保尾部换行，不删除用户条目）
 if [ -f "$DATA/games.conf" ] && [ -f "$MODPATH/etc/games.conf" ]; then
   if [ -s "$DATA/games.conf" ] && [ -n "$(tail -c 1 "$DATA/games.conf" 2>/dev/null)" ]; then

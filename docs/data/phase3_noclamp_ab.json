@@ -1,0 +1,1021 @@
+{
+  "stock": {
+    "label": "STOCK",
+    "phases": {
+      "idle": {
+        "dt_s": 14.44,
+        "p0_mhz": 444.3,
+        "p0_hi_pct": 0.0,
+        "p0_deep_pct": 76.0,
+        "p6_mhz": 768.0,
+        "p6_deep_pct": 0.0,
+        "p6_wake": 0,
+        "shell_c": [
+          37.0,
+          37.0
+        ],
+        "cpu0_c": [
+          30.1,
+          30.1
+        ],
+        "ibat_ma": [
+          -194,
+          -196
+        ],
+        "p_tot_w": [
+          0.968,
+          0.964
+        ],
+        "max_freq": [
+          "3033600",
+          "3129600"
+        ],
+        "bg_cpuset": "0-5"
+      },
+      "scroll": {
+        "dt_s": 7.87,
+        "p0_mhz": 1138.8,
+        "p0_hi_pct": 0.3,
+        "p0_deep_pct": 29.8,
+        "p6_mhz": 934.1,
+        "p6_deep_pct": 100.0,
+        "p6_wake": 19,
+        "shell_c": [
+          37.0,
+          37.0
+        ],
+        "cpu0_c": [
+          30.5,
+          34.3
+        ],
+        "ibat_ma": [
+          -196,
+          -13
+        ],
+        "p_tot_w": [
+          0.946,
+          2.416
+        ],
+        "max_freq": [
+          "3628800",
+          "4608000"
+        ],
+        "bg_cpuset": "0-5",
+        "gfx": {
+          "total": "911",
+          "janky": "2 (0.22%)",
+          "p50": "9ms",
+          "p90": "12ms",
+          "p95": "13ms",
+          "p99": "14ms",
+          "hi_in": "1808",
+          "slow_ui": "0"
+        },
+        "ftrace": {
+          "dur_s": 3.44,
+          "switches_per_s": 12898.2,
+          "wake_n": 25216,
+          "wake_p50_us": 13,
+          "wake_p95_us": 163,
+          "wake_p99_us": 356,
+          "ui_wake_n": 3443,
+          "ui_wake_p50_us": 14,
+          "ui_wake_p95_us": 142,
+          "ui_wake_p99_us": 178,
+          "mig_total": 11258,
+          "mig_cross": 0,
+          "freq_per_s": 1647.2
+        }
+      },
+      "contention": {
+        "dt_s": 7.12,
+        "p0_mhz": 2362.0,
+        "p0_hi_pct": 0.0,
+        "p0_deep_pct": 0.0,
+        "p6_mhz": 1121.8,
+        "p6_deep_pct": 73.1,
+        "p6_wake": 483,
+        "shell_c": [
+          37.0,
+          37.0
+        ],
+        "cpu0_c": [
+          42.0,
+          44.4
+        ],
+        "ibat_ma": [
+          -30,
+          147
+        ],
+        "p_tot_w": [
+          2.281,
+          3.705
+        ],
+        "max_freq": [
+          "2361600",
+          "4608000"
+        ],
+        "bg_cpuset": "0-5",
+        "gfx": {
+          "total": "862",
+          "janky": "1 (0.12%)",
+          "p50": "7ms",
+          "p90": "8ms",
+          "p95": "9ms",
+          "p99": "11ms",
+          "hi_in": "1685",
+          "slow_ui": "0"
+        },
+        "ftrace": {
+          "dur_s": 3.34,
+          "switches_per_s": 13052.6,
+          "wake_n": 25926,
+          "wake_p50_us": 5,
+          "wake_p95_us": 94,
+          "wake_p99_us": 600,
+          "ui_wake_n": 3506,
+          "ui_wake_p50_us": 5,
+          "ui_wake_p95_us": 15,
+          "ui_wake_p99_us": 94,
+          "mig_total": 13793,
+          "mig_cross": 921,
+          "freq_per_s": 34.2
+        }
+      },
+      "compute": {
+        "dt_s": 1.19,
+        "p0_mhz": 1775.6,
+        "p0_hi_pct": 0.0,
+        "p0_deep_pct": 40.8,
+        "p6_mhz": 1863.6,
+        "p6_deep_pct": 76.7,
+        "p6_wake": 4,
+        "shell_c": [
+          37.0,
+          37.0
+        ],
+        "cpu0_c": [
+          35.5,
+          39.3
+        ],
+        "ibat_ma": [
+          147,
+          147
+        ],
+        "p_tot_w": [
+          3.69,
+          3.692
+        ],
+        "max_freq": [
+          "3033600",
+          "3129600"
+        ],
+        "bg_cpuset": "0-5"
+      }
+    },
+    "boot": "BOOT(stock): state=disabled g0=walt g6=walt max0=3033600 max6=3129600 bg_cpus=0-5",
+    "idle_samples": {
+      "f0_med_mhz": 537.6,
+      "f6_med_mhz": 768.0,
+      "ibat_avg_ma": -188.3,
+      "p_tot_avg_w": 1.011
+    },
+    "launch": {
+      "com.coloros.calculator": {
+        "runs": [
+          190,
+          175,
+          198
+        ],
+        "median_ms": 190,
+        "avg_ms": 187.7
+      },
+      "com.android.settings": {
+        "runs": [
+          167,
+          152,
+          175
+        ],
+        "median_ms": 167,
+        "avg_ms": 164.7
+      }
+    },
+    "compute_ms": 590
+  },
+  "iter1": {
+    "label": "ITER1",
+    "phases": {
+      "idle": {
+        "dt_s": 13.8,
+        "p0_mhz": 553.4,
+        "p0_hi_pct": 0.1,
+        "p0_deep_pct": 80.0,
+        "p6_mhz": 812.2,
+        "p6_deep_pct": 98.7,
+        "p6_wake": 62,
+        "shell_c": [
+          37.0,
+          37.0
+        ],
+        "cpu0_c": [
+          33.2,
+          31.6
+        ],
+        "ibat_ma": [
+          -198,
+          -186
+        ],
+        "p_tot_w": [
+          0.936,
+          1.047
+        ],
+        "max_freq": [
+          "3033600",
+          "3129600"
+        ],
+        "bg_cpuset": "0-5"
+      },
+      "scroll": {
+        "dt_s": 8.17,
+        "p0_mhz": 1645.1,
+        "p0_hi_pct": 0.1,
+        "p0_deep_pct": 45.8,
+        "p6_mhz": 1585.4,
+        "p6_deep_pct": 94.2,
+        "p6_wake": 207,
+        "shell_c": [
+          37.0,
+          37.0
+        ],
+        "cpu0_c": [
+          31.2,
+          35.9
+        ],
+        "ibat_ma": [
+          -186,
+          -17
+        ],
+        "p_tot_w": [
+          1.047,
+          2.385
+        ],
+        "max_freq": [
+          "3628800",
+          "4608000"
+        ],
+        "bg_cpuset": "0-5",
+        "gfx": {
+          "total": "929",
+          "janky": "1 (0.11%)",
+          "p50": "8ms",
+          "p90": "9ms",
+          "p95": "10ms",
+          "p99": "13ms",
+          "hi_in": "1804",
+          "slow_ui": "0"
+        },
+        "ftrace": {
+          "dur_s": 3.44,
+          "switches_per_s": 12861.3,
+          "wake_n": 23575,
+          "wake_p50_us": 11,
+          "wake_p95_us": 132,
+          "wake_p99_us": 198,
+          "ui_wake_n": 3348,
+          "ui_wake_p50_us": 13,
+          "ui_wake_p95_us": 124,
+          "ui_wake_p99_us": 155,
+          "mig_total": 5333,
+          "mig_cross": 169,
+          "freq_per_s": 1187.7
+        }
+      },
+      "contention": {
+        "dt_s": 7.33,
+        "p0_mhz": 2064.0,
+        "p0_hi_pct": 19.5,
+        "p0_deep_pct": 16.4,
+        "p6_mhz": 2136.2,
+        "p6_deep_pct": 91.6,
+        "p6_wake": 2152,
+        "shell_c": [
+          37.0,
+          37.0
+        ],
+        "cpu0_c": [
+          40.9,
+          49.0
+        ],
+        "ibat_ma": [
+          209,
+          196
+        ],
+        "p_tot_w": [
+          4.176,
+          4.095
+        ],
+        "max_freq": [
+          "3628800",
+          "4396800"
+        ],
+        "bg_cpuset": "0-5",
+        "gfx": {
+          "total": "872",
+          "janky": "1 (0.11%)",
+          "p50": "8ms",
+          "p90": "9ms",
+          "p95": "10ms",
+          "p99": "12ms",
+          "hi_in": "1100",
+          "slow_ui": "0"
+        },
+        "ftrace": {
+          "dur_s": 3.34,
+          "switches_per_s": 12747.6,
+          "wake_n": 22763,
+          "wake_p50_us": 7,
+          "wake_p95_us": 132,
+          "wake_p99_us": 3467,
+          "ui_wake_n": 3330,
+          "ui_wake_p50_us": 11,
+          "ui_wake_p95_us": 71,
+          "ui_wake_p99_us": 113,
+          "mig_total": 6725,
+          "mig_cross": 1178,
+          "freq_per_s": 1724.4
+        }
+      },
+      "compute": {
+        "dt_s": 0.88,
+        "p0_mhz": 1829.0,
+        "p0_hi_pct": 33.0,
+        "p0_deep_pct": 55.3,
+        "p6_mhz": 1186.0,
+        "p6_deep_pct": 100.0,
+        "p6_wake": 21,
+        "shell_c": [
+          37.0,
+          37.0
+        ],
+        "cpu0_c": [
+          36.3,
+          39.3
+        ],
+        "ibat_ma": [
+          196,
+          196
+        ],
+        "p_tot_w": [
+          4.081,
+          4.096
+        ],
+        "max_freq": [
+          "3033600",
+          "3129600"
+        ],
+        "bg_cpuset": "0-5"
+      }
+    },
+    "boot": "BOOT(iter1): state=enabled ops=feather_scx g0=schedutil g6=schedutil max0=3033600 max6=3129600 bg_cpus=0-5",
+    "idle_samples": {
+      "f0_med_mhz": 1948.8,
+      "f6_med_mhz": 768.0,
+      "ibat_avg_ma": -183,
+      "p_tot_avg_w": 1.061
+    },
+    "launch": {
+      "com.coloros.calculator": {
+        "runs": [
+          252,
+          200,
+          197
+        ],
+        "median_ms": 200,
+        "avg_ms": 216.3
+      },
+      "com.android.settings": {
+        "runs": [
+          168,
+          166,
+          166
+        ],
+        "median_ms": 166,
+        "avg_ms": 166.7
+      }
+    },
+    "compute_ms": 260,
+    "handoff": "=== SCX_STATS_AFTER_BENCH ===\nscx enable=1 engine=scx_feather attached=1 reason=active kernel_state=enabled btf=1 loader=1 schedutil=1\n  topo cpus=8 perf=0x3f prime=0xc0 bg=0xf all=0xff\n  tuning compaction=1 prime_bias=50 preempt=1 thermal_guard=1 headroom=100% skin=27530mC cpu=37000mC\n  stats local=166951 global=128427 crit=24671 perf=137408 prime=18986 bg=23377 preempt=4552 pskip=3373 bgrot=10 starve=912 cpuperf=180742 tctxfb=0\n=== COREALLOC_STATUS ===\ncorealloc(scene-cpuset) enable=0 yield_game=1 mode=off parked=0x0\n  groups @top-app=0-7 @foreground=0-5 @background=0-3 @system-background=0-3\n  app_rules=0 active_lease=none\n=== MARKDOWN_LOG_TAIL ===\n## 会话启动 · 12-31 16:18:12 (`v5.0.1` · PID `9282`)\n> **设备**：`PLK110` · **拓扑**：`2` 簇（性能 `policy0` / 超大 `policy6`）· **风驰**：`已检测` · **原厂调速器**：`walt` · **控制面**：`UNIX Socket (0600)`\n\n| 时间 | 级别 | 模块 | 事件详情 |\n| :--- | :---: | :--- | :--- |\n| `12-31 16:18:12` | 🟢 `INFO` | `daemon` | 就绪 v5.0.1 pid=9282 policies=2 perf=policy0 prime=policy6 hmbird=1 gov=walt |\n| `12-31 16:18:12` | ⚡ `SCX` | `scx` | feather_scx 已挂载并协同 schedutil 生效 |\n| `12-31 16:18:12` | 🎯 `SCENE` | `switch` | - -> daily (fg=com.android.settings, tier=T3_BURST, soft=3628800kHz/4608000kHz) |\n| `12-31 16:18:46` | 🧠 `HUB` | `hub` | 流畅护栏触发（starve=70/s 连续 3 拍），临时全放开 T3_BURST 8s 保帧 |\n=== HANDOFF_GAME_OFFICIAL ===\napplied=game tier=T3_BURST perf=3628800 prime=4608000\nstate=disabled g0=walt g6=walt bg_cpus=0-5\n=== HANDOFF_GAME_SCX ===\napplied=game tier=T3_BURST perf=3628800 prime=4608000\nstate=enabled ops=feather_scx g0=schedutil g6=schedutil\n=== HANDOFF_BACK_AUTO ===\napplied=game tier=T3_BURST perf=3628800 prime=4608000\napplied=daily tier=T3_BURST perf=3628800 prime=4608000\nstate=enabled ops=feather_scx g0=schedutil g6=schedutil bg_cpus=0-5"
+  },
+  "iter2": {
+    "label": "ITER2",
+    "phases": {
+      "idle": {
+        "dt_s": 13.91,
+        "p0_mhz": 598.5,
+        "p0_hi_pct": 0.3,
+        "p0_deep_pct": 79.4,
+        "p6_mhz": 1055.6,
+        "p6_deep_pct": 100.0,
+        "p6_wake": 69,
+        "shell_c": [
+          37.0,
+          37.0
+        ],
+        "cpu0_c": [
+          32.0,
+          31.2
+        ],
+        "ibat_ma": [
+          -161,
+          -182
+        ],
+        "p_tot_w": [
+          1.235,
+          1.063
+        ],
+        "max_freq": [
+          "3033600",
+          "3129600"
+        ],
+        "bg_cpuset": "0-3"
+      },
+      "scroll": {
+        "dt_s": 8.35,
+        "p0_mhz": 1782.4,
+        "p0_hi_pct": 2.8,
+        "p0_deep_pct": 37.5,
+        "p6_mhz": 1555.7,
+        "p6_deep_pct": 91.7,
+        "p6_wake": 207,
+        "shell_c": [
+          37.0,
+          37.0
+        ],
+        "cpu0_c": [
+          31.6,
+          35.9
+        ],
+        "ibat_ma": [
+          -153,
+          39
+        ],
+        "p_tot_w": [
+          1.296,
+          2.834
+        ],
+        "max_freq": [
+          "3628800",
+          "4608000"
+        ],
+        "bg_cpuset": "0-3",
+        "gfx": {
+          "total": "923",
+          "janky": "1 (0.11%)",
+          "p50": "8ms",
+          "p90": "12ms",
+          "p95": "13ms",
+          "p99": "14ms",
+          "hi_in": "1840",
+          "slow_ui": "0"
+        },
+        "ftrace": {
+          "dur_s": 3.44,
+          "switches_per_s": 12461.4,
+          "wake_n": 22676,
+          "wake_p50_us": 11,
+          "wake_p95_us": 139,
+          "wake_p99_us": 259,
+          "ui_wake_n": 3354,
+          "ui_wake_p50_us": 12,
+          "ui_wake_p95_us": 131,
+          "ui_wake_p99_us": 180,
+          "mig_total": 4691,
+          "mig_cross": 133,
+          "freq_per_s": 1551.1
+        }
+      },
+      "contention": {
+        "dt_s": 7.39,
+        "p0_mhz": 2096.2,
+        "p0_hi_pct": 22.4,
+        "p0_deep_pct": 15.3,
+        "p6_mhz": 2158.0,
+        "p6_deep_pct": 91.5,
+        "p6_wake": 1664,
+        "shell_c": [
+          37.0,
+          37.0
+        ],
+        "cpu0_c": [
+          42.0,
+          47.5
+        ],
+        "ibat_ma": [
+          -85,
+          231
+        ],
+        "p_tot_w": [
+          1.845,
+          4.357
+        ],
+        "max_freq": [
+          "3628800",
+          "4608000"
+        ],
+        "bg_cpuset": "0-3",
+        "gfx": {
+          "total": "880",
+          "janky": "0 (0.00%)",
+          "p50": "8ms",
+          "p90": "8ms",
+          "p95": "9ms",
+          "p99": "10ms",
+          "hi_in": "848",
+          "slow_ui": "0"
+        },
+        "ftrace": {
+          "dur_s": 3.34,
+          "switches_per_s": 15736.9,
+          "wake_n": 30235,
+          "wake_p50_us": 6,
+          "wake_p95_us": 397,
+          "wake_p99_us": 3845,
+          "ui_wake_n": 3335,
+          "ui_wake_p50_us": 7,
+          "ui_wake_p95_us": 69,
+          "ui_wake_p99_us": 184,
+          "mig_total": 11376,
+          "mig_cross": 942,
+          "freq_per_s": 1891.7
+        }
+      },
+      "compute": {
+        "dt_s": 0.95,
+        "p0_mhz": 1823.8,
+        "p0_hi_pct": 32.9,
+        "p0_deep_pct": 53.2,
+        "p6_mhz": 1656.0,
+        "p6_deep_pct": 100.0,
+        "p6_wake": 20,
+        "shell_c": [
+          37.0,
+          37.0
+        ],
+        "cpu0_c": [
+          35.9,
+          38.2
+        ],
+        "ibat_ma": [
+          -187,
+          -187
+        ],
+        "p_tot_w": [
+          1.027,
+          1.025
+        ],
+        "max_freq": [
+          "3033600",
+          "3129600"
+        ],
+        "bg_cpuset": "0-3"
+      }
+    },
+    "boot": "BOOT(iter2): state=enabled ops=feather_scx g0=schedutil g6=schedutil max0=3033600 max6=3129600 bg_cpus=0-3",
+    "idle_samples": {
+      "f0_med_mhz": 1084.8,
+      "f6_med_mhz": 768.0,
+      "ibat_avg_ma": -181,
+      "p_tot_avg_w": 1.077
+    },
+    "launch": {
+      "com.coloros.calculator": {
+        "runs": [
+          254,
+          199,
+          191
+        ],
+        "median_ms": 199,
+        "avg_ms": 214.7
+      },
+      "com.android.settings": {
+        "runs": [
+          162,
+          175,
+          163
+        ],
+        "median_ms": 163,
+        "avg_ms": 166.7
+      }
+    },
+    "compute_ms": 260,
+    "handoff": "=== SCX_STATS_AFTER_BENCH ===\nscx enable=1 engine=scx_feather attached=1 reason=active kernel_state=enabled btf=1 loader=1 schedutil=1\n  topo cpus=8 perf=0x3f prime=0xc0 bg=0xf all=0xff\n  tuning compaction=1 prime_bias=50 preempt=1 thermal_guard=1 headroom=100% skin=27616mC cpu=38200mC\n  stats local=161978 global=132522 crit=26128 perf=133513 prime=17647 bg=24014 preempt=6835 pskip=3860 bgrot=2 starve=1058 cpuperf=163716 tctxfb=0\n=== COREALLOC_STATUS ===\ncorealloc(scene-cpuset) enable=1 yield_game=1 mode=groups parked=0x0\n  groups @top-app=0-7 @foreground=0-5 @background=0-3 @system-background=0-3\n  app_rules=0 active_lease=none\n=== MARKDOWN_LOG_TAIL ===\n## 会话启动 · 12-31 16:19:20 (`v5.0.1` · PID `13445`)\n> **设备**：`PLK110` · **拓扑**：`2` 簇（性能 `policy0` / 超大 `policy6`）· **风驰**：`已检测` · **原厂调速器**：`walt` · **控制面**：`UNIX Socket (0600)`\n\n| 时间 | 级别 | 模块 | 事件详情 |\n| :--- | :---: | :--- | :--- |\n| `12-31 16:19:20` | 🟢 `INFO` | `daemon` | 就绪 v5.0.1 pid=13445 policies=2 perf=policy0 prime=policy6 hmbird=1 gov=walt |\n| `12-31 16:19:20` | ⚡ `SCX` | `scx` | feather_scx 已挂载并协同 schedutil 生效 |\n| `12-31 16:19:20` | 🎯 `SCENE` | `switch` | - -> daily (fg=com.android.settings, tier=T3_BURST, soft=3628800kHz/4608000kHz) |\n| `12-31 16:19:53` | 🧠 `HUB` | `hub` | 流畅护栏触发（starve=50/s 连续 3 拍），临时全放开 T3_BURST 8s 保帧 |\n=== HANDOFF_GAME_OFFICIAL ===\napplied=game tier=T3_BURST perf=3628800 prime=4608000\nstate=disabled g0=walt g6=walt bg_cpus=0-5\n=== HANDOFF_GAME_SCX ===\napplied=game tier=T3_BURST perf=3628800 prime=4608000\nstate=enabled ops=feather_scx g0=schedutil g6=schedutil\n=== HANDOFF_BACK_AUTO ===\napplied=game tier=T3_BURST perf=3628800 prime=4608000\napplied=daily tier=T3_BURST perf=3628800 prime=4608000\nstate=enabled ops=feather_scx g0=schedutil g6=schedutil bg_cpus=0-3"
+  },
+  "iter3_noca": {
+    "label": "ITER3_NOCA",
+    "phases": {
+      "idle": {
+        "dt_s": 14.21,
+        "p0_mhz": 500.8,
+        "p0_hi_pct": 0.0,
+        "p0_deep_pct": 79.5,
+        "p6_mhz": 771.4,
+        "p6_deep_pct": 96.5,
+        "p6_wake": 49,
+        "shell_c": [
+          37.0,
+          37.0
+        ],
+        "cpu0_c": [
+          30.1,
+          30.1
+        ],
+        "ibat_ma": [
+          -179,
+          -192
+        ],
+        "p_tot_w": [
+          1.086,
+          0.983
+        ],
+        "max_freq": [
+          "3033600",
+          "3129600"
+        ],
+        "bg_cpuset": "0-5"
+      },
+      "scroll": {
+        "dt_s": 8.63,
+        "p0_mhz": 1137.1,
+        "p0_hi_pct": 0.0,
+        "p0_deep_pct": 44.6,
+        "p6_mhz": 865.1,
+        "p6_deep_pct": 93.3,
+        "p6_wake": 229,
+        "shell_c": [
+          37.0,
+          37.0
+        ],
+        "cpu0_c": [
+          30.1,
+          34.3
+        ],
+        "ibat_ma": [
+          -192,
+          -42
+        ],
+        "p_tot_w": [
+          0.997,
+          2.187
+        ],
+        "max_freq": [
+          "3628800",
+          "4608000"
+        ],
+        "bg_cpuset": "0-5",
+        "gfx": {
+          "total": "977",
+          "janky": "1 (0.10%)",
+          "p50": "9ms",
+          "p90": "12ms",
+          "p95": "13ms",
+          "p99": "15ms",
+          "hi_in": "1951",
+          "slow_ui": "0"
+        },
+        "ftrace": {
+          "dur_s": 3.51,
+          "switches_per_s": 12780.5,
+          "wake_n": 23721,
+          "wake_p50_us": 13,
+          "wake_p95_us": 149,
+          "wake_p99_us": 243,
+          "ui_wake_n": 3441,
+          "ui_wake_p50_us": 19,
+          "ui_wake_p95_us": 142,
+          "ui_wake_p99_us": 205,
+          "mig_total": 5657,
+          "mig_cross": 167,
+          "freq_per_s": 819.1
+        }
+      },
+      "contention": {
+        "dt_s": 7.44,
+        "p0_mhz": 1699.7,
+        "p0_hi_pct": 8.7,
+        "p0_deep_pct": 19.5,
+        "p6_mhz": 1040.7,
+        "p6_deep_pct": 90.6,
+        "p6_wake": 1963,
+        "shell_c": [
+          37.0,
+          37.0
+        ],
+        "cpu0_c": [
+          40.9,
+          43.6
+        ],
+        "ibat_ma": [
+          -62,
+          41
+        ],
+        "p_tot_w": [
+          2.042,
+          2.849
+        ],
+        "max_freq": [
+          "3628800",
+          "4608000"
+        ],
+        "bg_cpuset": "0-5",
+        "gfx": {
+          "total": "894",
+          "janky": "1 (0.11%)",
+          "p50": "8ms",
+          "p90": "9ms",
+          "p95": "9ms",
+          "p99": "12ms",
+          "hi_in": "1750",
+          "slow_ui": "0"
+        },
+        "ftrace": {
+          "dur_s": 3.36,
+          "switches_per_s": 12547.7,
+          "wake_n": 22489,
+          "wake_p50_us": 8,
+          "wake_p95_us": 160,
+          "wake_p99_us": 3419,
+          "ui_wake_n": 3365,
+          "ui_wake_p50_us": 15,
+          "ui_wake_p95_us": 104,
+          "ui_wake_p99_us": 301,
+          "mig_total": 7927,
+          "mig_cross": 1013,
+          "freq_per_s": 1774.0
+        }
+      },
+      "compute": {
+        "dt_s": 1.15,
+        "p0_mhz": 1522.4,
+        "p0_hi_pct": 0.0,
+        "p0_deep_pct": 48.3,
+        "p6_mhz": 768.0,
+        "p6_deep_pct": 100.0,
+        "p6_wake": 22,
+        "shell_c": [
+          37.0,
+          37.0
+        ],
+        "cpu0_c": [
+          34.3,
+          35.1
+        ],
+        "ibat_ma": [
+          41,
+          41
+        ],
+        "p_tot_w": [
+          2.85,
+          2.851
+        ],
+        "max_freq": [
+          "3033600",
+          "3129600"
+        ],
+        "bg_cpuset": "0-5"
+      }
+    },
+    "boot": "BOOT(iter3_noca): state=enabled ops=feather_scx g0=schedutil g6=schedutil max0=3033600 max6=3129600 bg_cpus=0-5",
+    "idle_samples": {
+      "f0_med_mhz": 1948.8,
+      "f6_med_mhz": 768.0,
+      "ibat_avg_ma": -189.2,
+      "p_tot_avg_w": 1.006
+    },
+    "launch": {
+      "com.coloros.calculator": {
+        "runs": [
+          259,
+          201,
+          199
+        ],
+        "median_ms": 201,
+        "avg_ms": 219.7
+      },
+      "com.android.settings": {
+        "runs": [
+          164,
+          181,
+          170
+        ],
+        "median_ms": 170,
+        "avg_ms": 171.7
+      }
+    },
+    "compute_ms": 360,
+    "handoff": "=== SCX_STATS_AFTER_BENCH ===\nscx enable=1 engine=scx_feather attached=1 reason=active kernel_state=enabled btf=1 loader=1 schedutil=1\n  topo cpus=8 perf=0x3f prime=0xc0 bg=0xf all=0xff\n  tuning compaction=1 prime_bias=50 preempt=1 thermal_guard=1 headroom=100% skin=26751mC cpu=35100mC\n  stats local=164270 global=126011 crit=25625 perf=136214 prime=18288 bg=21961 preempt=4908 pskip=3293 bgrot=1 starve=580 cpuperf=175775 tctxfb=0\n=== COREALLOC_STATUS ===\ncorealloc(scene-cpuset) enable=0 yield_game=1 mode=off parked=0x0\n  groups @top-app=0-7 @foreground=0-5 @background=0-3 @system-background=0-3\n  app_rules=0 active_lease=none\n=== MARKDOWN_LOG_TAIL ===\n## 会话启动 · 12-31 16:23:12 (`v5.0.1` · PID `17143`)\n> **设备**：`PLK110` · **拓扑**：`2` 簇（性能 `policy0` / 超大 `policy6`）· **风驰**：`已检测` · **原厂调速器**：`walt` · **控制面**：`UNIX Socket (0600)`\n\n| 时间 | 级别 | 模块 | 事件详情 |\n| :--- | :---: | :--- | :--- |\n| `12-31 16:23:12` | 🟢 `INFO` | `daemon` | 就绪 v5.0.1 pid=17143 policies=2 perf=policy0 prime=policy6 hmbird=1 gov=walt |\n| `12-31 16:23:12` | ⚡ `SCX` | `scx` | feather_scx 已挂载并协同 schedutil 生效 |\n| `12-31 16:23:12` | 🎯 `SCENE` | `switch` | - -> daily (fg=com.android.settings, tier=T3_BURST, soft=3628800kHz/4608000kHz) |\n=== HANDOFF_GAME_OFFICIAL ===\napplied=game tier=T3_BURST perf=3628800 prime=4608000\nstate=disabled g0=walt g6=walt bg_cpus=0-5\n=== HANDOFF_GAME_SCX ===\napplied=game tier=T3_BURST perf=3628800 prime=4608000\nstate=enabled ops=feather_scx g0=schedutil g6=schedutil\n=== HANDOFF_BACK_AUTO ===\napplied=game tier=T3_BURST perf=3628800 prime=4608000\napplied=daily tier=T3_BURST perf=3628800 prime=4608000\nstate=enabled ops=feather_scx g0=schedutil g6=schedutil bg_cpus=0-5"
+  },
+  "iter3": {
+    "label": "ITER3",
+    "phases": {
+      "idle": {
+        "dt_s": 14.19,
+        "p0_mhz": 504.0,
+        "p0_hi_pct": 0.1,
+        "p0_deep_pct": 81.7,
+        "p6_mhz": 769.3,
+        "p6_deep_pct": 100.0,
+        "p6_wake": 47,
+        "shell_c": [
+          37.0,
+          37.0
+        ],
+        "cpu0_c": [
+          30.8,
+          30.8
+        ],
+        "ibat_ma": [
+          -189,
+          -191
+        ],
+        "p_tot_w": [
+          1.006,
+          0.99
+        ],
+        "max_freq": [
+          "3033600",
+          "3129600"
+        ],
+        "bg_cpuset": "0-3"
+      },
+      "scroll": {
+        "dt_s": 8.57,
+        "p0_mhz": 1132.9,
+        "p0_hi_pct": 0.0,
+        "p0_deep_pct": 47.8,
+        "p6_mhz": 870.7,
+        "p6_deep_pct": 96.6,
+        "p6_wake": 203,
+        "shell_c": [
+          37.0,
+          37.0
+        ],
+        "cpu0_c": [
+          31.6,
+          33.2
+        ],
+        "ibat_ma": [
+          -158,
+          0
+        ],
+        "p_tot_w": [
+          1.254,
+          2.522
+        ],
+        "max_freq": [
+          "3628800",
+          "4608000"
+        ],
+        "bg_cpuset": "0-3",
+        "gfx": {
+          "total": "975",
+          "janky": "1 (0.10%)",
+          "p50": "9ms",
+          "p90": "10ms",
+          "p95": "11ms",
+          "p99": "13ms",
+          "hi_in": "1943",
+          "slow_ui": "0"
+        },
+        "ftrace": {
+          "dur_s": 3.5,
+          "switches_per_s": 12585.8,
+          "wake_n": 23361,
+          "wake_p50_us": 14,
+          "wake_p95_us": 144,
+          "wake_p99_us": 232,
+          "ui_wake_n": 3421,
+          "ui_wake_p50_us": 20,
+          "ui_wake_p95_us": 139,
+          "ui_wake_p99_us": 197,
+          "mig_total": 6514,
+          "mig_cross": 124,
+          "freq_per_s": 646.5
+        }
+      },
+      "contention": {
+        "dt_s": 7.52,
+        "p0_mhz": 1796.8,
+        "p0_hi_pct": 9.2,
+        "p0_deep_pct": 19.4,
+        "p6_mhz": 1082.6,
+        "p6_deep_pct": 91.9,
+        "p6_wake": 1786,
+        "shell_c": [
+          37.0,
+          37.0
+        ],
+        "cpu0_c": [
+          40.5,
+          42.8
+        ],
+        "ibat_ma": [
+          -11,
+          84
+        ],
+        "p_tot_w": [
+          2.432,
+          3.191
+        ],
+        "max_freq": [
+          "3628800",
+          "4608000"
+        ],
+        "bg_cpuset": "0-3",
+        "gfx": {
+          "total": "896",
+          "janky": "1 (0.11%)",
+          "p50": "8ms",
+          "p90": "9ms",
+          "p95": "9ms",
+          "p99": "12ms",
+          "hi_in": "1275",
+          "slow_ui": "0"
+        },
+        "ftrace": {
+          "dur_s": 3.36,
+          "switches_per_s": 12363.0,
+          "wake_n": 22174,
+          "wake_p50_us": 8,
+          "wake_p95_us": 161,
+          "wake_p99_us": 3378,
+          "ui_wake_n": 3324,
+          "ui_wake_p50_us": 14,
+          "ui_wake_p95_us": 101,
+          "ui_wake_p99_us": 203,
+          "mig_total": 7607,
+          "mig_cross": 677,
+          "freq_per_s": 1715.8
+        }
+      },
+      "compute": {
+        "dt_s": 1.04,
+        "p0_mhz": 1767.9,
+        "p0_hi_pct": 0.0,
+        "p0_deep_pct": 37.2,
+        "p6_mhz": 845.8,
+        "p6_deep_pct": 100.0,
+        "p6_wake": 16,
+        "shell_c": [
+          37.0,
+          37.0
+        ],
+        "cpu0_c": [
+          33.9,
+          35.9
+        ],
+        "ibat_ma": [
+          -77,
+          -77
+        ],
+        "p_tot_w": [
+          1.907,
+          1.922
+        ],
+        "max_freq": [
+          "3033600",
+          "3129600"
+        ],
+        "bg_cpuset": "0-3"
+      }
+    },
+    "boot": "BOOT(iter3): state=enabled ops=feather_scx g0=schedutil g6=schedutil max0=3033600 max6=3129600 bg_cpus=0-3",
+    "idle_samples": {
+      "f0_med_mhz": 1785.6,
+      "f6_med_mhz": 768.0,
+      "ibat_avg_ma": -187,
+      "p_tot_avg_w": 1.024
+    },
+    "launch": {
+      "com.coloros.calculator": {
+        "runs": [
+          265,
+          190,
+          183
+        ],
+        "median_ms": 190,
+        "avg_ms": 212.7
+      },
+      "com.android.settings": {
+        "runs": [
+          166,
+          155,
+          161
+        ],
+        "median_ms": 161,
+        "avg_ms": 160.7
+      }
+    },
+    "compute_ms": 360,
+    "handoff": "=== SCX_STATS_AFTER_BENCH ===\nscx enable=1 engine=scx_feather attached=1 reason=active kernel_state=enabled btf=1 loader=1 schedutil=1\n  topo cpus=8 perf=0x3f prime=0xc0 bg=0xf all=0xff\n  tuning compaction=1 prime_bias=50 preempt=1 thermal_guard=1 headroom=100% skin=26830mC cpu=35100mC\n  stats local=163368 global=121864 crit=24626 perf=136255 prime=17155 bg=22976 preempt=5746 pskip=2705 bgrot=1 starve=443 cpuperf=174105 tctxfb=0\n=== COREALLOC_STATUS ===\ncorealloc(scene-cpuset) enable=1 yield_game=1 mode=groups parked=0x0\n  groups @top-app=0-7 @foreground=0-5 @background=0-3 @system-background=0-3\n  app_rules=0 active_lease=none\n=== MARKDOWN_LOG_TAIL ===\n## 会话启动 · 12-31 16:24:22 (`v5.0.1` · PID `20036`)\n> **设备**：`PLK110` · **拓扑**：`2` 簇（性能 `policy0` / 超大 `policy6`）· **风驰**：`已检测` · **原厂调速器**：`walt` · **控制面**：`UNIX Socket (0600)`\n\n| 时间 | 级别 | 模块 | 事件详情 |\n| :--- | :---: | :--- | :--- |\n| `12-31 16:24:22` | 🟢 `INFO` | `daemon` | 就绪 v5.0.1 pid=20036 policies=2 perf=policy0 prime=policy6 hmbird=1 gov=walt |\n| `12-31 16:24:22` | ⚡ `SCX` | `scx` | feather_scx 已挂载并协同 schedutil 生效 |\n| `12-31 16:24:22` | 🎯 `SCENE` | `switch` | - -> daily (fg=com.android.settings, tier=T3_BURST, soft=3628800kHz/4608000kHz) |\n=== HANDOFF_GAME_OFFICIAL ===\napplied=game tier=T3_BURST perf=3628800 prime=4608000\nstate=disabled g0=walt g6=walt bg_cpus=0-5\n=== HANDOFF_GAME_SCX ===\napplied=game tier=T3_BURST perf=3628800 prime=4608000\nstate=enabled ops=feather_scx g0=schedutil g6=schedutil\n=== HANDOFF_BACK_AUTO ===\napplied=game tier=T3_BURST perf=3628800 prime=4608000\napplied=daily tier=T3_BURST perf=3628800 prime=4608000\nstate=enabled ops=feather_scx g0=schedutil g6=schedutil bg_cpus=0-3"
+  }
+}
