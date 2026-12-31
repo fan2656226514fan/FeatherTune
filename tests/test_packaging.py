@@ -82,6 +82,17 @@ class Packaging(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, cfg)
         self.assertIn('scx_enable=1', cfg)
+        # 零网络端口控制面与 Markdown 日志体系硬边界断言
+        net_rs = (ROOT / 'rust/net.rs').read_text(encoding='utf-8')
+        self.assertNotIn('TcpListener', net_rs)
+        self.assertNotIn('FEATHER_HTTP_PORT', net_rs)
+        idx_html = (ROOT / 'module/webroot/index.html').read_text(encoding='utf-8')
+        self.assertIn("connect-src 'none'", idx_html)
+        self.assertNotIn('127.0.0.1', idx_html)
+        act_sh = (ROOT / 'module/action.sh').read_text(encoding='utf-8')
+        self.assertNotIn('127.0.0.1', act_sh)
+        state_rs = (ROOT / 'rust/state.rs').read_text(encoding='utf-8')
+        self.assertIn('feather.md', state_rs)
         with self.assertRaises(SystemExit):
             build.validate('bin/cvchg.ko', b'\x7fELF\x02\x01' + b'\x00' * 64)
 

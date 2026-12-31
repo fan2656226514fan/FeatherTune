@@ -43,7 +43,6 @@ pub struct Paths {
     pub log: String,
     pub pid: String,
     pub sock: String,
-    pub web: String,
     pub journal: String,
     pub bright: String,
 }
@@ -88,11 +87,10 @@ pub fn path_init() -> Paths {
     p.labels = format!("{}/labels.conf", p.data);
     p.icons = format!("{}/icons", p.data);
     p.state = format!("{}/state", p.data);
-    p.log = format!("{}/feather.log", p.data);
+    p.log = format!("{}/feather.md", p.data);
     p.pid = format!("{}/featherd-daemon.pid", p.data);
     p.sock = format!("{}/control.sock", p.data);
     p.journal = format!("{}/.restore.journal", p.data);
-    p.web = env_or("FEATHER_WEBROOT", &format!("{}/webroot", p.moddir));
     p
 }
 
@@ -353,10 +351,6 @@ pub struct State {
     pub games_mtime: Option<(i64, i64)>,
     pub rules_mtime: Option<(i64, i64)>,
     pub conf_mtime: Option<(i64, i64)>,
-
-    pub http_port: i32,
-    pub http_errno: i32,
-    pub web_token: Option<String>,
 }
 
 impl State {
@@ -400,9 +394,6 @@ impl State {
             games_mtime: None,
             rules_mtime: None,
             conf_mtime: None,
-            http_port: 7891,
-            http_errno: 0,
-            web_token: None,
         }
     }
 }
@@ -425,11 +416,4 @@ pub fn state_init() {
     }
     st().p = path_init();
     st().trace = std::env::var("FEATHER_WR_TRACE").ok().filter(|v| !v.is_empty());
-    if let Ok(hp) = std::env::var("FEATHER_HTTP_PORT") {
-        if let Ok(v) = hp.parse::<i32>() {
-            if v > 0 && v < 65536 {
-                st().http_port = v;
-            }
-        }
-    }
 }

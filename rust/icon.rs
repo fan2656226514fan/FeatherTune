@@ -8,7 +8,6 @@
 //    * 兼容 AAB split APK（不再在低分条目上过早 break），修复 JPEG 0xFF 填充解析，
 //      即使高分条目也强制校验图片头维度有效（杜绝脏文本写入缓存）。
 // ============================================================================
-use std::collections::HashSet;
 use std::fs;
 use std::sync::{Mutex, OnceLock};
 
@@ -24,14 +23,12 @@ const UNZIP_CANDS: [&[&str]; 6] = [
 ];
 const ICON_MISS_TTL: i64 = 30 * 60;
 const ICON_CACHE_VER: &str = "4";
-const MAX_EXTRACT_WORKERS: usize = 2;
 
 #[derive(Default)]
 struct IconCache {
     unzip: Option<Vec<String>>,
     unzip_none: bool,
     ver_checked_dir: String,
-    in_flight: HashSet<String>,
 }
 
 fn cache() -> &'static Mutex<IconCache> {
@@ -261,18 +258,6 @@ fn img_dims(b: &[u8]) -> Option<(i64, i64)> {
     None
 }
 
-pub fn img_ctype(b: &[u8]) -> &'static str {
-    if b.len() > 8 && &b[0..4] == b"\x89PNG" {
-        "image/png"
-    } else if b.len() > 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
-        "image/webp"
-    } else if b.len() > 3 && b[0] == 0xFF && b[1] == 0xD8 {
-        "image/jpeg"
-    } else {
-        "application/octet-stream"
-    }
-}
-
 fn missed_in(dir: &str, pkg: &str) -> bool {
     let _g = cache().lock().unwrap_or_else(|e| e.into_inner());
     let text = fs::read_to_string(format!("{}/.miss", dir)).unwrap_or_default();
@@ -407,44 +392,4 @@ pub fn icon_get_in(icons_dir: &str, pkg: &str, force: bool) -> Option<String> {
 pub fn icon_get(pkg: &str, force: bool) -> Option<String> {
     let dir = crate::state::st().p.icons.clone();
     icon_get_in(&dir, pkg, force)
-}
-
-pub fn cached_in(icons_dir: &str, pkg: &str) -> Option<Vec<u8>> {
-    if !pkg_ok(pkg) {
-        return None;
-    }
-    ver_check_dir(icons_dir);
-    fs::read(format!("{}/{}", icons_dir, pkg)).ok().filter(|b| !b.is_empty())
-}
-
-/// 后台有界线程抠图（去重 + 最多 2 并发线程，进程内复用 unzip 探测缓存）
-pub fn spawn_extract_in(icons_dir: &str, pkg: &str, force: bool) -> bool {
-    if !pkg_ok(pkg) || (!force && missed_in(icons_dir, pkg)) {
-        return false;
-    }
-    {
-        let mut g = cache().lock().unwrap_or_else(|e| e.into_inner());
-        if g.in_flight.contains(pkg) {
-            return true;
-        }
-        if g.in_flight.len() >= MAX_EXTRACT_WORKERS {
-            return true;
-        }
-        g.in_flight.insert(pkg.to_string());
-    }
-    let dir_owned = icons_dir.to_string();
-    let pkg_owned = pkg.to_string();
-    let spawned = std::thread::Builder::new()
-        .name("feather-icon".into())
-        .spawn(move || {
-            let _ = icon_get_in(&dir_owned, &pkg_owned, force);
-            let mut g = cache().lock().unwrap_or_else(|e| e.into_inner());
-            g.in_flight.remove(&pkg_owned);
-        });
-    if spawned.is_err() {
-        let mut g = cache().lock().unwrap_or_else(|e| e.into_inner());
-        g.in_flight.remove(pkg);
-        return false;
-    }
-    true
 }

@@ -66,9 +66,6 @@ class PolicyRegressions(unittest.TestCase):
         for t in ("dumpsys", "settings", "getprop", "pm"):
             (fakebin / t).write_text("#!/bin/sh\nexit 0\n")
             (fakebin / t).chmod(0o755)
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
         self.env = dict(os.environ,
                         FEATHER_DATA=str(self.data), FEATHER_MODDIR=str(self.moddir),
                         FEATHER_CPU_ROOT=str(self.fake / "sys/devices/system/cpu"),
@@ -76,7 +73,6 @@ class PolicyRegressions(unittest.TestCase):
                         FEATHER_SYS_ROOT=str(self.fake / "sys"), FEATHER_PROC_ROOT=str(self.fake / "proc"),
                         FEATHER_DEV_ROOT=str(self.root / "nodev"),
                         FEATHER_HMBIRD_SYS=str(self.fake / "proc/sys/hmbird_II"),
-                        FEATHER_HTTP_PORT=str(port),
                         PATH=str(fakebin) + os.pathsep + os.environ.get("PATH", ""))
         self.daemon = None
 
@@ -381,7 +377,7 @@ class PolicyRegressions(unittest.TestCase):
         (self.moddir / "bin").mkdir(exist_ok=True)
         shutil.copy(self.binary, self.moddir / "bin/feather")
         (self.moddir / "bin/feather").chmod(0o755)
-        (self.data / "webui.token").write_text("deadbeef\n", encoding="utf-8")
+        (self.data / "feather.md").write_text("# test log\n", encoding="utf-8")
         r = subprocess.run(
             ["sh", str(self.moddir / "uninstall.sh")],
             env=self.env,

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """End-to-end regressions for FeatherTune Core Allocation dual-engine."""
-import http.client
 import os
 import pathlib
 import shutil
@@ -132,7 +131,7 @@ class FakeSm8850Env:
             write_text(tdir / "stat", stat_line)
         write_text(self.cg / "top-app/cgroup.procs", f"{pid}\n")
 
-    def env(self, port: int):
+    def env(self):
         e = os.environ.copy()
         e.update({
             "FEATHER_DATA": str(self.data),
@@ -144,7 +143,6 @@ class FakeSm8850Env:
             "FEATHER_PROC_ROOT": str(self.proc),
             "FEATHER_DEV_ROOT": str(self.dev),
             "FEATHER_HMBIRD_SYS": str(self.hm),
-            "FEATHER_HTTP_PORT": str(port),
         })
         return e
 
@@ -154,8 +152,7 @@ class CoreAllocTests(unittest.TestCase):
         self.bin = find_bin()
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="ft_ca_"))
         self.fake = FakeSm8850Env(self.tmp)
-        self.port = 26000 + (abs(hash(self._testMethodName)) % 4000)
-        self.env = self.fake.env(self.port)
+        self.env = self.fake.env()
         self.proc = None
 
     def tearDown(self):
@@ -190,15 +187,9 @@ class CoreAllocTests(unittest.TestCase):
                 out[k.strip()] = v.strip()
         return out
 
-    def http_req(self, path: str, token: str = ""):
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=6)
-        try:
-            hdrs = {"X-Feather-Token": token} if token else {}
-            conn.request("GET", path, headers=hdrs)
-            resp = conn.getresponse()
-            return resp.status, resp.read().decode("utf-8", errors="replace")
-        finally:
-            conn.close()
+    def cli_raw(self, *args) -> str:
+        r = subprocess.run([self.bin, *args], env=self.env, capture_output=True, text=True, timeout=6)
+        return r.stdout
 
     def test_01_default_off_zero_writes(self):
         """With core_alloc=0 (default), no /feathertune cpuset dirs or journal are created."""
@@ -398,38 +389,20 @@ class CoreAllocTests(unittest.TestCase):
         self.assertFalse((self.fake.cg / "feathertune").exists())
         self.assertFalse((self.fake.data / ".corealloc.journal").exists())
 
-    def test_07_http_auth_and_rule_crud_validation(self):
-        """All /corealloc HTTP endpoints require X-Feather-Token and reject invalid/unsafe rules."""
+    def test_07_socket_rule_crud_validation_and_zero_token(self):
+        """All corealloc CRUD commands work over private UNIX socket, reject invalid/unsafe rules, and create no webui.token."""
         self.start_daemon()
-        token = read_text(self.fake.data / "webui.token")
-        for p in (
-            "/corealloc",
-            "/corealloc/rules",
-            "/corealloc/app?p=com.test.a",
-            "/corealloc/set?p=com.test.a&s=perf",
-            "/corealloc/add?r=com.test.a%3Dperf",
-            "/corealloc/del?r=com.test.a%3Dperf",
-        ):
-            code, body = self.http_req(p)
-            self.assertEqual(code, 403, p)
-            self.assertIn("err=unauthorized", body)
-
-        # Authenticated CRUD + validation
-        code, body = self.http_req("/corealloc/add?r=*%3Dlow", token)
-        self.assertIn("err=bad_rule", body)
-        code, body = self.http_req("/corealloc/add?r=com.test.a%3Dperf", token)
-        self.assertEqual(code, 200)
-        self.assertIn("ok=added:com.test.a=perf", body)
-        code, body = self.http_req("/corealloc/app?p=com.test.a", token)
-        self.assertIn("found=1", body)
-        self.assertIn("mode=perf", body)
-        code, body = self.http_req("/corealloc/del?r=com.test.a%3Dperf", token)
-        self.assertIn("ok=deleted:com.test.a=perf", body)
-        code, body = self.http_req("/corealloc/app?p=com.test.a", token)
-        self.assertIn("found=0", body)
+        self.assertFalse((self.fake.data / "webui.token").exists())
+        self.assertIn("err=bad_rule", self.cli_raw("corealloc", "add", "*=low"))
+        self.assertIn("ok=added:com.test.a=perf", self.cli("corealloc", "add", "com.test.a=perf"))
+        info = self.cli("corealloc", "app", "com.test.a")
+        self.assertIn("found=1", info)
+        self.assertIn("mode=perf", info)
+        self.assertIn("ok=deleted:com.test.a=perf", self.cli("corealloc", "del", "com.test.a=perf"))
+        self.assertIn("found=0", self.cli("corealloc", "app", "com.test.a"))
 
     def test_08_presets_apply_clear_and_fd_lru_hits(self):
-        """One-click game presets require auth, suggest per-pkg profile, apply/clear atomically, and FdLru reuses fds with zero leak on restore."""
+        """One-click game presets suggest per-pkg profile, apply/clear atomically over UNIX socket, and FdLru reuses fds with zero leak on restore."""
         import re
 
         self.fake.set_fg_app(
@@ -442,34 +415,23 @@ class CoreAllocTests(unittest.TestCase):
             ],
         )
         self.start_daemon()
-        token = read_text(self.fake.data / "webui.token")
 
-        for p in ("/corealloc/presets", "/corealloc/preset?p=com.tencent.tmgp.dfm&id=ue_render"):
-            code, body = self.http_req(p)
-            self.assertEqual(code, 403, p)
-            self.assertIn("err=unauthorized", body)
-
-        code, body = self.http_req("/corealloc/presets", token)
-        self.assertEqual(code, 200)
+        body = self.cli("corealloc", "presets")
         self.assertIn("PRESET=ue_render|", body)
         self.assertIn("PRESET=anon_top2|", body)
 
-        # Suggested preset is reported even before any rule exists
-        code, app_before = self.http_req("/corealloc/app?p=com.tencent.tmgp.dfm", token)
+        app_before = self.cli("corealloc", "app", "com.tencent.tmgp.dfm")
         self.assertIn("found=0", app_before)
         self.assertIn("suggested=ue_render", app_before)
 
-        # Invalid preset rejected
-        code, bad_resp = self.http_req("/corealloc/preset?p=com.tencent.tmgp.dfm&id=nonexistent", token)
+        bad_resp = self.cli_raw("corealloc", "preset", "com.tencent.tmgp.dfm", "nonexistent")
         self.assertIn("err=bad_preset", bad_resp)
 
-        # Apply ue_render preset & enable core_alloc
         self.cli("set", "core_alloc", "1")
-        code, body = self.http_req("/corealloc/preset?p=com.tencent.tmgp.dfm&id=ue_render", token)
-        self.assertEqual(code, 200)
+        body = self.cli("corealloc", "preset", "com.tencent.tmgp.dfm", "ue_render")
         self.assertIn("ok=preset:com.tencent.tmgp.dfm:ue_render:3", body)
 
-        code, app_after = self.http_req("/corealloc/app?p=com.tencent.tmgp.dfm", token)
+        app_after = self.cli("corealloc", "app", "com.tencent.tmgp.dfm")
         self.assertIn("found=1", app_after)
         self.assertIn("mode=perf", app_after)
         self.assertIn("thread_rules=2", app_after)
@@ -479,7 +441,6 @@ class CoreAllocTests(unittest.TestCase):
         self.assertIn("9502", read_text(self.fake.cg / "feathertune/6/tasks").splitlines())
         self.assertIn("9503", read_text(self.fake.cg / "feathertune/0-5/tasks").splitlines())
 
-        # Multiple apply ticks must hit FdLru cache (hits > 0, open > 0)
         self.cli("apply")
         self.cli("apply")
         doc_live = self.cli("corealloc", "status")
@@ -488,9 +449,7 @@ class CoreAllocTests(unittest.TestCase):
         self.assertGreater(int(m_live.group(1)), 0, doc_live)
         self.assertGreater(int(m_live.group(3)), 0, doc_live)
 
-        # Clearing preset removes all rules, restores leases, and closes every cached fd (open == 0)
-        code, clr_body = self.http_req("/corealloc/preset?p=com.tencent.tmgp.dfm&id=clear", token)
-        self.assertEqual(code, 200)
+        clr_body = self.cli("corealloc", "preset", "com.tencent.tmgp.dfm", "clear")
         self.assertIn("ok=preset_cleared:com.tencent.tmgp.dfm", clr_body)
         st_clr = self.kv("status")
         self.assertEqual(st_clr["core_alloc_leased"], "0")

@@ -88,7 +88,7 @@ flowchart LR
     subgraph Events["事件驱动输入（主循环 poll + 独立控制面线程 feather-srv）"]
         E1["evdev 只读监听<br/>触摸屏(250ms静默) / 电源键"]
         E2["inotify 实时监听<br/>top-app/cgroup.procs · 配置 · 背光"]
-        E3["控制面 (feather-srv)<br/>UNIX Socket (0600) · 127.0.0.1 HTTP (Token)"]
+        E3["控制面 (feather-srv)<br/>纯本地 UNIX Socket (0600 · 零 TCP 端口)<br/>原生 ksu.exec · Markdown 日志 (/data/adb/feather/feather.md)"]
     end
 
     subgraph Daemon["feather (静态 Rust ELF · 0 外部 crate · 5 层 cgroup 逃逸)"]
@@ -119,6 +119,7 @@ flowchart LR
 - **四级 vtime DSQ + O(1) Android 分组**：启动时将 `/dev/cpuctl/*` 目录 `kernfs_node->id` 推送入 `cg_tier_map`，零循环将任务精准划入 `DSQ_CRIT` / `DSQ_PERF` / `DSQ_PRIME` / `DSQ_BG`；`PF_KTHREAD` 归 `FG` 防误升 `CRIT`，后台任务死锁于 `bg_mask (CPU0..3)` 且永不惊动超大核。
 - **O(1) 无锁位图抢占 + 100µs 保护 + 33.3ms 后台防饥饿**：维护 `tier_cpu_mask[3]` + 无分支 `ctz16_u64()` 毫秒级抢占后台核；刚起跑 `<100µs` 的前台任务触发保护跳过防 L1/L2 抖动；后台等待超 `33.3ms` 自动轮转 1 槽防饿死；内置 2048 槽静态预分配 `task_ctx_prealloc_map` 防高压 `-ENOMEM`。
 - **异构 `schedutil` 精准折算 + 精准门控 24ms 帧间保频**：按 `perf = rel_target × cluster_cap / 1280` 精确抵消 `policy0 (cap=762)` 的 1.68× 选频偏差；16 级双曲线 `asym_margin_pct` 兼顾中低突发跟手与过拐点功耗收敛；24ms `hold_until_ns` 仅在交互或活跃渲染帧武装，静息瞬间归零保深睡。
+- **零网络端口控制面 + Markdown 可视化日志体系**：守护进程彻底移除 TCP/HTTP 端口与令牌，仅保留 `0600` 本地 UNIX Socket（WebUI 锁定 `connect-src 'none'`，直走原生 `ksu.exec`）；全部运行事件以标准 GFM 表格写入 `/data/adb/feather/feather.md`（带会话启动摘要、彩色级别徽章与自动轮转重建表头），支持 WebUI 可视化事件流或任意 Markdown 阅读器直开。
 - **一加风驰 & 相机零冲突协同 + 5 层 cgroup 逃逸**：默认 `game_mode=official` 进入游戏或打开相机自动卸载 `scx_feather` 并原子还原 `walt`；守护进程启动自动迁出 `cgroup2`/`freezer`/`cpuset`/`cpuctl`/`blkio` 应用分组，划掉 KSU 管理器后台不误杀。
 
 ---
@@ -151,6 +152,7 @@ su -c "sh $CTL mode auto"              # 切换模式：auto | daily | battery |
 su -c "sh $CTL set scx_enable 0"       # 一键热回退至 WALT/EAS（传 1 恢复 sched_ext）
 su -c "sh $CTL set scx_prime_bias 50"  # 超大核晋升倾向（0=最省电 840，50=均衡 680，100=激进 520）
 su -c "sh $CTL set game_mode official" # 游戏档：official（让渡风驰）| scx | light | aggressive
+su -c "sh $CTL log 60"                 # 查看最新 60 条 Markdown 表格日志（/data/adb/feather/feather.md）
 su -c "sh $CTL restore"                # 卸载 sched_ext、还原全部参数与调速器并停用
 ```
 

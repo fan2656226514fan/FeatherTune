@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: ksu:; connect-src 'self' http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: ksu:; connect-src 'none'; object-src 'none'; base-uri 'none'">
 <link rel="icon" href="data:,">
 <title>羽量调校 · FeatherTune</title>
 <link rel="stylesheet" href="style.css">
@@ -46,8 +46,8 @@
     <p class="hint" id="blockerMsg">未检测到可用的命令通道。</p>
     <ol class="blocker-list">
       <li>确认模块已启用且设备已重启过一次</li>
-      <li>KernelSU / SukiSU / APatch：检查是否允许 WebUI 调用 shell</li>
-      <li>Magisk 或禁用 WebUI shell 的环境：点击模块「操作」按钮打开带令牌的 <code>http://127.0.0.1:7891/</code></li>
+      <li>KernelSU / SukiSU / APatch：检查是否允许 WebUI 调用 shell（设置 → 超级用户 → 允许 WebUI 高级 API）</li>
+      <li>命令行排查：以 root 运行 <code>sh /data/adb/modules/feather_tune/bin/ctl.sh status</code> 或查看 <code>/data/adb/feather/feather.md</code></li>
     </ol>
     <button class="cos-btn primary full" id="btnRetry" type="button">重新连接</button>
   </section>
@@ -457,14 +457,21 @@
       <button class="list-row action-row" id="btnLog" type="button">
         <span class="act-ico amber"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M8 13h8M8 17h6"/></svg></span>
         <div class="row-copy">
-          <span class="row-title">查看日志</span>
-          <span class="row-sub">最近 60 行守护进程与调度运行记录</span>
+          <span class="row-title">查看运行日志 (Markdown)</span>
+          <span class="row-sub">/data/adb/feather/feather.md · 可视化事件流与原始 MD 切换</span>
         </div>
         <svg class="chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
       </button>
     </section>
 
-    <section class="surface code-card" id="outputBox" hidden><pre id="output"></pre></section>
+    <section class="surface code-card" id="outputBox" hidden>
+      <div class="out-bar" id="outputBar" hidden>
+        <span class="out-title" id="outputTitle">运行日志 · feather.md</span>
+        <button class="pill-btn" id="btnLogRaw" type="button">原始 Markdown</button>
+      </div>
+      <div class="md-log-view" id="logVisual" hidden></div>
+      <pre id="output"></pre>
+    </section>
 
     <div class="sec-hd"><span>关于模块</span></div>
     <section class="surface about-card">
@@ -473,7 +480,7 @@
         <span class="badge on">v5.0.1</span>
       </div>
       <p class="hint">面向 Snapdragon SM8850（一加 15 等）的 Linux 6.12 sched_ext 主调度与异构核能效优化模块：内置定制 CO-RE BPF 调度器 scx_feather（4 级 vtime DSQ + 紧凑装箱 + schedutil 闭环 + 5s 看门狗），支持一加风驰游戏/相机自动让渡与非 SCX 环境 WALT/EAS 无损回退；与独立充电项目 OP15Charge 零冲突无缝共存。</p>
-      <p class="hint">兼容 Android 15–17 · KernelSU / SukiSU / Magisk / APatch · 元模块环境<br>控制通道：内核直连 / <code>http://127.0.0.1:7891/</code></p>
+      <p class="hint">兼容 Android 15–17 · KernelSU / SukiSU / APatch / Magisk · 元模块环境<br>控制通道：原生内核接口（本地 0600 UNIX Socket，零网络端口）· 日志：<code>/data/adb/feather/feather.md</code></p>
     </section>
   </section>
 </div>

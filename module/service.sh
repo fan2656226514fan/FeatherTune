@@ -8,7 +8,14 @@ SUPPID="$DATA/supervisor.pid"
 export FEATHER_DATA="$DATA" FEATHER_MODDIR="$MODDIR" FEATHER_WEBROOT="$MODDIR/webroot"
 mkdir -p "$DATA" 2>/dev/null || exit 1
 
-log() { echo "$(date '+%m-%d %H:%M:%S') supervisor: $*" >> "$DATA/feather.log"; }
+log() {
+  md="$DATA/feather.md"
+  if [ ! -s "$md" ]; then
+    printf '# 羽量调校 · FeatherTune 运行日志\n\n> 路径：`/data/adb/feather/feather.md` · 标准 Markdown 表格日志，支持任意 Markdown 查看器、MT 管理器或 WebUI 直接可视化阅读。\n\n| 时间 | 级别 | 模块 | 事件详情 |\n| :--- | :---: | :--- | :--- |\n' >> "$md" 2>/dev/null
+  fi
+  msg=$(printf '%s' "$*" | tr '\r\n|' '  /')
+  printf '| `%s` | 🛡️ `SUP` | `supervisor` | %s |\n' "$(date '+%m-%d %H:%M:%S')" "$msg" >> "$md" 2>/dev/null
+}
 read_pid() {
   p=$(cat "$1" 2>/dev/null)
   case "$p" in ''|*[!0-9]*|0|1) return 1 ;; esac

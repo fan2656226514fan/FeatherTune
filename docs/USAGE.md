@@ -2,11 +2,17 @@
 
 ## 安装与界面
 
-在 ROOT 管理器中从本地安装 `FeatherTune_v5.0.0.zip` 并重启。目标为 Android 15–17、ARM64。守护进程在 `sys.boot_completed=1` 之后接管，避开开机加速期，并自动逃离 KernelSU Manager 5 层应用 cgroup 防止清理后台误杀。
+在 ROOT 管理器中从本地安装 `FeatherTune` 模块包并重启。目标为 Android 15–17、ARM64。守护进程在 `sys.boot_completed=1` 之后接管，避开开机加速期，并自动逃离 KernelSU Manager 5 层应用 cgroup 防止清理后台误杀。
 
-- KSU / SukiSU / APatch：模块 WebUI。
-- Magisk：点模块「操作」，用浏览器打开 `http://127.0.0.1:7891/#token=…`。页面读取 token 后清除 URL 片段；不要分享含 token 的链接。
-- 除静态页面与 `/version` 外，所有 HTTP 接口均需 `X-Feather-Token` 鉴权。
+- **零网络端口控制面**：模块不监听任何 TCP/HTTP 端口、不生成 `webui.token`；KernelSU / SukiSU / APatch 直接通过原生 `ksu.exec` 调用 `bin/feather` → 本地 `0600` 权限 UNIX Socket（`/data/adb/feather/control.sock`），WebUI 锁定 `connect-src 'none'`。
+- **Magisk / 纯命令行环境**：点击模块「操作」按钮可拉起守护进程并打印实时状态摘要，完整操控通过 `sh /data/adb/modules/feather_tune/bin/ctl.sh <命令>` 完成。
+
+## Markdown 可视化运行日志（`/data/adb/feather/feather.md`）
+
+守护进程与 `service.sh` 统一将运行记录写入标准 GFM Markdown 文件 `/data/adb/feather/feather.md`（超过 `256 KiB` 自动轮转至 `feather.prev.md` 并为新文件重建标题与表头）：
+
+- **结构化呈现**：每次启动自动生成 `## 会话启动` 横幅与设备/拓扑摘要块，所有事件按 `| 时间 | 级别 | 模块 | 事件详情 |` 表格记录，自动归类 `🟢 INFO` / `⚡ SCX` / `🎯 SCENE` / `🧩 CORE` / `🛡️ SAFE` / `🟡 WARN` / `🔴 ERR`。
+- **双通道阅读**：既可用 MT 管理器、Markor、Obsidian 等任意 Markdown 查看器直接打开 `/data/adb/feather/feather.md`，也可在 WebUI「设置 → 查看运行日志 (Markdown)」中以彩色事件流视图查看或一键切换原始 Markdown，或执行 `sh $ctl log 60`。
 
 ## 推荐设置
 
@@ -45,6 +51,7 @@ su -c "sh $ctl mode auto"
 su -c "sh $ctl set scx_enable 0"     # 热回退至 WALT/EAS
 su -c "sh $ctl set intensity 60"
 su -c "sh $ctl restore"         # 卸载 sched_ext、还原全部参数并停用
+su -c "sh $ctl log 60"          # 查看最新 60 条 Markdown 表格日志（含会话横幅与表头）
 su -c "sh $ctl journal"         # 查看当前还原日志
 su -c "sh $ctl restart"         # 重启守护并自动恢复 enable=1
 ```

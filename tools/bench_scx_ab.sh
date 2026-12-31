@@ -125,7 +125,6 @@ if [ "$MODE" = "scx" ]; then
   FEATHER_DATA="$BASE/data" \
   FEATHER_MODDIR="$BASE/mod" \
   FEATHER_SCX_BIN="$BASE/scx_feather" \
-  FEATHER_HTTP_PORT=17899 \
     "$BASE/feather" run > "$OUT/daemon.log" 2>&1 &
   FEATHER_PID=$!
 

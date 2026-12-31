@@ -4,7 +4,7 @@
 #    bash tests/run_tests_wsl.sh            （自动用 rustc 编译 x86 版）
 #    FEATHER_TEST_BIN=/path/feather bash tests/run_tests_wsl.sh
 #  覆盖：拓扑/掩码、前台识别(cgroup+adj)、场景迟滞、启动窗口、触控感知、
-#        温控读回语义、漂移、socket/HTTP、厂商 boost、激进档线程属性、
+#        温控读回语义、漂移、纯 UNIX socket(零端口)、Markdown 日志、厂商 boost、激进档线程属性、
 #        熄屏/电源键、崩溃回放(还原日志)、纯调度零控充边界、图标与注入防护、停止标记
 # ============================================================================
 set -u
@@ -50,7 +50,7 @@ for t in dumpsys settings getprop; do printf '#!/bin/sh\nexit 0\n' > "$T/fakebin
 export FEATHER_DATA="$DATA" FEATHER_MODDIR="$MOD" FEATHER_WEBROOT="$PROJ/module/webroot"
 export FEATHER_CPU_ROOT="$FAKE/sys/devices/system/cpu" FEATHER_CGROUP_ROOT="$CG" FEATHER_CPUCTL_ROOT="$CG"
 export FEATHER_SYS_ROOT="$FAKE/sys" FEATHER_PROC_ROOT="$FAKE/proc" FEATHER_DEV_ROOT="$FAKE/dev"
-export FEATHER_HMBIRD_SYS="$FAKE/proc/sys/hmbird_II" FEATHER_WR_TRACE="$DATA/wr.trace" FEATHER_HTTP_PORT=17891
+export FEATHER_HMBIRD_SYS="$FAKE/proc/sys/hmbird_II" FEATHER_WR_TRACE="$DATA/wr.trace"
 export PATH="$T/fakebin:$PATH"
 
 echo "== 1. 无守护进程的 CLI =="
@@ -165,7 +165,7 @@ kill -9 "$DPID"; wait "$DPID" 2>/dev/null
 check "被强杀后修改仍在、日志在盘" '[ "$(rd $CG/background/cpu.uclamp.max)" = 30.00 ] && [ -s "$DATA/.restore.journal" ]' ""
 "$BIN" run & DPID=$!
 wait_eval 8 '[ "$(get profile)" = daily ]'
-check "新进程先回放旧日志再接管" 'grep -q "journal: 回放" "$DATA/feather.log" && grep -q "max_freq\\|uclamp" "$DATA/.restore.journal"' "$(grep journal "$DATA/feather.log" | tail -2)"
+check "新进程先回放旧日志再接管" 'grep -q "| \`journal\` |.*回放" "$DATA/feather.md" && grep -q "max_freq\\|uclamp" "$DATA/.restore.journal"' "$(grep journal "$DATA/feather.md" | tail -2)"
 check "回放后原值不被污染（日志仍记 max）" 'grep -q "background/cpu.uclamp.max	max" "$DATA/.restore.journal"' "$(grep background "$DATA/.restore.journal")"
 kill -9 "$DPID"; wait "$DPID" 2>/dev/null
 out=$("$BIN" journal-restore)
@@ -196,16 +196,15 @@ out=$("$BIN" scx)
 check "scx 诊断命令可用" 'echo "$out" | grep -q "^scx "' "$out"
 check "电池限流节点零写入" '[ "$(rd $PS/constant_charge_current_max)" = 6000000 ] && [ "$(rd $PS/input_suspend)" = 0 ]' "$(rd $PS/constant_charge_current_max)/$(rd $PS/input_suspend)"
 
-echo "== 13. HTTP =="
-TOK=$(cat "$DATA/webui.token")
-code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:17891/status)
-check "无令牌 /status → 403" '[ "$code" = 403 ]' "code=$code"
-body=$(curl -s -H "X-Feather-Token: $TOK" http://127.0.0.1:17891/status)
-check "带令牌 /status → key=value" 'echo "$body" | grep -q "^profile=daily"' "$(echo "$body" | head -2)"
-body=$(curl -s -H "X-Feather-Token: $TOK" "http://127.0.0.1:17891/games/add?p=com.http.test")
-check "games/add 落盘" 'grep -qx "com.http.test" "$DATA/games.conf"' "$body"
-body=$(curl -s -H "X-Feather-Token: $TOK" "http://127.0.0.1:17891/games/del?p=com.http.test")
-check "games/del 落盘" '! grep -qx "com.http.test" "$DATA/games.conf"' "$body"
+echo "== 13. 零网络端口与 Markdown 可视化日志 =="
+check "不生成 webui.token（已移除网络端口）" '[ ! -e "$DATA/webui.token" ]' ""
+check "生成结构化 feather.md 日志" '[ -s "$DATA/feather.md" ] && grep -q "^# 羽量调校" "$DATA/feather.md" && grep -q "^| 时间 | 级别 | 模块 | 事件详情 |$" "$DATA/feather.md"' "$(head -8 "$DATA/feather.md" 2>/dev/null)"
+log_out=$("$BIN" log 10)
+check "CLI log 返回合法 Markdown 表格" 'echo "$log_out" | grep -q "^## 会话启动" && echo "$log_out" | grep -q "^| 时间 | 级别 | 模块 | 事件详情 |$"' "$(echo "$log_out" | head -6)"
+out=$("$BIN" pkg add com.sock.test)
+check "socket pkg add 落盘" 'grep -qx "com.sock.test" "$DATA/games.conf"' "$out"
+out=$("$BIN" pkg del com.sock.test)
+check "socket pkg del 落盘" '! grep -qx "com.sock.test" "$DATA/games.conf"' "$out"
 
 echo "== 14. 图标抠取与注入防护 =="
 IA="$DATA/apks"; mkdir -p "$IA/w/res/mipmap-xxxhdpi-v4" "$IA/w/res/mipmap-xxhdpi-v4" "$IA/evil/res/drawable"
@@ -251,6 +250,6 @@ echo
 echo "--------------------------------------------"
 printf "结果: \033[32m%d passed\033[0m, \033[31m%d failed\033[0m\n" "$PASS" "$FAIL"
 if [ "$FAIL" -eq 0 ]; then rm -rf "$T"; exit 0; fi
-echo "---- log ----"; tail -40 "$DATA/feather.log"
+echo "---- log ----"; tail -40 "$DATA/feather.md"
 echo "Failed test data preserved: $T"
 exit 1

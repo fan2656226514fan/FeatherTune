@@ -8,8 +8,8 @@
 //    * 主控制线程（featherd-daemon）：poll 等待 wake_pipe / inotify / evdev，
 //      零阻塞驱动 Linux 6.12 sched_ext（scx_feather）+ schedutil、三层核心分配
 //      与非 SCX 环境的 WALT/EAS 无损回退；
-//    * 服务线程（feather-srv）：独立承载 UNIX socket / 127.0.0.1 HTTP、Slowloris 超时、
-//      静态资源、异步抠图与耗时子命令（pm list），与主线程通过有界通道通信。
+//    * 服务线程（feather-srv）：独立承载 0600 本地 UNIX socket（零 TCP 网络端口）、
+//      Markdown 日志读取与耗时子命令（pm list），与主线程通过有界通道通信。
 // ============================================================================
 #![allow(static_mut_refs)]
 
@@ -146,6 +146,25 @@ fn run_daemon() -> i32 {
     init_common();
     init_tz();
     cfg::read_buildprops();
+    // 清理旧版本遗留的回环 HTTP 令牌（已彻底移除网络端口控制通道）
+    let _ = fs::remove_file(format!("{}/webui.token", st().p.data));
+    // 写入新一轮 Markdown 会话横幅，再接管/回放还原日志
+    let dev_label = if !st().market.is_empty() {
+        format!("{} ({})", st().market, st().model)
+    } else if !st().model.is_empty() {
+        st().model.clone()
+    } else {
+        "Android arm64".to_string()
+    };
+    log_session_start(&format!(
+        "**设备**：`{}` · **拓扑**：`{}` 簇（性能 `{}` / 超大 `{}`）· **风驰**：`{}` · **原厂调速器**：`{}` · **控制面**：`UNIX Socket (0600)`",
+        dev_label,
+        st().pol.len(),
+        topo::pol(st().idx_perf).map(|p| p.name.clone()).unwrap_or("-".into()),
+        topo::pol(st().idx_prime).map(|p| p.name.clone()).unwrap_or("-".into()),
+        if st().hm.present { "已检测" } else { "未检测" },
+        topo::gov_of(st().idx_prime)
+    ));
     // 接管同次开机 post-fs-data.sh 可能写入的属性日志，再回放其它遗留日志
     props::adopt_boot_journal();
     journal::replay_leftover();
@@ -163,7 +182,7 @@ fn run_daemon() -> i32 {
         }
     }
     logmsg(&format!(
-        "daemon start {} pid={} policies={} perf={} prime={} hmbird={} gov={}",
+        "daemon: 就绪 {} pid={} policies={} perf={} prime={} hmbird={} gov={}",
         state::APP_VER,
         unsafe { getpid() },
         st().pol.len(),
@@ -351,7 +370,7 @@ fn run_daemon() -> i32 {
     if crate::util::rdnum(&st().p.pid) == unsafe { getpid() } as i64 {
         let _ = fs::remove_file(&st().p.pid);
     }
-    logmsg("daemon exit");
+    logmsg("daemon: 已还原全部参数并正常退出");
     drop(lock_file);
     0
 }

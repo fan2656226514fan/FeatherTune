@@ -1,7 +1,7 @@
 // ============================================================================
 //  cmd.rs —— 命令分发 / 实时状态 / 诊断 / state 落盘
 //
-//  守护进程在线时，命令都在守护进程内执行（socket / HTTP），status 由内存实时
+//  守护进程在线时，命令都在守护进程内执行（本地 UNIX socket），status 由内存实时
 //  生成；守护进程不在时 CLI 只做只读查询，修改类命令只写配置、不碰硬件
 //  （避免短命进程改了节点却没有人负责还原）。
 // ============================================================================
@@ -301,15 +301,7 @@ fn cmd_doctor() -> String {
 }
 
 fn cmd_log(n: i32) -> String {
-    let text = fs::read_to_string(&st().p.log).unwrap_or_default();
-    if text.is_empty() {
-        return "(空)\n".into();
-    }
-    let lines: Vec<&str> = text.lines().collect();
-    let skip = lines.len().saturating_sub(n.clamp(1, 500) as usize);
-    let mut out = lines[skip..].join("\n");
-    out.push('\n');
-    out
+    read_log_md_tail(&st().p.log, n)
 }
 
 fn rewrite_lines<F: Fn(&str) -> bool>(path: &str, drop: F, append: Option<String>) -> bool {

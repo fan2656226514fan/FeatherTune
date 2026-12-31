@@ -135,8 +135,9 @@ if [ -f "$DATA/games.conf" ] && [ -f "$MODPATH/etc/games.conf" ]; then
   done < "$MODPATH/etc/games.conf"
   [ "$added" -gt 0 ] && ui_print "- 游戏名单新增 $added 个包名"
 fi
-[ -e "$DATA/feather.log" ] || touch "$DATA/feather.log" 2>/dev/null
+rm -f "$DATA/webui.token" "$DATA/feather.log" "$DATA/feather.log.1" 2>/dev/null
+[ -e "$DATA/feather.md" ] || touch "$DATA/feather.md" 2>/dev/null
 rm -f "$DATA/stop" 2>/dev/null
 ui_print "- 安装完成，重启后生效；也可运行 bin/ctl.sh start"
-ui_print "- KernelSU/APatch: WebUI；Magisk: 操作按钮打开浏览器界面"
+ui_print "- KernelSU / SukiSU / APatch: 管理器 WebUI（零网络端口）；运行日志: $DATA/feather.md"
 # 不 exit：交还安装器完成清理

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """End-to-end regressions for FeatherTune v5.0 Linux 6.12 sched_ext (scx_feather) engine."""
-import http.client
 import os
 import pathlib
 import shutil
@@ -206,7 +205,7 @@ class FakeScxEnv:
         write_text(pdir / "oom_score_adj", "0\n")
         write_text(self.cg / "top-app/cgroup.procs", f"{pid}\n")
 
-    def env(self, port: int):
+    def env(self):
         e = os.environ.copy()
         e.update({
             "FEATHER_DATA": str(self.data),
@@ -219,7 +218,6 @@ class FakeScxEnv:
             "FEATHER_DEV_ROOT": str(self.dev),
             "FEATHER_HMBIRD_SYS": str(self.hm),
             "FEATHER_SCX_BIN": str(self.scx_bin),
-            "FEATHER_HTTP_PORT": str(port),
             "MOCK_SCX_STATE": str(self.scx_state),
             "MOCK_SCX_LOG": str(self.scx_log),
             "PATH": str(self.fakebin) + os.pathsep + os.environ.get("PATH", ""),
@@ -231,11 +229,8 @@ class ScxRegressions(unittest.TestCase):
     def setUp(self):
         self.bin = find_bin()
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="ft_scx_"))
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
         self.fake = FakeScxEnv(self.tmp, with_scx_kernel=True)
-        self.env = self.fake.env(self.port)
+        self.env = self.fake.env()
         self.proc = None
 
     def tearDown(self):
@@ -266,23 +261,13 @@ class ScxRegressions(unittest.TestCase):
                 out[k.strip()] = v.strip()
         return out
 
-    def http_req(self, path: str, token: str = ""):
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=6)
-        try:
-            hdrs = {"X-Feather-Token": token} if token else {}
-            conn.request("GET", path, headers=hdrs)
-            resp = conn.getresponse()
-            return resp.status, resp.read().decode("utf-8", errors="replace")
-        finally:
-            conn.close()
-
     def last_cfg_fields(self):
         lines = [l for l in read_text(self.fake.scx_log).splitlines() if l.startswith("cfg ")]
         self.assertTrue(lines, "no cfg lines pushed to scx_feather")
         return lines[-1].split()[1:]
 
-    def test_01_attach_schedutil_cgroup_inodes_topology_and_http_scx(self):
-        """Daily startup attaches scx_feather, pushes cgroup inodes & SM8850 perf_cpu_cap=762, switches governor walt->schedutil, and serves /scx."""
+    def test_01_attach_schedutil_cgroup_inodes_topology_and_scx_cli(self):
+        """Daily startup attaches scx_feather, pushes cgroup inodes & SM8850 perf_cpu_cap=762, switches governor walt->schedutil, serves scx over UNIX socket, and logs to feather.md."""
         self.fake.set_fg(5001, "com.tencent.mm")
         self.start_daemon()
         wait_for(lambda: self.kv("status").get("scx_active") == "1", 5.0, "scx_active=1")
@@ -311,16 +296,15 @@ class ScxRegressions(unittest.TestCase):
         self.assertEqual(fields[4], "8")     # nr_cpus
         self.assertEqual(fields[24], "762")  # perf_cpu_cap SM8850 policy0
 
-        # HTTP /scx requires token; /adpf returns 404
-        tok = read_text(self.fake.data / "webui.token")
-        self.assertEqual(self.http_req("/scx")[0], 403)
-        code, body = self.http_req("/scx", tok)
-        self.assertEqual(code, 200)
+        # UNIX socket scx command works; no webui.token created; feather.md records SCX attach
+        body = self.cli("scx")
         self.assertIn("engine=scx_feather", body)
         self.assertIn("local=4200", body)
-        code_adpf, body_adpf = self.http_req("/adpf", tok)
-        self.assertEqual(code_adpf, 404)
-        self.assertIn("err=not_found", body_adpf)
+        self.assertFalse((self.fake.data / "webui.token").exists())
+        md_log = read_text(self.fake.data / "feather.md")
+        self.assertIn("`scx`", md_log)
+        r_adpf = subprocess.run([self.bin, "adpf"], env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertIn("err=unknown_cmd", r_adpf.stdout)
 
     def test_02_game_official_yields_to_hmbird_and_game_scx_attaches(self):
         """game_mode=official detaches scx_feather and restores walt; game_mode=scx keeps scx_feather active in mode=3."""
@@ -420,12 +404,9 @@ class ScxRegressions(unittest.TestCase):
         # Separate non-SCX kernel environment
         tmp2 = pathlib.Path(tempfile.mkdtemp(prefix="ft_noscx_"))
         try:
-            with socket.socket() as s:
-                s.bind(("127.0.0.1", 0))
-                p2 = s.getsockname()[1]
             f2 = FakeScxEnv(tmp2, with_scx_kernel=False)
             f2.set_fg(5001, "com.tencent.mm")
-            e2 = f2.env(p2)
+            e2 = f2.env()
             pr2 = subprocess.Popen([self.bin, "run"], env=e2, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
                 wait_for(lambda: (f2.data / "control.sock").exists(), 6.0, "noscx sock")

@@ -511,19 +511,123 @@ pub fn ts_string() -> String {
     format!("{:02}-{:02} {:02}:{:02}:{:02}", m, d, sec / 3600, (sec / 60) % 60, sec % 60)
 }
 
-// ------------------------------------------------------------------- 日志 ----
-const LOG_MAX: u64 = 512 * 1024;
+// --------------------------------------------------------------- Markdown 日志 ----
+const LOG_MAX: u64 = 256 * 1024;
+const MD_DOC_HEADER: &str = "# 羽量调校 · FeatherTune 运行日志\n\n> 路径：`/data/adb/feather/feather.md` · 标准 Markdown 表格日志，支持任意 Markdown 查看器、MT 管理器或 WebUI 直接可视化阅读。\n";
+const MD_TABLE_HEADER: &str = "| 时间 | 级别 | 模块 | 事件详情 |\n| :--- | :---: | :--- | :--- |\n";
+
+pub fn log_md_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '|' => out.push_str("\\|"),
+            '\r' | '\n' => out.push(' '),
+            '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.trim().to_string()
+}
+
+fn classify_log(msg: &str) -> (&'static str, String, String) {
+    let (module, body) = match msg.split_once(':') {
+        Some((p, rest))
+            if !p.is_empty()
+                && p.len() <= 16
+                && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
+        {
+            (p.to_ascii_lowercase(), rest.trim())
+        }
+        _ => ("daemon".to_string(), msg.trim()),
+    };
+    let has_fail = msg.contains("失败") && !msg.contains("失败 0");
+    let badge = if has_fail
+        || msg.contains("异常")
+        || msg.contains("错误")
+        || msg.contains("拒绝")
+        || msg.contains("无法")
+        || msg.contains("中断")
+    {
+        "🔴 `ERR`"
+    } else if msg.contains("警告")
+        || msg.contains("跳过")
+        || msg.contains("丢弃")
+        || msg.contains("回退")
+        || msg.contains("不可用")
+        || msg.contains("看门狗")
+    {
+        "🟡 `WARN`"
+    } else {
+        match module.as_str() {
+            "scx" => "⚡ `SCX`",
+            "corealloc" | "threads" => "🧩 `CORE`",
+            "switch" | "policy" | "profile" | "scene" | "hmbird" | "caps" | "app" => "🎯 `SCENE`",
+            "journal" | "restore" | "props" | "uclamp" | "boost" | "oplus" => "🛡️ `SAFE`",
+            _ => "🟢 `INFO`",
+        }
+    };
+    (badge, module, log_md_escape(body))
+}
+
+fn log_prev_path(p: &str) -> String {
+    if let Some(stem) = p.strip_suffix(".md") {
+        format!("{}.prev.md", stem)
+    } else {
+        format!("{}.prev", p)
+    }
+}
+
+fn ensure_md_header(p: &str, with_table: bool) {
+    let need = fs::metadata(p).map(|m| m.len() == 0).unwrap_or(true);
+    if !need {
+        return;
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = f.write_all(MD_DOC_HEADER.as_bytes());
+        if with_table {
+            let _ = f.write_all(b"\n");
+            let _ = f.write_all(MD_TABLE_HEADER.as_bytes());
+        }
+    }
+}
+
+/// 写入新一轮守护进程启动的 Markdown 会话标题、摘要块与 GFM 表格表头
+pub fn log_session_start(summary: &str) {
+    let p = st().p.log.clone();
+    if p.is_empty() || st().c.log_level <= 0 {
+        return;
+    }
+    log_rotate();
+    ensure_md_header(&p, false);
+    let block = format!(
+        "\n## 会话启动 · {} (`{}` · PID `{}`)\n\n> {}\n\n{}",
+        ts_string(),
+        crate::state::APP_VER,
+        unsafe { getpid() },
+        log_md_escape(summary),
+        MD_TABLE_HEADER
+    );
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let _ = f.write_all(block.as_bytes());
+    }
+}
 
 pub fn logmsg(msg: &str) {
-    let line = format!("{} {}\n", ts_string(), msg);
     let p = st().p.log.clone();
     if p.is_empty() {
         return;
     }
+    if st().c.log_level <= 0 && !msg.starts_with("journal:") {
+        return;
+    }
     st().log_writes += 1;
-    if st().log_writes % 128 == 1 {
+    if st().log_writes % 64 == 1 {
         log_rotate();
     }
+    ensure_md_header(&p, true);
+    let (badge, module, body) = classify_log(msg);
+    let line = format!("| `{}` | {} | `{}` | {} |\n", ts_string(), badge, module, body);
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&p) {
         let _ = f.write_all(line.as_bytes());
     }
@@ -539,9 +643,58 @@ pub fn log_rotate() {
     let p = st().p.log.clone();
     if let Ok(md) = fs::metadata(&p) {
         if md.len() > LOG_MAX {
-            let _ = fs::rename(&p, format!("{}.1", p));
+            let _ = fs::rename(&p, log_prev_path(&p));
         }
     }
+}
+
+/// 读取最新 N 条 Markdown 日志记录，并保留最近会话横幅与 GFM 表头，确保切片本身为完整合法 Markdown
+pub fn read_log_md_tail(log_path: &str, n: i32) -> String {
+    let text = fs::read_to_string(log_path).unwrap_or_default();
+    if text.trim().is_empty() {
+        return "# 羽量调校 · FeatherTune 运行日志\n\n> 当前暂无运行日志记录。\n".into();
+    }
+    let limit = n.clamp(1, 500) as usize;
+    let mut last_session: Option<&str> = None;
+    let mut last_quote: Option<&str> = None;
+    let mut rows: Vec<&str> = Vec::new();
+    for raw in text.lines() {
+        let l = raw.trim();
+        if l.starts_with("## ") {
+            last_session = Some(l);
+            last_quote = None;
+        } else if l.starts_with("> ") && last_session.is_some() && last_quote.is_none() {
+            last_quote = Some(l);
+        } else if l.starts_with("| `") {
+            rows.push(l);
+        }
+    }
+    if rows.is_empty() {
+        let lines: Vec<&str> = text.lines().collect();
+        let skip = lines.len().saturating_sub(limit);
+        let mut out = lines[skip..].join("\n");
+        out.push('\n');
+        return out;
+    }
+    let skip = rows.len().saturating_sub(limit);
+    let mut out = String::with_capacity(4096);
+    if let Some(sh) = last_session {
+        out.push_str(sh);
+        out.push('\n');
+        if let Some(sq) = last_quote {
+            out.push_str(sq);
+            out.push('\n');
+        }
+        out.push('\n');
+    } else {
+        out.push_str("# 羽量调校 · FeatherTune 运行日志\n\n");
+    }
+    out.push_str(MD_TABLE_HEADER);
+    for r in &rows[skip..] {
+        out.push_str(r);
+        out.push('\n');
+    }
+    out
 }
 
 // ------------------------------------------------------------- 进程/线程 ----
@@ -1139,6 +1292,53 @@ mod tests {
         assert_eq!(lru.len(), 1);
         lru.close_all();
         assert!(lru.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_log_formats_escapes_rotates_and_tails_valid_gfm() {
+        let dir = format!("/tmp/ft_mdlog_test_{}", unsafe { getpid() });
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let logp = format!("{}/feather.md", dir);
+        st().p.log = logp.clone();
+        st().c.log_level = 1;
+        st().log_writes = 0;
+
+        log_session_start("**设备**：`PLK110` · **拓扑**：`2` 簇");
+        logmsg("scx: feather_scx 已挂载并协同 schedutil 生效");
+        logmsg("switch: daily -> game (fg=com.test|pipe\nnewline)");
+        logmsg("journal: 回放上次遗留的 3 项修改（成功 3 / 失败 0）");
+        logmsg("props: 设置失败 debug.test");
+
+        let raw = fs::read_to_string(&logp).unwrap();
+        assert!(raw.contains("# 羽量调校 · FeatherTune 运行日志"));
+        assert!(raw.contains("## 会话启动 · "));
+        assert!(raw.contains("| 时间 | 级别 | 模块 | 事件详情 |"));
+        assert!(raw.contains("⚡ `SCX` | `scx`"));
+        assert!(raw.contains("🎯 `SCENE` | `switch` | daily -> game (fg=com.test\\|pipe newline)"));
+        assert!(raw.contains("🛡️ `SAFE` | `journal`"));
+        assert!(raw.contains("🔴 `ERR` | `props`"));
+
+        let tail = read_log_md_tail(&logp, 2);
+        assert!(tail.contains("## 会话启动 · "));
+        assert!(tail.contains("| 时间 | 级别 | 模块 | 事件详情 |"));
+        let data_rows: Vec<&str> = tail.lines().filter(|l| l.starts_with("| `")).collect();
+        assert_eq!(data_rows.len(), 2);
+        assert!(data_rows[0].contains("`journal`"));
+        assert!(data_rows[1].contains("`props`"));
+
+        // 超过 LOG_MAX 触发轮转至 feather.prev.md，并自动为新 feather.md 重建 Markdown 标题与表头
+        fs::write(&logp, vec![b'x'; (LOG_MAX + 64) as usize]).unwrap();
+        log_rotate();
+        assert!(exists(&format!("{}/feather.prev.md", dir)));
+        assert!(!exists(&logp));
+        logmsg("daemon: 轮转后首条记录");
+        let after = fs::read_to_string(&logp).unwrap();
+        assert!(after.starts_with("# 羽量调校 · FeatherTune 运行日志"));
+        assert!(after.contains("| 时间 | 级别 | 模块 | 事件详情 |"));
+        assert!(after.contains("轮转后首条记录"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
